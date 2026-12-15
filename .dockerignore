@@ -1,0 +1,12 @@
+node_modules
+.output
+.git
+.env
+.env.*
+*.local
+.dev.vars
+.wrangler
+_hisobot
+*.db
+*.sqlite
+*.sqlite3
