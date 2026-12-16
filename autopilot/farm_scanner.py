@@ -6,24 +6,34 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-# 16 TA FERMA RO'YXATI (API kalitlaringni shu yerga yoki Railway Variables ga FARM_API_KEY_1..16 qilib qo'yasan)
+# 16 TA FERMA RO'YXATI (API kalit, URL va nomni Railway Variables ga FARM_API_KEY_1..16 / FARM_API_URL_1..16 / FARM_NAME_1..16 qilib qo'yish mumkin)
+_DEFAULT_16_FARMS = [
+    (1,  "f01", "1. TgSmmServer",       "https://tgsmmserver.com/api/v2"),
+    (2,  "f02", "2. TeleSmmPanel",      "https://telesmm-panel.com/api/v2"),
+    (3,  "f03", "3. TeleSubs",          "https://telesubs.com/api/v2"),
+    (4,  "f04", "4. SubsStore",         "https://subsstore.com/api/v2"),
+    (5,  "f05", "5. TelegramReseller",  "https://telegramreseller.com/api/v2"),
+    (6,  "f06", "6. AdsMember",         "https://adsmember.com/api/v2"),
+    (7,  "f07", "7. LordOfPanels",      "https://thelordofthepanels.com/api/v2"),
+    (8,  "f08", "8. JustAnotherPanel",  "https://justanotherpanel.com/api/v2"),
+    (9,  "f09", "9. N1Panel",           "https://n1panel.com/api/v2"),
+    (10, "f10", "10. SmmFollows",       "https://smmfollows.com/api/v2"),
+    (11, "f11", "11. PartnerSocProof",  "https://partner.soc-proof.su/api/v2"),
+    (12, "f12", "12. WiqRu",            "https://wiq.ru/api/v2"),
+    (13, "f13", "13. FixedMember",      "https://fixedmember.com/api/v2"),
+    (14, "f14", "14. SmmPrime",         "https://smmprime.com/api/v2"),
+    (15, "f15", "15. SmoService",       "https://smoservice.media/api/v2"),
+    (16, "f16", "16. SmmMain",          "https://smmmain.com/api/v2"),
+]
+
 RAW_16_FARMS = [
-    {"id": "f01", "name": "1. TgSmmServer",       "url": "https://tgsmmserver.com/api/v2",       "key": os.environ.get("FARM_API_KEY_1", "API_KEY_1")},
-    {"id": "f02", "name": "2. TeleSmmPanel",      "url": "https://telesmm-panel.com/api/v2",     "key": os.environ.get("FARM_API_KEY_2", "API_KEY_2")},
-    {"id": "f03", "name": "3. TeleSubs",          "url": "https://telesubs.com/api/v2",          "key": os.environ.get("FARM_API_KEY_3", "API_KEY_3")},
-    {"id": "f04", "name": "4. SubsStore",         "url": "https://subsstore.com/api/v2",         "key": os.environ.get("FARM_API_KEY_4", "API_KEY_4")},
-    {"id": "f05", "name": "5. TelegramReseller",  "url": "https://telegramreseller.com/api/v2",  "key": os.environ.get("FARM_API_KEY_5", "API_KEY_5")},
-    {"id": "f06", "name": "6. AdsMember",         "url": "https://adsmember.com/api/v2",         "key": os.environ.get("FARM_API_KEY_6", "API_KEY_6")},
-    {"id": "f07", "name": "7. LordOfPanels",      "url": "https://thelordofthepanels.com/api/v2","key": os.environ.get("FARM_API_KEY_7", "API_KEY_7")},
-    {"id": "f08", "name": "8. JustAnotherPanel",  "url": "https://justanotherpanel.com/api/v2",  "key": os.environ.get("FARM_API_KEY_8", "API_KEY_8")},
-    {"id": "f09", "name": "9. N1Panel",           "url": "https://n1panel.com/api/v2",           "key": os.environ.get("FARM_API_KEY_9", "API_KEY_9")},
-    {"id": "f10", "name": "10. SmmFollows",       "url": "https://smmfollows.com/api/v2",        "key": os.environ.get("FARM_API_KEY_10", "API_KEY_10")},
-    {"id": "f11", "name": "11. PartnerSocProof",  "url": "https://partner.soc-proof.su/api/v2",  "key": os.environ.get("FARM_API_KEY_11", "API_KEY_11")},
-    {"id": "f12", "name": "12. WiqRu",            "url": "https://wiq.ru/api/v2",                "key": os.environ.get("FARM_API_KEY_12", "API_KEY_12")},
-    {"id": "f13", "name": "13. FixedMember",      "url": "https://fixedmember.com/api/v2",       "key": os.environ.get("FARM_API_KEY_13", "API_KEY_13")},
-    {"id": "f14", "name": "14. SmmPrime",         "url": "https://smmprime.com/api/v2",          "key": os.environ.get("FARM_API_KEY_14", "API_KEY_14")},
-    {"id": "f15", "name": "15. SmoService",       "url": "https://smoservice.media/api/v2",      "key": os.environ.get("FARM_API_KEY_15", "API_KEY_15")},
-    {"id": "f16", "name": "16. SmmMain",          "url": "https://smmmain.com/api/v2",           "key": os.environ.get("FARM_API_KEY_16", "API_KEY_16")},
+    {
+        "id": fid,
+        "name": os.environ.get(f"FARM_NAME_{idx}", default_name).strip() or default_name,
+        "url": os.environ.get(f"FARM_API_URL_{idx}", default_url).strip() or default_url,
+        "key": os.environ.get(f"FARM_API_KEY_{idx}", f"API_KEY_{idx}").strip() or f"API_KEY_{idx}",
+    }
+    for idx, fid, default_name, default_url in _DEFAULT_16_FARMS
 ]
 
 # Qimmat ($4.00 lik) resellerlarni avtomatik kesadigan narx chegaralari (1K uchun USD)
