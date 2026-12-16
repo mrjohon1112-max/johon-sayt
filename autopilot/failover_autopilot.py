@@ -251,6 +251,11 @@ class FailoverAutopilot16:
                 conn.execute("ALTER TABLE autopilot_state ADD COLUMN boost_hourly_extra INTEGER NOT NULL DEFAULT 0")
             if "boost_until_ts" not in st_cols:
                 conn.execute("ALTER TABLE autopilot_state ADD COLUMN boost_until_ts REAL NOT NULL DEFAULT 0.0")
+            if "last_global_rotation" not in st_cols:
+                conn.execute("ALTER TABLE autopilot_state ADD COLUMN last_global_rotation TEXT NOT NULL DEFAULT '2026-12-16 18:44'")
+            conn.execute(
+                "UPDATE autopilot_state SET last_global_rotation = '2026-12-16 18:44' WHERE id = 1 AND (last_global_rotation IS NULL OR last_global_rotation = '')"
+            )
 
             fo_cols = {r["name"] for r in conn.execute("PRAGMA table_info(failover_orders)").fetchall()}
             if "retried" not in fo_cols:
@@ -883,6 +888,7 @@ class FailoverAutopilot16:
             f"🕒 SOATLIK ANIQ HISOBOT ({t_str}){' [DRY-RUN]' if dry_run else ''}{' [PAUZA]' if paused else ''}",
             *([rank1_note] if rank1_note else []),
             f"👥 Guruh a'zolari: {members_now:,} (soatlik real o'sish: {delta:+d} ta)",
+            self.get_global_search_timer_line(),
             f"🧬 Pishgan Premium (48h+): {ripen_stats['ripe_48h_plus']:,} | Pishayotgan (<48h): {ripen_stats['ripening_in_progress']:,} | 72h tugaydigan: {ripen_stats['expiring_72h']:,}",
             f"📦 Oxirgi soat: {int(h_row['cnt'])} ta tomchi ({h_qty:,} ta) | ♻️ Refill: {int(h_row['refills'])} | 🔁 Qayta urilgan: {int(h_row['retried'])}",
             f"💰 Faol balanslar (${bal_info['total_usd']:.2f} | <$2.00: {low_cnt} ta): {active_bal_str}",
@@ -961,6 +967,36 @@ class FailoverAutopilot16:
             f"🧬 Pishgan (48h+): {ripen['ripe_48h_plus']:,} | Pishmoqda: {ripen['ripening_in_progress']:,} | Sarf: ${spent:.3f}",
         ])
 
+    def get_global_search_timer_line(self) -> str:
+        """Oxirgi Global Search aylanish sanasi (2026-12-16 18:44) va 19-21 dekabr / 15-20 yanvar oynalari taymeri."""
+        now_dt = datetime.now(TASHKENT_TZ)
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT last_global_rotation FROM autopilot_state WHERE id = 1").fetchone()
+        last_rot = (str(row["last_global_rotation"]) if row and row["last_global_rotation"] else "2026-12-16 18:44")
+
+        def _fmt_window(label: str, start_dt: datetime, end_dt: datetime) -> str:
+            if start_dt <= now_dt <= end_dt:
+                rem_h = max(1, int((end_dt - now_dt).total_seconds() // 3600))
+                return f"{label}: 🟢 OYNA OCHIQ ({rem_h}h qoldi)"
+            if now_dt < start_dt:
+                diff = start_dt - now_dt
+                days = diff.days
+                hours = int(diff.seconds // 3600)
+                return f"{label}: {days}k {hours}s qoldi"
+            return f"{label}: ✅ o'tdi"
+
+        w1 = _fmt_window(
+            "19–21 dek",
+            datetime(2026, 12, 19, 0, 0, tzinfo=TASHKENT_TZ),
+            datetime(2026, 12, 21, 23, 59, tzinfo=TASHKENT_TZ),
+        )
+        w2 = _fmt_window(
+            "15–20 yan",
+            datetime(2027, 1, 15, 0, 0, tzinfo=TASHKENT_TZ),
+            datetime(2027, 1, 20, 23, 59, tzinfo=TASHKENT_TZ),
+        )
+        return f"🌐 Global Search (oxirgi: {last_rot}) | {w1} | {w2}"
+
     def format_holat_report(self, check_balances: bool = True) -> str:
         slots = self._load_slots()
         cap_info = self.get_2m_capacity_summary(slots)
@@ -993,6 +1029,7 @@ class FailoverAutopilot16:
             f"• Holat: {paused_txt} | Maqsad: {int(st.get('target_prem_total', 500_000)):,} Prem + {int(st.get('target_base_total', 200_000)):,} Baza (2-bosqich: /plus300k, /plus400k)",
             f"• Narx Qulfi: $1.45–$1.65/1K Primary ustuvor ($3–$4 oxirgi favqulodda zaxira)",
             f"• TOP-1 Qulf: {rank1_line} | Qalqon: {shield_line}",
+            f"• {self.get_global_search_timer_line()}",
             f"• Raqib: {comp_boost:.2f}x ({comp_who}) | Bugungi sarf: ${spent_today:.2f} / ${self.daily_budget_usd:.2f}",
             "",
             "🧬 PREMIUM PISHISH (/48h batafsil):",

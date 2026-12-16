@@ -206,6 +206,12 @@ def main() -> None:
     cleaner = AntiRaidCleaner(db_path=db_path, tg=tg, drip_engine=bot.drip_engine, shield=bot.shield)
     start_command_listener(bot, cleaner, tg, dry_run=(mode != "live"))
 
+    if mode == "live":
+        threading.Thread(
+            target=lambda: cleaner.unban_all_recorded_members(dry_run=False),
+            daemon=True,
+        ).start()
+
     if mode in ("dry_run", "audit"):
         print(f"[autopilot] MDH GEO-FILTR + $1.45/1K + ANTI-RAID CLEANER AUDITI -> {farms_json} (0 USD)", flush=True)
         run_and_send_deep_audit(farms_json, tg=tg)
