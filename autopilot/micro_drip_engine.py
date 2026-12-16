@@ -83,6 +83,38 @@ class MicroDripAntiSpamEngine:
             if "farm_id" not in cols:
                 conn.execute("ALTER TABLE premium_ripen_ledger ADD COLUMN farm_id TEXT NOT NULL DEFAULT ''")
 
+    def backfill_micro_test_premiums(self) -> int:
+        """
+        2026-12-16 11:05 (Toshkent) micro_test da yuborilgan 400 ta Premium buyurtmani
+        takrorlanmasdan (idempotent) premium_ripen_ledger ga qo'shadi.
+        """
+        # 2026-12-16 06:05:10 UTC = 11:05:10 Toshkent
+        mt_sent_ts = datetime(2026, 12, 16, 6, 5, 10, tzinfo=timezone.utc).timestamp()
+        batches = [
+            ("271973340", "f07_30d", "7. LordOfPanels [30d]", "30d", 100, 30),
+            ("112637195", "f02_30d", "2. 1xPanel [30d]", "30d", 100, 30),
+            ("112637201", "f02_15d", "2. 1xPanel [15d]", "15d", 100, 15),
+            ("271973346", "f07_15d", "7. LordOfPanels [15d]", "15d", 100, 15),
+        ]
+        added = 0
+        with self._lock, self._connect() as conn:
+            for oid, fid, fname, tier, qty, dur in batches:
+                exists = conn.execute(
+                    "SELECT 1 FROM premium_ripen_ledger WHERE order_id = ? LIMIT 1",
+                    (oid,),
+                ).fetchone()
+                if exists:
+                    continue
+                conn.execute(
+                    """
+                    INSERT INTO premium_ripen_ledger (order_id, farm_id, farm_name, tier, qty, sent_ts, ripen_ts, expires_ts)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (oid, fid, fname, tier, qty, mt_sent_ts, mt_sent_ts + 48 * 3600, mt_sent_ts + dur * 86400),
+                )
+                added += qty
+        return added
+
     @staticmethod
     def get_200k_corridor_multiplier(current_members: int) -> tuple[float, str]:
         """

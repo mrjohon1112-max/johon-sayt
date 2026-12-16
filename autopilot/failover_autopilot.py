@@ -125,7 +125,8 @@ class FailoverAutopilot16:
 
     HARD_PRICE_CEILING = dict(MAX_RATES_1K)
     PRIMARY_PRICE_CEILING = dict(PRIMARY_CEILING_1K)
-    LOW_BALANCE_THRESHOLD_USD = 5.00
+    LOW_BALANCE_THRESHOLD_USD = 2.00  # Faqat faol (balans to'ldirilgan) fermalar $2.00 dan tushganda bitta xabar
+    ACTIVE_FARM_MIN_BAL_USD = 0.05    # $0.00 zaxira fermalar spam qilmaydi
     BALANCE_ALERT_COOLDOWN_SEC = 4 * 3600
     TARGET_TOTAL_CAPACITY = 700_000   # 1-bosqich: 500K Prem + 200K Baza
     TARGET_PREM_CAPACITY = 500_000    # 1-bosqich: 500,000 Premium (~465K-475K pishgan)
@@ -157,6 +158,7 @@ class FailoverAutopilot16:
         self.shield = ShieldRadar()
         self.comp_spy = CompetitorSpy(self.db_path)
         self.drip_engine = MicroDripAntiSpamEngine(self.db_path)
+        self.drip_engine.backfill_micro_test_premiums()
         self._lock = threading.RLock()
         self._init_db()
 
@@ -373,21 +375,30 @@ class FailoverAutopilot16:
         results.sort(key=lambda x: x["id"])
 
         low_farms: List[Dict[str, Any]] = []
-        alerts_sent: List[str] = []
+        active_farms: List[Dict[str, Any]] = []
+        due_alert_lines: List[str] = []
 
         with self._lock, self._connect() as conn:
             for r in results:
                 if not r["ok"] or r["usd"] is None:
                     continue
                 usd = float(r["usd"])
-                prev = conn.execute("SELECT last_alert_ts FROM balance_alert_log WHERE farm_key = ?", (r["id"],)).fetchone()
+                prev = conn.execute(
+                    "SELECT last_alert_ts, last_balance_usd FROM balance_alert_log WHERE farm_key = ?",
+                    (r["id"],),
+                ).fetchone()
                 last_alert_ts = float(prev["last_alert_ts"]) if prev else 0.0
+                prev_bal = float(prev["last_balance_usd"]) if prev else 0.0
 
-                if usd < self.LOW_BALANCE_THRESHOLD_USD:
+                # Faqat balans to'ldirilgan (faol) fermalar: hozir > $0.05 yoki oldin > $0.50 bo'lgan
+                is_active_funded = (usd > self.ACTIVE_FARM_MIN_BAL_USD) or (prev_bal > 0.50)
+                if usd > self.ACTIVE_FARM_MIN_BAL_USD:
+                    active_farms.append(r)
+
+                if is_active_funded and usd < self.LOW_BALANCE_THRESHOLD_USD:
                     low_farms.append(r)
                     if send_alerts and (now_ts - last_alert_ts) >= self.BALANCE_ALERT_COOLDOWN_SEC:
-                        msg = f"⚠️ DIQQAT: {r['name']} balansi $5.00 dan tushdi (${usd:.2f} qoldi)! Uzluksiz ishlash uchun to'ldiring."
-                        alerts_sent.append(msg)
+                        due_alert_lines.append(f"• {r['name']}: ${usd:.2f} qoldi")
                         last_alert_ts = now_ts
 
                 conn.execute(
@@ -403,12 +414,19 @@ class FailoverAutopilot16:
                     (r["id"], r["name"], usd, last_alert_ts, t_str),
                 )
 
-        if send_alerts and alerts_sent:
-            self.tg.send("\n".join(alerts_sent))
+        alerts_sent: List[str] = []
+        if send_alerts and due_alert_lines:
+            combined_msg = "\n".join([
+                "⚠️ DIQQAT: Faol fermalar balansi $2.00 dan tushdi! Uzluksiz ishlash uchun to'ldiring:",
+                *due_alert_lines,
+            ])
+            self.tg.send(combined_msg)
+            alerts_sent.append(combined_msg)
 
         return {
             "checked": len(results),
             "total_usd": round(sum(float(r["usd"]) for r in results if r["ok"] and r["usd"] is not None), 2),
+            "active_farms": active_farms,
             "low_farms": low_farms,
             "alerts_sent": alerts_sent,
             "results": results,
@@ -858,6 +876,7 @@ class FailoverAutopilot16:
                 )
 
         low_cnt = len(bal_info.get("low_farms", []))
+        active_bal_str = ", ".join(f"{f['name'].split('. ', 1)[-1]} ${f['usd']:.2f}" for f in bal_info.get("active_farms", [])[:6]) or "yo'q"
         drop_lines = [f"• +{u['in_minutes']:04.1f} daq -> {u['tier_group']}: {u['qty']:,} ta" for u in upcoming[:6]] or ["• Navbat bo'sh"]
 
         return "\n".join([
@@ -866,8 +885,8 @@ class FailoverAutopilot16:
             f"👥 Guruh a'zolari: {members_now:,} (soatlik real o'sish: {delta:+d} ta)",
             f"🧬 Pishgan Premium (48h+): {ripen_stats['ripe_48h_plus']:,} | Pishayotgan (<48h): {ripen_stats['ripening_in_progress']:,} | 72h tugaydigan: {ripen_stats['expiring_72h']:,}",
             f"📦 Oxirgi soat: {int(h_row['cnt'])} ta tomchi ({h_qty:,} ta) | ♻️ Refill: {int(h_row['refills'])} | 🔁 Qayta urilgan: {int(h_row['retried'])}",
-            f"💰 Jami balans: ${bal_info['total_usd']:.2f} (<$5.00: {low_cnt} ta ferma) | O'rtacha 1K narx: ${avg_1k:.3f}/1K (Qulf <= $1.45)",
-            f"💵 Bugungi sarf: ${spent_today:.2f} / ${self.daily_budget_usd:.2f}",
+            f"💰 Faol balanslar (${bal_info['total_usd']:.2f} | <$2.00: {low_cnt} ta): {active_bal_str}",
+            f"💵 O'rtacha 1K: ${avg_1k:.3f} | Bugungi sarf: ${spent_today:.2f} / ${self.daily_budget_usd:.2f}",
             "",
             f"💧 KEYINGI TOMCHILAR JADVALI ({len(scheduled)} ta porsiya rejalashtirildi):",
             *drop_lines,
@@ -963,7 +982,10 @@ class FailoverAutopilot16:
         shield_line = f"🚨 FAOL ({float(st['shield_mult']):.2f}x | {st['shield_reason']})" if shield_active else "🛡️ Tinch (1.00x)"
         rank1_line = "👑 YOQILGAN (MONOPOLY_RANK1_LOCK 1.15x)" if bool(st["monopoly_mode"]) else "📈 Ramp rejimi"
 
-        low_lines = [f"• ⚠️ {f['name']}: ${f['usd']:.2f} (< $5.00!)" for f in bal.get("low_farms", [])[:8]] or ["• ✅ Barcha fermalar $5.00+"]
+        bal_lines = [
+            f"• {'⚠️' if f['usd'] < self.LOW_BALANCE_THRESHOLD_USD else '✅'} {f['name']}: ${f['usd']:.2f}" + (" (< $2.00!)" if f['usd'] < self.LOW_BALANCE_THRESHOLD_USD else "")
+            for f in bal.get("active_farms", [])
+        ] or ["• Faol balansli ferma topilmadi"]
         drop_lines = [f"• +{u['in_minutes']:04.1f} daq -> {u['tier_group']}: {u['qty']:,} ta" for u in upcoming] or ["• Navbat bo'sh"]
 
         return "\n".join([
@@ -979,8 +1001,8 @@ class FailoverAutopilot16:
             f"📦 SIG'IM (Primary <= $1.65 + Zaxira | Blacklist: {cap_info['blacklisted_count']} ta):",
             f"• Bo'sh umumiy: {cap_info['total_available_cap']:,} | Premium: {cap_info['prem_available_cap']:,}",
             "",
-            f"💰 BALANSLAR (Jami: ${bal.get('total_usd', 0.0):.2f} | <$5.00: {len(bal.get('low_farms', []))} ta):",
-            *low_lines,
+            f"💰 FAOL FERMALAR BALANSI (Jami: ${bal.get('total_usd', 0.0):.2f} | <$2.00: {len(bal.get('low_farms', []))} ta):",
+            *bal_lines,
             "",
             "💧 KEYINGI TOMCHILAR:",
             *drop_lines,
