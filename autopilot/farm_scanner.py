@@ -49,28 +49,51 @@ def load_configured_farms() -> List[Dict[str, str]]:
 
 RAW_16_FARMS = load_configured_farms()
 
-# 2-POG'ONALI NARX QULFI (1K uchun USD):
-# 1) Asosiy Primary / Arzon Zaxira: 45d/30d/20d <= $1.65/1K, 15d <= $1.10/1K (har doim 1-navbatda!)
-# 2) Favqulodda Zaxira (Emergency Failover): $1.66 - $4.00/1K (faqat barcha arzon fermalar to'xtaganda oxirgi zaxira)
+# ZERO-WASTE 1-QO'L (PRIMARY) 5 TA ASOSIY FERMA:
+# Faqat shu 5 ta ferma PRIMARY hisoblanadi; PRM4U FAILOVER_1 dan to'g'ridan-to'g'ri PRIMARY ga ko'tarilgan.
+PRIMARY_5_FARM_KEYS = ("lordofpanels", "1xpanel", "prm4u", "n1panel", "prosmm")
+
+
+def is_primary_5_farm(farm_name: str, api_url: str = "") -> bool:
+    blob = f"{farm_name} {api_url}".lower().replace(" ", "").replace("-", "").replace("_", "")
+    if "thelordofthepanels" in blob or "lordofpanels" in blob:
+        return True
+    if "1xpanel" in blob:
+        return True
+    if "prm4u" in blob:
+        return True
+    if "n1panel" in blob:
+        return True
+    if "prosmm" in blob:
+        return True
+    return False
+
+
+# ZERO-WASTE QAT'IY NARX QULFI (1K uchun USD):
+# - 30d Premium <= $1.45/1K (FAQAT Refill kafolatli!)
+# - 365d Non-Drop Baza <= $0.35/1K (FAQAT Refill kafolatli!)
+# - > $1.60/1K zaxira fermalar avtomatik pul sarflamaydi (faqat foydalanuvchi ruxsati bilan ochiladi)
 PRIMARY_CEILING_1K = {
-    "45d": 1.65,
-    "30d": 1.65,
-    "20d": 1.65,
+    "45d": 1.60,
+    "30d": 1.45,
+    "20d": 1.45,
     "15d": 1.10,
-    "base_365d": 0.65,
+    "base_365d": 0.35,
     "search_click": 0.95,
     "views": 0.15,
 }
 
 MAX_RATES_1K = {
-    "45d": 4.00,
-    "30d": 4.00,
-    "20d": 4.00,
-    "15d": 2.50,
-    "base_365d": 0.65,
+    "45d": 1.60,
+    "30d": 1.60,
+    "20d": 1.60,
+    "15d": 1.45,
+    "base_365d": 0.35,
     "search_click": 0.95,
     "views": 0.15,
 }
+
+MEMBER_TIERS = ("45d", "30d", "20d", "15d", "base_365d")
 
 NON_MEMBER_KEYWORDS = (
     "reaction", "реакц", "comment", "коммент", "poll", "vote", "опрос",
@@ -268,9 +291,15 @@ def scan_single_farm(farm: Dict[str, str]) -> Dict[str, Any]:
             continue
 
         refill_ok = has_refill_support(item, srv_name)
+        # ZERO-WASTE QOIDA: A'zo xizmatlarida No Refill (kafolatsiz) ID larni BUTUNLAY BLOKLASH!
+        if tier in MEMBER_TIERS and not refill_ok:
+            blocked_expensive += 1
+            continue
+
         cancel_ok = bool(item.get("cancel")) or str(item.get("cancel", "")).lower() in ("true", "1", "yes")
         eff_max = min(max_cap, 500_000)
-        is_emergency = rate > PRIMARY_CEILING_1K.get(tier, 1.65)
+        is_p5 = is_primary_5_farm(farm["name"], farm["url"])
+        is_emergency = (not is_p5) or (rate > PRIMARY_CEILING_1K.get(tier, 1.45))
 
         candidate = {
             "farm_id": f"{farm['id']}_{tier}",
@@ -286,6 +315,7 @@ def scan_single_farm(farm: Dict[str, str]) -> Dict[str, Any]:
             "max_cap_per_link": eff_max,
             "raw_max_cap": max_cap,
             "rate_per_1k": rate,
+            "is_primary_5": is_p5,
             "emergency_only": is_emergency,
             "refill": refill_ok,
             "cancel": cancel_ok,
@@ -318,20 +348,19 @@ def scan_single_farm(farm: Dict[str, str]) -> Dict[str, Any]:
     }
 
 
-def assign_failover_roles(all_slots: List[Dict[str, Any]], primary_per_tier: int = 3) -> List[Dict[str, Any]]:
+def assign_failover_roles(all_slots: List[Dict[str, Any]], primary_per_tier: int = 5) -> List[Dict[str, Any]]:
     by_tier: Dict[str, List[Dict[str, Any]]] = {}
     for s in all_slots:
         by_tier.setdefault(s["tier"], []).append(s)
 
     ordered: List[Dict[str, Any]] = []
     for tier in ("45d", "30d", "20d", "15d", "base_365d", "search_click", "views"):
-        # Ustuvorlik: avval <= $1.65/1K (not emergency), keyin refill + 100K+ + eng arzon narx; $3-$4 faqat EMERGENCY_FAILOVER
+        # Ustuvorlik: faqat 5 ta PRIMARY ferma (LordOfPanels, 1xPanel, PRM4U, N1Panel, ProSmm) + Refill + eng arzon narx
         group = sorted(
             by_tier.get(tier, []),
             key=lambda x: (
-                1 if x.get("emergency_only") else 0,
+                0 if (x.get("is_primary_5") and not x.get("emergency_only")) else 1,
                 0 if x.get("refill") else 1,
-                0 if int(x.get("max_cap_per_link", 0)) >= 100_000 else 1,
                 float(x["rate_per_1k"]),
                 -int(x["max_cap_per_link"]),
             ),
@@ -339,11 +368,11 @@ def assign_failover_roles(all_slots: List[Dict[str, Any]], primary_per_tier: int
         em_idx = 0
         for idx, slot in enumerate(group):
             slot["priority"] = idx + 1
-            if slot.get("emergency_only"):
-                em_idx += 1
-                slot["role"] = f"EMERGENCY_{em_idx}"
+            if slot.get("is_primary_5") and not slot.get("emergency_only"):
+                slot["role"] = "PRIMARY"
             else:
-                slot["role"] = "PRIMARY" if idx < primary_per_tier else f"FAILOVER_{idx - primary_per_tier + 1}"
+                em_idx += 1
+                slot["role"] = f"LOCKED_BACKUP_{em_idx}"
             ordered.append(slot)
     return ordered
 

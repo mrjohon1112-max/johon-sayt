@@ -298,25 +298,6 @@ class AntiRaidCleaner:
                 (uid, is_prem, now_ts, was_ripening, was_ripe, attr_fid, attr_fname, attr_oid),
             )
 
-            # Avtomatik almashtirish buferi (>= 10 ta yig'ilganda drip_queue ga tashlanadi)
-            tier_group = "prem" if is_prem else "base_365d"
-            buf_row = conn.execute(
-                "SELECT pending_qty FROM drop_replacement_buffer WHERE tier_group = ?",
-                (tier_group,),
-            ).fetchone()
-            new_pending = (int(buf_row["pending_qty"]) if buf_row else 0) + 1
-            queued_qty = 0
-            if new_pending >= 10:
-                queued_qty = new_pending
-                new_pending = 0
-            conn.execute(
-                """
-                INSERT INTO drop_replacement_buffer (tier_group, pending_qty) VALUES (?, ?)
-                ON CONFLICT(tier_group) DO UPDATE SET pending_qty = excluded.pending_qty
-                """,
-                (tier_group, new_pending),
-            )
-
         deducted = False
         if is_prem:
             deducted = self.drip_engine.deduct_premium_drop(
@@ -326,14 +307,14 @@ class AntiRaidCleaner:
                 count=1,
             )
 
-        if queued_qty >= 10 and not dry_run:
-            self.drip_engine.enqueue_drop_replacement(tier_group, queued_qty)
-
+        # ZERO-WASTE QOIDA: darhol pul sarflab yangi buyurtma urmaymiz!
+        # Avval failover_autopilot.check_orders_retry_and_refill() bepul panel Refill yuboradi;
+        # faqat Refill 24 soatda bermasa yoki 30d tugashiga <= 72h qolsa yangi tomchi navbatga qo'shiladi.
         return {
             "user_id": uid,
             "is_premium": bool(is_prem),
             "deducted": deducted,
-            "queued_replacement": queued_qty,
+            "queued_replacement": 0,
             "farm_name": attr_fname,
         }
 

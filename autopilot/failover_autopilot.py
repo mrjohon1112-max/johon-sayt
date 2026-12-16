@@ -13,7 +13,16 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from competitor_spy import CompetitorSpy
-from farm_scanner import MAX_RATES_1K, PRIMARY_CEILING_1K, api_post, is_cis_geo_allowed, load_configured_farms, to_usd
+from farm_scanner import (
+    MAX_RATES_1K,
+    MEMBER_TIERS,
+    PRIMARY_CEILING_1K,
+    api_post,
+    is_cis_geo_allowed,
+    is_primary_5_farm,
+    load_configured_farms,
+    to_usd,
+)
 from micro_drip_engine import MicroDripAntiSpamEngine
 from shield_radar import ShieldRadar
 
@@ -253,6 +262,8 @@ class FailoverAutopilot16:
                 conn.execute("ALTER TABLE autopilot_state ADD COLUMN boost_until_ts REAL NOT NULL DEFAULT 0.0")
             if "last_global_rotation" not in st_cols:
                 conn.execute("ALTER TABLE autopilot_state ADD COLUMN last_global_rotation TEXT NOT NULL DEFAULT '2026-12-16 18:44'")
+            if "allow_expensive_backup" not in st_cols:
+                conn.execute("ALTER TABLE autopilot_state ADD COLUMN allow_expensive_backup INTEGER NOT NULL DEFAULT 0")
             conn.execute(
                 "UPDATE autopilot_state SET last_global_rotation = '2026-12-16 18:44' WHERE id = 1 AND (last_global_rotation IS NULL OR last_global_rotation = '')"
             )
@@ -262,6 +273,10 @@ class FailoverAutopilot16:
                 conn.execute("ALTER TABLE failover_orders ADD COLUMN retried INTEGER NOT NULL DEFAULT 0")
             if "refill_requested" not in fo_cols:
                 conn.execute("ALTER TABLE failover_orders ADD COLUMN refill_requested INTEGER NOT NULL DEFAULT 0")
+            if "refill_requested_ts" not in fo_cols:
+                conn.execute("ALTER TABLE failover_orders ADD COLUMN refill_requested_ts REAL NOT NULL DEFAULT 0.0")
+            if "replacement_queued" not in fo_cols:
+                conn.execute("ALTER TABLE failover_orders ADD COLUMN replacement_queued INTEGER NOT NULL DEFAULT 0")
 
     def _load_slots(self) -> List[Dict[str, Any]]:
         if not self.farms_json_path.exists():
@@ -569,7 +584,8 @@ class FailoverAutopilot16:
                 "SELECT COALESCE(SUM(cost_usd), 0.0) AS s FROM failover_orders WHERE date_str = ?",
                 (today,),
             ).fetchone()["s"])
-            rem_budget = max(0.0, self.daily_budget_usd - spent_today)
+            eff_budget, _ = self.get_effective_daily_budget()
+            rem_budget = max(0.0, eff_budget - spent_today)
 
             for r in rows:
                 s = slot_map.get(r["farm_id"])
@@ -610,7 +626,7 @@ class FailoverAutopilot16:
                     retry_qty = int(r["quantity"])
                     alerts.append(f"⏱️ {r['farm_name']} #{r['order_id']} 20 daq Pendingda qoldi -> bekor qilindi va zaxiradan qayta urilmoqda!")
 
-                # 3. Auto-Refill (bepul qoplash — partial, qoldiq yoki >5% drop bo'lganda)
+                # 3. ZERO-WASTE Auto-Refill: drop aniqlanganda AVVAL bepul panel Refill yuboriladi!
                 order_drop_cnt = 0
                 has_ml = conn.execute(
                     "SELECT name FROM sqlite_master WHERE type='table' AND name='member_leaves'"
@@ -624,12 +640,27 @@ class FailoverAutopilot16:
                 if s.get("refill") and not int(r["refill_requested"]) and (
                     "partial" in low_st
                     or (age_sec >= 12 * 3600 and "completed" in low_st and remains > 0)
-                    or (int(r["quantity"]) >= 20 and order_drop_pct > 5.0)
+                    or (order_drop_cnt > 0 and age_sec >= 1800)
                 ):
                     ref_res = client.refill(r["order_id"])
-                    conn.execute("UPDATE failover_orders SET refill_requested = 1 WHERE id = ?", (r["id"],))
+                    conn.execute(
+                        "UPDATE failover_orders SET refill_requested = 1, refill_requested_ts = ? WHERE id = ?",
+                        (now_ts, r["id"]),
+                    )
                     if "refill" in ref_res:
-                        alerts.append(f"♻️ Auto-Refill yuborildi ({order_drop_pct:.1f}% drop): {r['farm_name']} #{r['order_id']} -> Refill #{ref_res['refill']}")
+                        alerts.append(f"♻️ Bepul Refill yuborildi ({order_drop_cnt} drop / {order_drop_pct:.1f}%): {r['farm_name']} #{r['order_id']} -> Refill #{ref_res['refill']}")
+
+                # 3b. ZERO-WASTE Almashtirish: FAQAT Refill 24 soatda bermasa YOKI 30d tugashiga <= 72h qolsa yangi tomchi!
+                ref_ts = float(r["refill_requested_ts"] or 0.0) if "refill_requested_ts" in r.keys() else 0.0
+                rep_q = int(r["replacement_queued"] or 0) if "replacement_queued" in r.keys() else 0
+                refill_timed_out_24h = bool(int(r["refill_requested"])) and ref_ts > 0 and (now_ts - ref_ts) >= 24 * 3600
+                near_expiry_72h = (float(r["expires_ts"]) - now_ts) <= 72 * 3600
+                if (not rep_q) and order_drop_cnt >= 10 and (refill_timed_out_24h or near_expiry_72h):
+                    tg_rep = "prem" if int(r["is_premium"]) else "base_365d"
+                    self.drip_engine.enqueue_drop_replacement(tg_rep, order_drop_cnt)
+                    conn.execute("UPDATE failover_orders SET replacement_queued = 1 WHERE id = ?", (r["id"],))
+                    why = "Refill 24h bermadi" if refill_timed_out_24h else "30d muddati <=72h"
+                    alerts.append(f"🔄 Zero-Waste almashtirish ({why}): {r['farm_name']} #{r['order_id']} uchun +{order_drop_cnt} ta tomchi navbatga qo'shildi.")
 
                 # 4. Darhol zaxiradagi keyingi arzon (<= $1.45/1K) fermadan qayta urish
                 if retry_qty >= 10 and rem_budget > 0.05:
@@ -670,16 +701,30 @@ class FailoverAutopilot16:
         dispatched_total = 0
 
         bl = {r["farm_id"] for r in conn.execute("SELECT farm_id FROM large_group_blacklist").fetchall()}
+        st_bk = conn.execute("SELECT allow_expensive_backup FROM autopilot_state WHERE id = 1").fetchone()
+        allow_exp_backup = bool(int(st_bk["allow_expensive_backup"])) if st_bk else False
 
-        enriched: List[tuple[tuple[int, int, int, int, int, float], Dict[str, Any], int]] = []
+        enriched: List[tuple[tuple[int, int, float, float], Dict[str, Any], int]] = []
         for s in candidates:
             if s["farm_id"] in bl:
                 continue
 
             tier = s.get("tier", "")
             rate = float(s["rate_per_1k"])
-            ceiling = self.HARD_PRICE_CEILING.get(tier, 4.00)
-            if rate > ceiling:
+
+            # ZERO-WASTE QOIDA 1: A'zo tariflarida No Refill (kafolatsiz) xizmatlarga HECH QACHON buyurtma berilmasin!
+            if tier in MEMBER_TIERS and not s.get("refill"):
+                continue
+
+            # ZERO-WASTE QOIDA 2: Faqat 5 ta PRIMARY ferma va <= $1.45/1K (30d) / <= $0.35/1K (365d).
+            # Qimmat ($1.60+/1K) yoki zaxira fermalar faqat foydalanuvchi ruxsati (allow_expensive_backup=1) bilan ochiladi!
+            is_p5 = bool(s.get("is_primary_5")) or is_primary_5_farm(str(s.get("name", "")), str(s.get("api_url", "")))
+            primary_ceil = self.PRIMARY_PRICE_CEILING.get(tier, 1.45)
+            if (not is_p5 or rate > primary_ceil) and not allow_exp_backup:
+                continue
+
+            ceiling = self.HARD_PRICE_CEILING.get(tier, 1.60)
+            if rate > ceiling and not allow_exp_backup:
                 continue
 
             # QAT'IY MDH/O'ZBEKISTON GEO-FILTRI (search_click va views uchun)
@@ -706,13 +751,8 @@ class FailoverAutopilot16:
             load_ratio = active_used / float(max_cap)
             congested = 1 if (load_ratio >= 0.50 or pending_1h >= 4) else 0
 
-            # 2-pog'onali narx himoyasi: $1.45-$1.65/1K Primary har doim 1-navbatda, $3-$4 faqat eng oxirgi EMERGENCY!
-            primary_ceil = self.PRIMARY_PRICE_CEILING.get(tier, 1.65)
-            is_emergency = 1 if (rate > primary_ceil or s.get("emergency_only")) else 0
-            has_refill = 0 if s.get("refill") else 1
-            large_cap = 0 if max_cap >= 100_000 else 1
-            is_primary_role = 0 if s.get("role") == "PRIMARY" else 1
-            sort_key = (is_emergency, congested, has_refill, large_cap, is_primary_role, rate)
+            # 5 ta PRIMARY ferma o'rtasida TENG TAQSIMOT (eng kam yuklangan + eng arzon Refill)
+            sort_key = (0 if is_p5 else 1, congested, round(load_ratio, 3), rate)
             enriched.append((sort_key, s, rem_cap))
 
         enriched.sort(key=lambda item: item[0])
@@ -721,7 +761,7 @@ class FailoverAutopilot16:
         if not ready or needed_qty <= 0:
             return logs, failover_notes, spent, dispatched_total
 
-        primary_count = min(3, len(ready))
+        primary_count = min(5, len(ready))
         qty_left = needed_qty
 
         for idx, (slot, rem_cap) in enumerate(ready):
@@ -895,7 +935,8 @@ class FailoverAutopilot16:
                 )
 
         low_cnt = len(bal_info.get("low_farms", []))
-        active_bal_str = ", ".join(f"{f['name'].split('. ', 1)[-1]} ${f['usd']:.2f}" for f in bal_info.get("active_farms", [])[:6]) or "yo'q"
+        p5_bal_str = self.get_primary_5_balances_str(bal_info)
+        eff_budget, budget_label = self.get_effective_daily_budget(int(st.get("target_prem_total", 500_000)))
         drop_lines = [f"• +{u['in_minutes']:04.1f} daq -> {u['tier_group']}: {u['qty']:,} ta" for u in upcoming[:6]] or ["• Navbat bo'sh"]
         leave_stats = self.get_hourly_leave_and_drop_stats(3600)
         high_drop_lines = [
@@ -907,13 +948,13 @@ class FailoverAutopilot16:
             f"🕒 SOATLIK ANIQ HISOBOT ({t_str}){' [DRY-RUN]' if dry_run else ''}{' [PAUZA]' if paused else ''}",
             *([rank1_note] if rank1_note else []),
             f"👥 Guruh a'zolari: {members_now:,} (soatlik real o'sish: {delta:+d} ta)",
-            f"📉 Oxirgi soat chiqib ketdi: {leave_stats['left_total']:,} ta (shundan Premium: {leave_stats['left_premium']:,} ta)",
+            f"🧬 Pishgan Premium (48h+): {ripen_stats['ripe_48h_plus']:,} | Pishayotgan (<48h): {ripen_stats['ripening_in_progress']:,} | 72h tugaydigan: {ripen_stats['expiring_72h']:,}",
+            f"📉 Oxirgi soat chiqib ketdi: {leave_stats['left_total']:,} ta (Premium: {leave_stats['left_premium']:,} ta)",
+            f"♻️ Bepul Refill yuborildi: {int(h_row['refills'])} ta | 📦 Oxirgi soat tomchi: {int(h_row['cnt'])} ta ({h_qty:,} ta) | 🔁 Qayta urilgan: {int(h_row['retried'])}",
             *high_drop_lines,
             self.get_global_search_timer_line(),
-            f"🧬 Pishgan Premium (48h+): {ripen_stats['ripe_48h_plus']:,} | Pishayotgan (<48h): {ripen_stats['ripening_in_progress']:,} | 72h tugaydigan: {ripen_stats['expiring_72h']:,}",
-            f"📦 Oxirgi soat: {int(h_row['cnt'])} ta tomchi ({h_qty:,} ta) | ♻️ Refill: {int(h_row['refills'])} | 🔁 Qayta urilgan: {int(h_row['retried'])}",
-            f"💰 Faol balanslar (${bal_info['total_usd']:.2f} | <$2.00: {low_cnt} ta): {active_bal_str}",
-            f"💵 O'rtacha 1K: ${avg_1k:.3f} | Bugungi sarf: ${spent_today:.2f} / ${self.daily_budget_usd:.2f}",
+            f"💰 5 ta PRIMARY ferma balansi (Jami: ${bal_info['total_usd']:.2f} | <$2: {low_cnt} ta): {p5_bal_str}",
+            f"💵 Byudjet [{budget_label}]: ${spent_today:.2f} / ${eff_budget:.2f} | O'rtacha 1K: ${avg_1k:.3f}",
             "",
             f"💧 KEYINGI TOMCHILAR JADVALI ({len(scheduled)} ta porsiya rejalashtirildi):",
             *drop_lines,
@@ -950,7 +991,8 @@ class FailoverAutopilot16:
                 "SELECT COALESCE(SUM(cost_usd), 0.0) AS s FROM failover_orders WHERE date_str = ?",
                 (today,),
             ).fetchone()["s"])
-            rem_budget = max(0.0, self.daily_budget_usd - spent_today)
+            eff_budget, _ = self.get_effective_daily_budget()
+            rem_budget = max(0.0, eff_budget - spent_today)
 
             for drop in due:
                 tg_name = drop["tier_group"]
@@ -987,6 +1029,34 @@ class FailoverAutopilot16:
             *(["🔄 Avto-Zaxira:"] + all_failovers if all_failovers else []),
             f"🧬 Pishgan (48h+): {ripen['ripe_48h_plus']:,} | Pishmoqda: {ripen['ripening_in_progress']:,} | Sarf: ${spent:.3f}",
         ])
+
+    def get_effective_daily_budget(self, target_prem_total: int = 500_000) -> tuple[float, str]:
+        """
+        ZERO-WASTE BYUDJET VA TEZLIK QULFI (500K marra uchun ~$630-$680):
+        - 500,000 tirik/pishgan Premium yig'ilgach -> HOLD rejimi: $18.67/kun qulfi.
+        - 17-18 dekabr (19-dekabr 18:00 gacha) -> Yumshoq Start ($30.00/kun).
+        - 19-dekabr 18:00 / 20-dekabrdan -> 5-ferma teng taqsimotda $90.00/kun ($85-$90/kun).
+        """
+        ripen = self.drip_engine.get_exact_ripen_stats()
+        live_prem = ripen["ripe_48h_plus"] + ripen["ripening_in_progress"]
+        if live_prem >= max(100_000, int(target_prem_total)):
+            return 18.67, "HOLD ($18.67/kun — 500K saqlash)"
+
+        now_dt = datetime.now(TASHKENT_TZ)
+        full_ramp_start = datetime(2026, 12, 19, 18, 0, tzinfo=TASHKENT_TZ)
+        if now_dt < full_ramp_start:
+            return 30.00, "Yumshoq Start 17–18 dek ($30/kun)"
+        return 90.00, "5-Ferma Teng Taqsimot ($85–$90/kun)"
+
+    def get_primary_5_balances_str(self, bal_info: Dict[str, Any]) -> str:
+        """5 ta asosiy PRIMARY ferma (LordOfPanels, 1xPanel, PRM4U, N1Panel, ProSmm) balanslarini aniq ko'rsatadi."""
+        p5_rows: List[str] = []
+        for r in bal_info.get("results", []):
+            if is_primary_5_farm(str(r.get("name", "")), str(r.get("url", ""))):
+                short = str(r.get("name", "")).split(". ", 1)[-1]
+                usd = r.get("usd")
+                p5_rows.append(f"{short} ${float(usd):.2f}" if (r.get("ok") and usd is not None) else f"{short} N/A")
+        return ", ".join(p5_rows) if p5_rows else "topilmadi"
 
     def get_hourly_leave_and_drop_stats(self, window_sec: int = 3600) -> Dict[str, Any]:
         """
@@ -1141,10 +1211,8 @@ class FailoverAutopilot16:
         shield_line = f"🚨 FAOL ({float(st['shield_mult']):.2f}x | {st['shield_reason']})" if shield_active else "🛡️ Tinch (1.00x)"
         rank1_line = "👑 YOQILGAN (MONOPOLY_RANK1_LOCK 1.15x)" if bool(st["monopoly_mode"]) else "📈 Ramp rejimi"
 
-        bal_lines = [
-            f"• {'⚠️' if f['usd'] < self.LOW_BALANCE_THRESHOLD_USD else '✅'} {f['name']}: ${f['usd']:.2f}" + (" (< $2.00!)" if f['usd'] < self.LOW_BALANCE_THRESHOLD_USD else "")
-            for f in bal.get("active_farms", [])
-        ] or ["• Faol balansli ferma topilmadi"]
+        p5_bal_str = self.get_primary_5_balances_str(bal)
+        eff_budget, budget_label = self.get_effective_daily_budget(int(st.get("target_prem_total", 500_000)))
         drop_lines = [f"• +{u['in_minutes']:04.1f} daq -> {u['tier_group']}: {u['qty']:,} ta" for u in upcoming] or ["• Navbat bo'sh"]
         leave_stats = self.get_hourly_leave_and_drop_stats(3600)
         high_drop_lines = [
@@ -1153,23 +1221,23 @@ class FailoverAutopilot16:
         ]
 
         return "\n".join([
-            f"📊 JONLI AVTOPILOT HOLATI ({now_tashkent()})",
-            f"• Holat: {paused_txt} | Maqsad: {int(st.get('target_prem_total', 500_000)):,} Prem + {int(st.get('target_base_total', 200_000)):,} Baza (2-bosqich: /plus300k, /plus400k)",
-            f"• Narx Qulfi: $1.45–$1.65/1K Primary ustuvor ($3–$4 oxirgi favqulodda zaxira)",
+            f"📊 JONLI AVTOPILOT HOLATI — ZERO-WASTE ({now_tashkent()})",
+            f"• Holat: {paused_txt} | Maqsad: {int(st.get('target_prem_total', 500_000)):,} Prem + {int(st.get('target_base_total', 200_000)):,} Baza",
+            f"• Qulf: FAQAT 5 ta PRIMARY (Refill-ONLY: 30d <= $1.45, 365d <= $0.35; >$1.60 qulflangan)",
             f"• TOP-1 Qulf: {rank1_line} | Qalqon: {shield_line}",
             f"• {self.get_global_search_timer_line()}",
-            f"• 📉 Oxirgi soat chiqib ketdi: {leave_stats['left_total']:,} ta (shundan Premium: {leave_stats['left_premium']:,} ta)",
+            f"• 📉 Oxirgi soat chiqib ketdi: {leave_stats['left_total']:,} ta (Premium: {leave_stats['left_premium']:,} ta)",
             *high_drop_lines,
-            f"• Raqib: {comp_boost:.2f}x ({comp_who}) | Bugungi sarf: ${spent_today:.2f} / ${self.daily_budget_usd:.2f}",
+            f"• Byudjet [{budget_label}]: ${spent_today:.2f} / ${eff_budget:.2f} | Raqib: {comp_boost:.2f}x ({comp_who})",
             "",
             "🧬 PREMIUM PISHISH (/48h batafsil):",
             f"• ✅ Pishgan (48h+): {ripen['ripe_48h_plus']:,} | ⏳ Pishmoqda: {ripen['ripening_in_progress']:,} | ♻️ 72h: {ripen['expiring_72h']:,}",
             "",
-            f"📦 SIG'IM (Primary <= $1.65 + Zaxira | Blacklist: {cap_info['blacklisted_count']} ta):",
+            f"📦 SIG'IM (5 ta PRIMARY Refill | Blacklist: {cap_info['blacklisted_count']} ta):",
             f"• Bo'sh umumiy: {cap_info['total_available_cap']:,} | Premium: {cap_info['prem_available_cap']:,}",
             "",
-            f"💰 FAOL FERMALAR BALANSI (Jami: ${bal.get('total_usd', 0.0):.2f} | <$2.00: {len(bal.get('low_farms', []))} ta):",
-            *bal_lines,
+            f"💰 5 TA PRIMARY FERMA BALANSI (Jami: ${bal.get('total_usd', 0.0):.2f} | <$2.00: {len(bal.get('low_farms', []))} ta):",
+            f"• {p5_bal_str}",
             "",
             "💧 KEYINGI TOMCHILAR:",
             *drop_lines,
@@ -1193,6 +1261,14 @@ class FailoverAutopilot16:
             return self.set_paused(False)
         if cmd == "/pause":
             return self.set_paused(True)
+        if cmd == "/unlock_backup":
+            with self._lock, self._connect() as conn:
+                conn.execute("UPDATE autopilot_state SET allow_expensive_backup = 1 WHERE id = 1")
+            return "🔓 Qimmat zaxira fermalar ($1.60+/1K) sizning ruxsatingiz bilan ochildi. Qayta qulflash: /lock_backup"
+        if cmd == "/lock_backup":
+            with self._lock, self._connect() as conn:
+                conn.execute("UPDATE autopilot_state SET allow_expensive_backup = 0 WHERE id = 1")
+            return "🔒 Qimmat zaxira fermalar ($1.60+/1K) qulflandi — faqat 5 ta PRIMARY Refill ferma ishlaydi."
         if cmd == "/comp":
             return self.comp_spy.handle_command(text)
         return None
