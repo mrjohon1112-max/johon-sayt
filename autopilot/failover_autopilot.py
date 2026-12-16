@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from competitor_spy import CompetitorSpy
-from farm_scanner import MAX_RATES_1K, api_post, load_configured_farms, to_usd
+from farm_scanner import MAX_RATES_1K, api_post, is_cis_geo_allowed, load_configured_farms, to_usd
 from micro_drip_engine import MicroDripAntiSpamEngine
 from shield_radar import ShieldRadar
 
@@ -603,6 +603,10 @@ class FailoverAutopilot16:
             ceiling = self.HARD_PRICE_CEILING.get(tier, 1.45)
             # QAT'IY NARX QULFI: > $1.45/1K (15d uchun > $1.10/1K) umuman qabul qilinmaydi!
             if rate > ceiling:
+                continue
+
+            # QAT'IY MDH/O'ZBEKISTON GEO-FILTRI (search_click va views uchun)
+            if tier in ("search_click", "views") and not is_cis_geo_allowed(str(s.get("service_name", ""))):
                 continue
 
             cd = conn.execute("SELECT cooldown_until_ts FROM farm_cooldowns WHERE farm_id = ?", (s["farm_id"],)).fetchone()

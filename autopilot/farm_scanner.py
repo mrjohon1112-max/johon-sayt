@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -77,6 +78,33 @@ SMALL_GROUP_RESTRICTIONS = (
     "less than 50k", "only new channel", "only empty", "только для мал", "не для больших",
     "до 50к", "до 10к", "до 20к", "не супергруп", "маленьк",
 )
+
+# QAT'IY MDH / O'ZBEKISTON GEO-FILTRI (search_click va views uchun):
+# India, Arab, Iran, USA, Brazil, Mix/Worldwide bloklanadi; faqat RU/Russia/CIS/СНГ/UZ/Россия/HQ Real o'tadi!
+GEO_BLOCK_RE = re.compile(
+    r"(?:^|[\s\[\]\(\)\|/\-_,.:;+])("
+    r"india|indian|arab|arabic|iran|iranian|usa|u\.s\.a|united\s*states|us|"
+    r"brazil|brazilian|mix|mixed|worldwide|global\s*mix|ww|china|chinese|"
+    r"vietnam|indonesia|pakistan|egypt|nigeria|turkey|turkish|latam|africa"
+    r")(?:$|[\s\[\]\(\)\|/\-_,.:;+])",
+    re.IGNORECASE,
+)
+
+GEO_CIS_ALLOW_RE = re.compile(
+    r"(?:^|[\s\[\]\(\)\|/\-_,.:;+])("
+    r"ru|rus|russia|russian|cis|снг|uz|uzb|uzbek|uzbekistan|россия|рф|рус|"
+    r"hq\s*real|hq|real"
+    r")(?:$|[\s\[\]\(\)\|/\-_,.:;+])",
+    re.IGNORECASE,
+)
+
+
+def is_cis_geo_allowed(name: str, category: str = "") -> bool:
+    """search_click va views uchun qat'iy MDH/O'zbekiston GEO-filtri."""
+    blob = f"{name} {category}"
+    if GEO_BLOCK_RE.search(blob):
+        return False
+    return bool(GEO_CIS_ALLOW_RE.search(blob))
 
 
 def default_farms_json_path() -> str:
@@ -175,7 +203,7 @@ def scan_single_farm(farm: Dict[str, str]) -> Dict[str, Any]:
         err = bal_res.get("error", "Balans olinmadi") if isinstance(bal_res, dict) else "Xato javob"
         return {
             "farm": farm, "ok": False, "error": err, "balance": 0.0, "balance_usd": 0.0,
-            "currency": "USD", "matched": [], "blocked_expensive": 0, "blocked_small_group": 0,
+            "currency": "USD", "matched": [], "blocked_expensive": 0, "blocked_small_group": 0, "blocked_geo": 0,
         }
 
     balance = float(bal_res.get("balance", 0.0))
@@ -186,12 +214,13 @@ def scan_single_farm(farm: Dict[str, str]) -> Dict[str, Any]:
     if not isinstance(srv_res, list):
         return {
             "farm": farm, "ok": False, "error": "Services ro'yxati kelmadi", "balance": balance,
-            "balance_usd": balance_usd, "currency": currency, "matched": [], "blocked_expensive": 0, "blocked_small_group": 0,
+            "balance_usd": balance_usd, "currency": currency, "matched": [], "blocked_expensive": 0, "blocked_small_group": 0, "blocked_geo": 0,
         }
 
     best_by_tier: Dict[str, Dict[str, Any]] = {}
     blocked_expensive = 0
     blocked_small_group = 0
+    blocked_geo = 0
 
     for item in srv_res:
         srv_name = str(item.get("name", ""))
@@ -220,6 +249,11 @@ def scan_single_farm(farm: Dict[str, str]) -> Dict[str, Any]:
             blocked_small_group += 1
             continue
 
+        # 3. Qat'iy MDH/O'zbekiston GEO-filtri (search_click va views uchun)
+        if tier in ("search_click", "views") and not is_cis_geo_allowed(srv_name, srv_cat):
+            blocked_geo += 1
+            continue
+
         if max_cap < 5000:
             continue
 
@@ -244,6 +278,7 @@ def scan_single_farm(farm: Dict[str, str]) -> Dict[str, Any]:
             "refill": refill_ok,
             "cancel": cancel_ok,
             "large_group_ok": max_cap >= 50_000,
+            "geo_cis": (tier not in ("search_click", "views")) or True,
             "currency": currency,
             "enabled": True,
         }
@@ -267,6 +302,7 @@ def scan_single_farm(farm: Dict[str, str]) -> Dict[str, Any]:
         "matched": list(best_by_tier.values()),
         "blocked_expensive": blocked_expensive,
         "blocked_small_group": blocked_small_group,
+        "blocked_geo": blocked_geo,
     }
 
 

@@ -84,15 +84,21 @@ class MicroDripAntiSpamEngine:
     @staticmethod
     def get_200k_corridor_multiplier(current_members: int) -> tuple[float, str]:
         """
-        180K - 235K oralig'ida spam filtridan yumshoq o'tkazadi (0.80x -> 1.0x),
-        235K dan o'tgandan keyin esa bemalol 1.15x silliq tezlanish beradi.
+        180K - 235K hamda 900K - 1.2M chegara nuqtalarida spam filtridan yumshoq S-egri koridor
+        (0.82x -> 1.00x) bilan o'tkazadi, undan o'tgach esa bemalol 1.15x silliq tezlanish beradi.
         """
         if 180_000 <= current_members <= 235_000:
             progress = (current_members - 180_000) / 55_000.0
-            mult = round(0.80 + 0.20 * abs(math.cos(progress * math.pi)), 3)
-            return mult, f"200K+ Silliq Koridor ({mult:.2f}x)"
+            s_curve = 0.5 - 0.5 * math.cos(progress * math.pi)
+            mult = round(0.82 + 0.18 * s_curve, 3)
+            return mult, f"200K+ S-Koridor ({mult:.2f}x)"
+        if 900_000 <= current_members <= 1_200_000:
+            progress = (current_members - 900_000) / 300_000.0
+            s_curve = 0.5 - 0.5 * math.cos(progress * math.pi)
+            mult = round(0.82 + 0.18 * s_curve, 3)
+            return mult, f"1M+ S-Koridor ({mult:.2f}x)"
         if current_members > 235_000:
-            return 1.15, "235K+ Ochiq Tezlanish (1.15x)"
+            return 1.15, "235K+/1.2M+ Ochiq Tezlanish (1.15x)"
         return 1.0, "Standart Kirish (1.00x)"
 
     def get_hourly_targets(
@@ -214,6 +220,21 @@ class MicroDripAntiSpamEngine:
                 ph = ",".join("?" for _ in ids)
                 conn.execute(f"UPDATE drip_queue SET executed = 1 WHERE id IN ({ph})", ids)
             return [dict(r) for r in rows]
+
+    def enqueue_counter_push(self, qty: int) -> None:
+        """Raid hujumida ban qilingan/chiqib ketgan botlar o'rniga 1.65x MDH Search Click va 30d/45d Prem navbatga qo'shadi."""
+        q = max(10, int(qty))
+        now_ts = time.time()
+        t_str = now_tashkent()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "INSERT INTO drip_queue (tier_group, qty, execute_after_ts, executed, created_tashkent) VALUES ('prem', ?, ?, 0, ?)",
+                (q, now_ts + 30, t_str),
+            )
+            conn.execute(
+                "INSERT INTO drip_queue (tier_group, qty, execute_after_ts, executed, created_tashkent) VALUES ('search_click', ?, ?, 0, ?)",
+                (q, now_ts + 45, t_str),
+            )
 
     def get_upcoming_drops(self, limit: int = 12) -> List[Dict[str, Any]]:
         """Navbatda kutayotgan keyingi tomchilar jadvalini qaytaradi (Telegram hisobot uchun)."""

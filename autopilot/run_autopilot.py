@@ -6,6 +6,7 @@ import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
+from anti_raid_cleaner import AntiRaidCleaner
 from deep_audit import run_and_send_deep_audit
 from farm_scanner import default_farms_json_path, scan_all_16_farms
 from failover_autopilot import (
@@ -26,7 +27,7 @@ def default_db_path() -> str:
     return "data/autopilot.db"
 
 
-def start_command_listener(bot: FailoverAutopilot16, tg: TgBotReporter, dry_run: bool) -> None:
+def start_command_listener(bot: FailoverAutopilot16, cleaner: AntiRaidCleaner, tg: TgBotReporter, dry_run: bool) -> None:
     """
     Telegram bot komandalari (/holat, /48h, /rank1, /hujum, /comp, /start_auto, /pause):
     1) Lokal HTTP ko'prik (127.0.0.1:8788/command)
@@ -110,11 +111,17 @@ def start_command_listener(bot: FailoverAutopilot16, tg: TgBotReporter, dry_run:
                 res = tg._call("getUpdates", {
                     "offset": offset,
                     "timeout": 20,
-                    "allowed_updates": json.dumps(["message", "channel_post"]),
+                    "allowed_updates": json.dumps(["message", "channel_post", "chat_member"]),
                 })
                 if res.get("ok"):
                     for upd in res.get("result", []):
                         offset = max(offset, int(upd.get("update_id", 0)) + 1)
+                        # 1. Anti-Raid & Auto-Cleaner (0.2s ichida guruhni tozalash)
+                        try:
+                            cleaner.handle_update(upd, dry_run=dry_run)
+                        except Exception as ce:
+                            print(f"[anti_raid] xato: {ce}", flush=True)
+                        # 2. Admin komandalari
                         msg = upd.get("message") or upd.get("channel_post") or {}
                         text = str(msg.get("text", "")).strip()
                         chat_id = str(msg.get("chat", {}).get("id", ""))
@@ -194,26 +201,42 @@ def main() -> None:
         daily_budget_usd=daily_budget,
         tg=tg,
     )
-    start_command_listener(bot, tg, dry_run=(mode != "live"))
+    cleaner = AntiRaidCleaner(db_path=db_path, tg=tg, drip_engine=bot.drip_engine, shield=bot.shield)
+    start_command_listener(bot, cleaner, tg, dry_run=(mode != "live"))
 
     if mode in ("dry_run", "audit"):
-        print(f"[autopilot] QAT'IY $1.45/1K + 1M-2M KATTA GURUH + REFILL AUDITI -> {farms_json} (0 USD)", flush=True)
+        print(f"[autopilot] MDH GEO-FILTR + $1.45/1K + ANTI-RAID CLEANER AUDITI -> {farms_json} (0 USD)", flush=True)
         run_and_send_deep_audit(farms_json, tg=tg)
 
-        # /holat komandasini 100% tekshirish va Telegramga test javobini yuborish
-        holat_test = bot.handle_command("/holat", dry_run=True)
-        if holat_test:
-            print("=== /holat SELF-TEST ===", flush=True)
-            print(holat_test, flush=True)
-            tg.send("🧪 TEST /holat KOMANDASI (100% FAOL):\n\n" + holat_test)
+        # Anti-Raid Cleaner & 1.65x Counter-Push tezkor dry-run tekshiruvi (0 USD)
+        raid_sim = cleaner.register_unexpected_joins(45, tg.group_id or "-1002056866876", planned_per_min=2, dry_run=True)
+        spam_sim = cleaner.handle_update({
+            "message": {
+                "message_id": 99999,
+                "chat": {"id": int(tg.group_id) if tg.group_id.lstrip("-").isdigit() else -1002056866876},
+                "new_chat_members": [{"id": 777001, "first_name": "赚钱CryptoBot", "username": "free_money_bot"}],
+            }
+        }, dry_run=True)
+        cleaner.raid_until_ts = 0.0  # Dry-run testdan keyin tozalash
+        cleaner._recent_joins.clear()
+        raid_report = "\n".join([
+            "🛡️ ANTI-RAID CLEANER + MDH GEO-FILTR TEKSHIRUVI (DRY-RUN, 0 USD)",
+            f"• 1 daqiqada +45 begona bot testi -> RAID_MODE: {'✅ YOQILDI (30 daq Lockdown + 1.65x Qalqon)' if raid_sim else '❌'}",
+            f"• Counter-Push (1.65x MDH Search Click + 30d/45d Prem): +{raid_sim['counter_push_qty'] if raid_sim else 0} ta navbatga",
+            f"• Auto-Cleaner (ieroglif/spam ban + joined/left o'chirish): {', '.join(spam_sim['actions'])}",
+            "• 48 soatlik yangi a'zo silka/forward filtri + kuniga 3-4 marta jonli Poll faol.",
+        ])
+        print(raid_report, flush=True)
+        tg.send(raid_report)
 
-        print("[autopilot] Dry-run audit + /holat testi yakunlandi. Har soat 00-daqiqada Soatlik Hisobot + getUpdates polling faol.", flush=True)
+        print("[autopilot] Dry-run audit + Anti-Raid testi yakunlandi. Har soat 00-daqiqada Soatlik Hisobot + getUpdates polling faol.", flush=True)
         last_hour_key = current_hour_key_tashkent()
         last_bal_ts = time.time()
         while True:
             time.sleep(60)
             try:
                 bot.process_due_drops(dry_run=True)
+                cleaner.tick(dry_run=True)
                 h_key = current_hour_key_tashkent()
                 if h_key != last_hour_key:
                     hourly = bot.plan_and_schedule_hour(dry_run=True)
@@ -249,9 +272,17 @@ def main() -> None:
         return
 
     print(
-        f"[autopilot] 24/7 LIVE ($1.45/1K Hard Ceiling + MicroDrip + 5m Auto-Retry/Refill + /holat) ishga tushmoqda | Budget: ${daily_budget:.2f}",
+        f"[autopilot] 24/7 LIVE ($1.45/1K + MDH GEO + AntiRaidCleaner + MicroDrip + 5m Auto-Retry/Refill) ishga tushmoqda | Budget: ${daily_budget:.2f}",
         flush=True,
     )
+    def _cleaner_ticker() -> None:
+        while True:
+            time.sleep(60)
+            try:
+                cleaner.tick(dry_run=False)
+            except Exception as exc:
+                print(f"[anti_raid] tick xato: {exc}", flush=True)
+    threading.Thread(target=_cleaner_ticker, daemon=True).start()
     bot.run_forever()
 
 

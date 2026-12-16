@@ -47,6 +47,7 @@ def build_deep_audit_messages(output_json: str | None = None) -> tuple[List[str]
     total_bal_usd = sum(float(r["balance_usd"]) for r in ok_farms)
     total_blocked_exp = sum(int(r.get("blocked_expensive", 0)) for r in ok_farms)
     total_blocked_small = sum(int(r.get("blocked_small_group", 0)) for r in ok_farms)
+    total_blocked_geo = sum(int(r.get("blocked_geo", 0)) for r in ok_farms)
 
     by_tier: Dict[str, List[Dict[str, Any]]] = {}
     for s in slots:
@@ -61,7 +62,7 @@ def build_deep_audit_messages(output_json: str | None = None) -> tuple[List[str]
         f"🔒 QAT'IY $1.45/1K QULFI + 1M–2M KATTA GURUH AUDITI (1/3) — {total_farms} FERMA",
         f"🕒 Vaqt: {t_str}",
         f"🔌 Ulangan: {len(ok_farms)}/{total_farms} | Jami balans: ${total_bal_usd:.2f} USD",
-        f"🚫 Bloklangan: >$1.45/1K qimmat={total_blocked_exp} ta | Kichik guruh cheklovi={total_blocked_small} ta",
+        f"🚫 Bloklangan: >$1.45/1K={total_blocked_exp} | Kichik guruh={total_blocked_small} | Begona GEO (India/Arab/Mix)={total_blocked_geo} ta",
         f"♻️ Refill bor kanallar: {len(refill_slots)}/{len(slots)} ta | 100K+ katta limitli: {len(large_100k_slots)}/{len(slots)} ta",
         "",
     ]
@@ -143,19 +144,20 @@ def build_deep_audit_messages(output_json: str | None = None) -> tuple[List[str]
         ("20d", "20d Premium (<= $1.45)"),
         ("15d", "15d Premium (<= $1.10)"),
         ("base_365d", "365d Non-drop Baza"),
-        ("search_click", "Global Search Click"),
-        ("views", "Post Views"),
+        ("search_click", "MDH/UZ Global Search Click (RU/CIS/HQ Real)"),
+        ("views", "MDH/UZ Post Views (RU/CIS/HQ Real)"),
     ):
         grp = by_tier.get(tier, [])
         if not grp:
-            m3.append(f"• {label}: ❌ Mos <= $1.45/1K ID topilmadi")
+            m3.append(f"• {label}: ❌ Mos arzon/MDH ID topilmadi")
             continue
         m3.append(f"📌 {label} ({len(grp)} ta):")
-        limit = 12 if tier in ("45d", "30d", "20d", "15d") else 5
+        limit = 12 if tier in ("45d", "30d", "20d", "15d", "search_click", "views") else 5
         for s in grp[:limit]:
             tag = "🟢 PRIMARY" if s["role"] == "PRIMARY" else f"🟡 {s['role']}"
             ref = "♻️Refill" if s.get("refill") else "➖"
-            m3.append(f"  {tag} | {s['name']} | ID {s['service_id']} | ${s['rate_per_1k']:.3f} | Max {s['max_cap_per_link']:,} | {ref}")
+            extra = f" | {s.get('service_name', '')[:38]}" if tier in ("search_click", "views") else ""
+            m3.append(f"  {tag} | {s['name']} | ID {s['service_id']} | ${s['rate_per_1k']:.3f} | Max {s['max_cap_per_link']:,} | {ref}{extra}")
         if len(grp) > limit:
             m3.append(f"  ... va yana {len(grp) - limit} ta arzon zaxira ID")
 
@@ -164,6 +166,7 @@ def build_deep_audit_messages(output_json: str | None = None) -> tuple[List[str]
         "total_bal_usd": round(total_bal_usd, 2),
         "total_blocked_expensive": total_blocked_exp,
         "total_blocked_small_group": total_blocked_small,
+        "total_blocked_geo": total_blocked_geo,
         "slots_count": len(slots),
         "refill_slots": len(refill_slots),
         "large_100k_slots": len(large_100k_slots),
