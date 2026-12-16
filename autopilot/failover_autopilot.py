@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from competitor_spy import CompetitorSpy
-from farm_scanner import MAX_RATES_1K, api_post, is_cis_geo_allowed, load_configured_farms, to_usd
+from farm_scanner import MAX_RATES_1K, PRIMARY_CEILING_1K, api_post, is_cis_geo_allowed, load_configured_farms, to_usd
 from micro_drip_engine import MicroDripAntiSpamEngine
 from shield_radar import ShieldRadar
 
@@ -124,19 +124,19 @@ class FailoverAutopilot16:
     """
 
     HARD_PRICE_CEILING = dict(MAX_RATES_1K)
+    PRIMARY_PRICE_CEILING = dict(PRIMARY_CEILING_1K)
     LOW_BALANCE_THRESHOLD_USD = 5.00
     BALANCE_ALERT_COOLDOWN_SEC = 4 * 3600
-    TARGET_TOTAL_CAPACITY = 2_000_000
-    TARGET_PREM_CAPACITY = 950_000
-    PENDING_STALL_TIMEOUT_SEC = 20 * 60  # 20 daqiqa boshlanmasa -> cancel + qayta urish
-    CANARY_CHECK_MIN_AGE_SEC = 15 * 60   # 15 daqiqa katta guruh sinovi
+    TARGET_TOTAL_CAPACITY = 700_000   # 1-bosqich: 500K Prem + 200K Baza
+    TARGET_PREM_CAPACITY = 500_000    # 1-bosqich: 500,000 Premium (~465K-475K pishgan)
+    PENDING_STALL_TIMEOUT_SEC = 20 * 60
+    CANARY_CHECK_MIN_AGE_SEC = 15 * 60
 
     RAMP_ALLOWED_TIERS = [
         (1, 3,   ("45d", "30d", "base_365d", "search_click", "views")),
-        (4, 10,  ("45d", "30d", "base_365d", "search_click", "views")),
-        (11, 14, ("45d", "30d", "20d", "base_365d", "search_click", "views")),
-        (15, 18, ("45d", "30d", "20d", "15d", "base_365d", "search_click", "views")),
-        (19, 20, ("45d", "30d", "search_click", "views")),
+        (4, 7,   ("45d", "30d", "base_365d", "search_click", "views")),
+        (8, 11,  ("45d", "30d", "20d", "base_365d", "search_click", "views")),
+        (12, 14, ("45d", "30d", "base_365d", "search_click", "views")),
     ]
     MONOPOLY_ALLOWED_TIERS = ("45d", "30d", "base_365d", "search_click", "views")
 
@@ -241,6 +241,14 @@ class FailoverAutopilot16:
                 conn.execute("ALTER TABLE autopilot_state ADD COLUMN last_epi REAL NOT NULL DEFAULT 0.0")
             if "paused" not in st_cols:
                 conn.execute("ALTER TABLE autopilot_state ADD COLUMN paused INTEGER NOT NULL DEFAULT 0")
+            if "target_prem_total" not in st_cols:
+                conn.execute("ALTER TABLE autopilot_state ADD COLUMN target_prem_total INTEGER NOT NULL DEFAULT 500000")
+            if "target_base_total" not in st_cols:
+                conn.execute("ALTER TABLE autopilot_state ADD COLUMN target_base_total INTEGER NOT NULL DEFAULT 200000")
+            if "boost_hourly_extra" not in st_cols:
+                conn.execute("ALTER TABLE autopilot_state ADD COLUMN boost_hourly_extra INTEGER NOT NULL DEFAULT 0")
+            if "boost_until_ts" not in st_cols:
+                conn.execute("ALTER TABLE autopilot_state ADD COLUMN boost_until_ts REAL NOT NULL DEFAULT 0.0")
 
             fo_cols = {r["name"] for r in conn.execute("PRAGMA table_info(failover_orders)").fetchall()}
             if "retried" not in fo_cols:
@@ -446,6 +454,39 @@ class FailoverAutopilot16:
             return "⏸️ AVTOPILOT PAUZAGA OLINDI (/pause). Yangi buyurtmalar vaqtincha to'xtatildi, monitoring faol. Davom ettirish: /start_auto"
         return "▶️ AVTOPILOT QAYTA ISHGA TUSHIRILDI (/start_auto). Tomchilab urish va 48h pishish konveyeri 24/7 faol!"
 
+    def activate_stage2_boost(self, add_qty: int, days: int = 8) -> str:
+        """
+        2-Bosqich Qo'shimcha Kuchaytirish (/plus300k -> 800K, /plus400k -> 900K):
+        Maqsadli bazani avtomatik 800K yoki 900K ga ko'tarib, 7-9 kun (8 kun) ichida tomchilab qo'shadi.
+        """
+        now_ts = time.time()
+        new_target = 500_000 + int(add_qty)
+        hourly_extra = math.ceil(int(add_qty) / (max(7, min(9, int(days))) * 24.0))
+        until_ts = now_ts + int(days) * 86400
+        with self._lock, self._connect() as conn:
+            st = dict(conn.execute("SELECT target_prem_total FROM autopilot_state WHERE id = 1").fetchone())
+            cur_target = int(st.get("target_prem_total", 500_000))
+            final_target = max(new_target, cur_target + int(add_qty)) if cur_target < 900_000 else min(1_200_000, cur_target + int(add_qty))
+            if add_qty == 300_000 and cur_target == 500_000:
+                final_target = 800_000
+            elif add_qty == 400_000 and cur_target == 500_000:
+                final_target = 900_000
+            conn.execute(
+                """
+                UPDATE autopilot_state
+                SET target_prem_total = ?, boost_hourly_extra = ?, boost_until_ts = ?, paused = 0
+                WHERE id = 1
+                """,
+                (final_target, hourly_extra, until_ts),
+            )
+        return (
+            f"🚀 2-BOSQICH KUCHAYTIRISH YOQILDI (+{add_qty:,} Premium)!\n"
+            f"• Yangi maqsadli Premium baza: {final_target:,} ta\n"
+            f"• Muddat: {days} kun (7–9 kunlik silliq Micro-Drip, har 11–16 daqiqada)\n"
+            f"• Qo'shimcha tezlik: +{hourly_extra:,} Prem/soat (+ 48h pishish va 72h oldindan o'rin yopish)\n"
+            "• Maqsadga yetgach avtomatik yangi darajada ushlab turish (HOLD) rejimiga o'tadi."
+        )
+
     def format_48h_pipeline(self) -> str:
         """/48h komandasi: 48 soatlik pishish konveyeri va eng yaqin pishadigan partiyalarni 1 tagacha aniq ko'rsatadi."""
         now_ts = time.time()
@@ -593,15 +634,14 @@ class FailoverAutopilot16:
 
         bl = {r["farm_id"] for r in conn.execute("SELECT farm_id FROM large_group_blacklist").fetchall()}
 
-        enriched: List[tuple[tuple[int, int, int, int, float], Dict[str, Any], int]] = []
+        enriched: List[tuple[tuple[int, int, int, int, int, float], Dict[str, Any], int]] = []
         for s in candidates:
             if s["farm_id"] in bl:
                 continue
 
             tier = s.get("tier", "")
             rate = float(s["rate_per_1k"])
-            ceiling = self.HARD_PRICE_CEILING.get(tier, 1.45)
-            # QAT'IY NARX QULFI: > $1.45/1K (15d uchun > $1.10/1K) umuman qabul qilinmaydi!
+            ceiling = self.HARD_PRICE_CEILING.get(tier, 4.00)
             if rate > ceiling:
                 continue
 
@@ -629,10 +669,13 @@ class FailoverAutopilot16:
             load_ratio = active_used / float(max_cap)
             congested = 1 if (load_ratio >= 0.50 or pending_1h >= 4) else 0
 
+            # 2-pog'onali narx himoyasi: $1.45-$1.65/1K Primary har doim 1-navbatda, $3-$4 faqat eng oxirgi EMERGENCY!
+            primary_ceil = self.PRIMARY_PRICE_CEILING.get(tier, 1.65)
+            is_emergency = 1 if (rate > primary_ceil or s.get("emergency_only")) else 0
             has_refill = 0 if s.get("refill") else 1
             large_cap = 0 if max_cap >= 100_000 else 1
             is_primary_role = 0 if s.get("role") == "PRIMARY" else 1
-            sort_key = (congested, has_refill, large_cap, is_primary_role, rate)
+            sort_key = (is_emergency, congested, has_refill, large_cap, is_primary_role, rate)
             enriched.append((sort_key, s, rem_cap))
 
         enriched.sort(key=lambda item: item[0])
@@ -762,9 +805,16 @@ class FailoverAutopilot16:
             eff_shield = max(shield_mult if shield_active else 1.0, comp_boost)
             day_num = max(1, int((now_ts - float(st["started_ts"])) / 86400.0) + 1)
 
+            target_prem_total = int(st.get("target_prem_total", 500_000))
+            target_base_total = int(st.get("target_base_total", 200_000))
+            boost_until = float(st.get("boost_until_ts", 0.0))
+            boost_extra = int(st.get("boost_hourly_extra", 0)) if boost_until > now_ts else 0
+
             targets = self.drip_engine.get_hourly_targets(
                 day_num=day_num, current_members=members_now,
                 monopoly_rank1_locked=monopoly_locked, shield_mult=eff_shield, comp_qty=ev.comp_qty,
+                target_prem_total=target_prem_total, target_base_total=target_base_total,
+                boost_hourly_extra=boost_extra,
             )
             scheduled = [] if paused else self.drip_engine.schedule_hourly_drops(targets)
             ripen_stats = self.drip_engine.get_exact_ripen_stats()
@@ -918,15 +968,16 @@ class FailoverAutopilot16:
 
         return "\n".join([
             f"📊 JONLI AVTOPILOT HOLATI ({now_tashkent()})",
-            f"• Holat: {paused_txt} | Narx Qulfi: <= $1.45/1K (15d <= $1.10)",
+            f"• Holat: {paused_txt} | Maqsad: {int(st.get('target_prem_total', 500_000)):,} Prem + {int(st.get('target_base_total', 200_000)):,} Baza (2-bosqich: /plus300k, /plus400k)",
+            f"• Narx Qulfi: $1.45–$1.65/1K Primary ustuvor ($3–$4 oxirgi favqulodda zaxira)",
             f"• TOP-1 Qulf: {rank1_line} | Qalqon: {shield_line}",
             f"• Raqib: {comp_boost:.2f}x ({comp_who}) | Bugungi sarf: ${spent_today:.2f} / ${self.daily_budget_usd:.2f}",
             "",
             "🧬 PREMIUM PISHISH (/48h batafsil):",
             f"• ✅ Pishgan (48h+): {ripen['ripe_48h_plus']:,} | ⏳ Pishmoqda: {ripen['ripening_in_progress']:,} | ♻️ 72h: {ripen['expiring_72h']:,}",
             "",
-            f"📦 2M SIG'IM (<= $1.45/1K | Blacklist: {cap_info['blacklisted_count']} ta):",
-            f"• Bo'sh umumiy: {cap_info['total_available_cap']:,} / 2,000,000 | Premium: {cap_info['prem_available_cap']:,} / 950,000",
+            f"📦 SIG'IM (Primary <= $1.65 + Zaxira | Blacklist: {cap_info['blacklisted_count']} ta):",
+            f"• Bo'sh umumiy: {cap_info['total_available_cap']:,} | Premium: {cap_info['prem_available_cap']:,}",
             "",
             f"💰 BALANSLAR (Jami: ${bal.get('total_usd', 0.0):.2f} | <$5.00: {len(bal.get('low_farms', []))} ta):",
             *low_lines,
@@ -941,6 +992,10 @@ class FailoverAutopilot16:
             return self.format_holat_report(check_balances=True)
         if cmd == "/48h":
             return self.format_48h_pipeline()
+        if cmd == "/plus300k":
+            return self.activate_stage2_boost(300_000, days=8)
+        if cmd == "/plus400k":
+            return self.activate_stage2_boost(400_000, days=8)
         if cmd == "/rank1":
             return self.activate_rank1_lock(reason="Telegram /rank1 komandasi")
         if cmd == "/hujum":

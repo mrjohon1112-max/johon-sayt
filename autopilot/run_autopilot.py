@@ -93,8 +93,10 @@ def start_command_listener(bot: FailoverAutopilot16, cleaner: AntiRaidCleaner, t
 
     # Bot menyusiga komandalarni ro'yxatdan o'tkazish
     cmds = [
-        {"command": "holat", "description": "Jonli balanslar, pishgan Premium, Qalqon va TOP-1 holati"},
+        {"command": "holat", "description": "Jonli balanslar, pishgan Premium, Qalqon va maqsad holati"},
         {"command": "48h", "description": "48 soatlik pishish konveyeri va 72h zaxira"},
+        {"command": "plus300k", "description": "2-bosqich: maqsadni 800K ga ko'tarish (7-9 kun Micro-Drip)"},
+        {"command": "plus400k", "description": "2-bosqich: maqsadni 900K ga ko'tarish (7-9 kun Micro-Drip)"},
         {"command": "rank1", "description": "1-o'ringa chiqdik! 1.15x Monopoliya Qulfini yoqish"},
         {"command": "hujum", "description": "Qalqon radarini qo'lda 1.85x ga ko'tarish"},
         {"command": "comp", "description": "Raqiblar razvedkasi (/comp TOP1 @link azolar osish)"},
@@ -220,11 +222,13 @@ def main() -> None:
         cleaner.raid_until_ts = 0.0  # Dry-run testdan keyin tozalash
         cleaner._recent_joins.clear()
         raid_report = "\n".join([
-            "🛡️ ANTI-RAID CLEANER + MDH GEO-FILTR TEKSHIRUVI (DRY-RUN, 0 USD)",
-            f"• 1 daqiqada +45 begona bot testi -> RAID_MODE: {'✅ YOQILDI (30 daq Lockdown + 1.65x Qalqon)' if raid_sim else '❌'}",
-            f"• Counter-Push (1.65x MDH Search Click + 30d/45d Prem): +{raid_sim['counter_push_qty'] if raid_sim else 0} ta navbatga",
-            f"• Auto-Cleaner (ieroglif/spam ban + joined/left o'chirish): {', '.join(spam_sim['actions'])}",
-            "• 48 soatlik yangi a'zo silka/forward filtri + kuniga 3-4 marta jonli Poll faol.",
+            "🎯 2-BOSQICHLI STRATEGIYA + HIMOYA TEKSHIRUVI (DRY-RUN, 0 USD)",
+            "• 1-Bosqich maqsad: 500,000 Premium (~465K–475K pishgan) + 200,000 365d Baza (12–14 kun Micro-Drip, 11–16 daq)",
+            "• 500K ga yetgach avtomatik HOLD rejimi (30d/45d o'rnini 72h oldin yopib ~500K ni ushlab turadi)",
+            "• 2-Bosqich komandalar faol: /plus300k (-> 800K, 8 kun) va /plus400k (-> 900K, 8 kun)",
+            "• Narx qulfi: $1.45–$1.65/1K Primary ustuvor ($3–$4 faqat oxirgi favqulodda zaxira) | MDH GEO-filtr faol",
+            f"• Anti-Raid (+45 bot testi): {'✅ RAID_MODE ON (30 daq Lockdown + 1.65x)' if raid_sim else '❌'} | Counter-Push: +{raid_sim['counter_push_qty'] if raid_sim else 0}",
+            f"• Auto-Cleaner: {', '.join(spam_sim['actions'])}",
         ])
         print(raid_report, flush=True)
         tg.send(raid_report)

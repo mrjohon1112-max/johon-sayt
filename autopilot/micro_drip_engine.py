@@ -29,15 +29,17 @@ class MicroDripAntiSpamEngine:
       hisoblaydi — 30d/45d muddati tugaganlar o'rniga arzon Primary fermalardan cheksiz aylana (infinite loop) ishlaydi.
     """
 
-    # Soatlik bazaviy jadval (Kunlar bo'yicha: soatlik_prem, soatlik_365d_baza, soatlik_click, soatlik_views)
+    # 1-BOSQICH: 12-14 kunlik 500,000 Premium + 200,000 365d Baza silliq Micro-Drip jadvali
+    # (Kunlar oralig'i: soatlik_prem, soatlik_365d_baza, soatlik_click, soatlik_views)
     HOURLY_CURVE = [
-        (1,  3,  355,  415,  42,  330),   # 1-3 kun: Yumshoq start (spam filtrini uyg'otmaydi)
-        (4,  10, 1000, 750,  125, 920),   # 4-10 kun: Barqaror o'sish
-        (11, 14, 1580, 830,  188, 1330),  # 11-14 kun: Tezlashish bosqichi
-        (15, 18, 2165, 625,  250, 1750),  # 15-18 kun: Maksimal zarba (raqibdan uzib ketish)
-        (19, 20, 835,  210,  270, 1875),  # 19-20 kun: Pishirish va mustahkamlash
+        (1,  3,  900,  500,  60,  400),   # 1-3 kun: Yumshoq start (64.8K Prem + 36K Baza)
+        (4,  7,  1650, 800,  125, 920),   # 4-7 kun: Barqaror ko'tarilish (158.4K Prem + 76.8K Baza)
+        (8,  11, 2150, 720,  185, 1350),  # 8-11 kun: Asosiy zarba (206.4K Prem + 69.1K Baza)
+        (12, 14, 1465, 380,  210, 1500),  # 12-14 kun: 500K ga yetkazish va 72h oldindan pishirish
     ]
-    MONOPOLY_HOURLY = (1000, 145, 230, 1580)  # 20-kundan keyingi 24/7 TOP-1 ushlash
+    # 500K ga yetgach avtomatik ushlab turish (30d/45d o'rnini 72h oldin yopib borish)
+    HOLD_500K_HOURLY = (700, 100, 190, 1350)
+    MONOPOLY_HOURLY = (750, 100, 230, 1580)
 
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = Path(db_path)
@@ -108,28 +110,47 @@ class MicroDripAntiSpamEngine:
         monopoly_rank1_locked: bool = False,
         shield_mult: float = 1.0,
         comp_qty: int = 0,
+        target_prem_total: int = 500_000,
+        target_base_total: int = 200_000,
+        boost_hourly_extra: int = 0,
     ) -> Dict[str, Any]:
-        """Aynan shu soatda nechta tomchi urilishini aniq hisoblab beradi."""
-        if monopoly_rank1_locked or day_num > 20:
+        """
+        2-bosqichli aqlli rejalashtiruvchi:
+        - 1-bosqich (1-14 kun): 500,000 Prem + 200,000 365d Baza.
+        - Maqsadga yetgach: avtomatik HOLD rejimi (72h oldindan o'rin yopish orqali ~500K/800K/900K ni ushlaydi).
+        - 2-bosqich (/plus300k -> 800K, /plus400k -> 900K): 7-9 kun davomida qo'shimcha tomchilab qo'shadi.
+        """
+        ripen = self.get_exact_ripen_stats()
+        live_prem = ripen["ripe_48h_plus"] + ripen["ripening_in_progress"]
+        prem_remaining = max(0, int(target_prem_total) - live_prem)
+        in_hold_mode = (prem_remaining <= 0) or (day_num > 14 and boost_hourly_extra <= 0)
+
+        if monopoly_rank1_locked and in_hold_mode:
             h_prem, h_base, h_click, h_views = self.MONOPOLY_HOURLY
+            stage_label = f"HOLD_{target_prem_total // 1000}K_RANK1"
+        elif in_hold_mode:
+            # Maqsadga yetildi -> target_prem_total ni 30 kunlik siklda ushlab turish
+            hold_prem = max(700, round(target_prem_total / (30.0 * 24.0)))
+            h_prem, h_base, h_click, h_views = hold_prem, 100, 190, 1350
+            stage_label = f"HOLD_{target_prem_total // 1000}K"
+        elif boost_hourly_extra > 0:
+            # 2-bosqich (/plus300k yoki /plus400k) 7-9 kunlik kuchaytirish
+            hold_prem = max(700, round(500_000 / (30.0 * 24.0)))
+            h_prem = min(prem_remaining, hold_prem + int(boost_hourly_extra))
+            h_base, h_click, h_views = 120, 220, 1550
+            stage_label = f"STAGE2_BOOST_TO_{target_prem_total // 1000}K"
         else:
-            h_prem, h_base, h_click, h_views = self.MONOPOLY_HOURLY
+            h_prem, h_base, h_click, h_views = self.HOLD_500K_HOURLY
             for d1, d2, p, b, c, v in self.HOURLY_CURVE:
                 if d1 <= day_num <= d2:
                     h_prem, h_base, h_click, h_views = p, b, c, v
                     break
+            stage_label = f"STAGE1_RAMP_{target_prem_total // 1000}K"
 
         corridor_mult, zone_label = self.get_200k_corridor_multiplier(current_members)
         rank1_mult = 1.15 if monopoly_rank1_locked else 1.0
 
-        # 72 soat ichida muddati tugaydigan Premiumlarni oldindan pishirib o'rnini yopish
-        now_ts = time.time()
-        with self._lock, self._connect() as conn:
-            exp_72h = int(conn.execute(
-                "SELECT COALESCE(SUM(qty), 0) AS s FROM premium_ripen_ledger WHERE expires_ts > ? AND expires_ts <= ?",
-                (now_ts, now_ts + 72 * 3600),
-            ).fetchone()["s"])
-
+        exp_72h = ripen["expiring_72h"]
         pre_replace_hourly = (exp_72h / 72.0) * 1.05
         total_mult = corridor_mult * shield_mult * rank1_mult
 
@@ -145,6 +166,10 @@ class MicroDripAntiSpamEngine:
             "views_hourly": final_views,
             "exp_72h": exp_72h,
             "zone_label": zone_label,
+            "stage_label": stage_label,
+            "target_prem_total": int(target_prem_total),
+            "target_base_total": int(target_base_total),
+            "live_prem": live_prem,
             "corridor_mult": corridor_mult,
             "rank1_mult": rank1_mult,
             "total_mult": round(total_mult, 3),
@@ -188,8 +213,8 @@ class MicroDripAntiSpamEngine:
                         continue
 
                     if i > 0:
-                        # Har bir tomchi orasida 11-17 daqiqa (660..1020 soniya)
-                        elapsed_sec += random.randint(11 * 60, 17 * 60)
+                        # Har bir tomchi orasida 11-16 daqiqa (660..960 soniya)
+                        elapsed_sec += random.randint(11 * 60, 16 * 60)
                     exec_ts = now_ts + elapsed_sec
                     conn.execute(
                         """

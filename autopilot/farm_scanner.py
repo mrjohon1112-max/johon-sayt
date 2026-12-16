@@ -49,14 +49,24 @@ def load_configured_farms() -> List[Dict[str, str]]:
 
 RAW_16_FARMS = load_configured_farms()
 
-# QAT'IY NARX QULFI (Hard Price Ceiling — 1K uchun USD):
-# 45d/30d/20d Premium <= $1.45/1K, 15d Premium <= $1.10/1K.
-# $1.45/1K dan qimmat tariflar ($2.00 - $4.00/1K) avtomatik oqimga umuman qo'shilmaydi!
-MAX_RATES_1K = {
-    "45d": 1.45,
-    "30d": 1.45,
-    "20d": 1.45,
+# 2-POG'ONALI NARX QULFI (1K uchun USD):
+# 1) Asosiy Primary / Arzon Zaxira: 45d/30d/20d <= $1.65/1K, 15d <= $1.10/1K (har doim 1-navbatda!)
+# 2) Favqulodda Zaxira (Emergency Failover): $1.66 - $4.00/1K (faqat barcha arzon fermalar to'xtaganda oxirgi zaxira)
+PRIMARY_CEILING_1K = {
+    "45d": 1.65,
+    "30d": 1.65,
+    "20d": 1.65,
     "15d": 1.10,
+    "base_365d": 0.65,
+    "search_click": 0.95,
+    "views": 0.15,
+}
+
+MAX_RATES_1K = {
+    "45d": 4.00,
+    "30d": 4.00,
+    "20d": 4.00,
+    "15d": 2.50,
     "base_365d": 0.65,
     "search_click": 0.95,
     "views": 0.15,
@@ -260,6 +270,7 @@ def scan_single_farm(farm: Dict[str, str]) -> Dict[str, Any]:
         refill_ok = has_refill_support(item, srv_name)
         cancel_ok = bool(item.get("cancel")) or str(item.get("cancel", "")).lower() in ("true", "1", "yes")
         eff_max = min(max_cap, 500_000)
+        is_emergency = rate > PRIMARY_CEILING_1K.get(tier, 1.65)
 
         candidate = {
             "farm_id": f"{farm['id']}_{tier}",
@@ -275,6 +286,7 @@ def scan_single_farm(farm: Dict[str, str]) -> Dict[str, Any]:
             "max_cap_per_link": eff_max,
             "raw_max_cap": max_cap,
             "rate_per_1k": rate,
+            "emergency_only": is_emergency,
             "refill": refill_ok,
             "cancel": cancel_ok,
             "large_group_ok": max_cap >= 50_000,
@@ -287,9 +299,9 @@ def scan_single_farm(farm: Dict[str, str]) -> Dict[str, Any]:
         if prev is None:
             best_by_tier[tier] = candidate
         else:
-            # Ustuvorlik: refill: true + max_cap >= 100K+ + eng arzon narx
-            cand_rank = (0 if refill_ok else 1, 0 if eff_max >= 100_000 else 1, rate)
-            prev_rank = (0 if prev.get("refill") else 1, 0 if int(prev.get("max_cap_per_link", 0)) >= 100_000 else 1, float(prev["rate_per_1k"]))
+            # Ustuvorlik: avval <= $1.65/1K (not emergency), keyin refill: true + 100K+ + eng arzon narx
+            cand_rank = (1 if is_emergency else 0, 0 if refill_ok else 1, 0 if eff_max >= 100_000 else 1, rate)
+            prev_rank = (1 if prev.get("emergency_only") else 0, 0 if prev.get("refill") else 1, 0 if int(prev.get("max_cap_per_link", 0)) >= 100_000 else 1, float(prev["rate_per_1k"]))
             if cand_rank < prev_rank:
                 best_by_tier[tier] = candidate
 
@@ -313,19 +325,25 @@ def assign_failover_roles(all_slots: List[Dict[str, Any]], primary_per_tier: int
 
     ordered: List[Dict[str, Any]] = []
     for tier in ("45d", "30d", "20d", "15d", "base_365d", "search_click", "views"):
-        # Ustuvorlik: refill bor + max_cap >= 100K+ + eng arzon narx (barchasi <= $1.45/1K qulfi ichida)
+        # Ustuvorlik: avval <= $1.65/1K (not emergency), keyin refill + 100K+ + eng arzon narx; $3-$4 faqat EMERGENCY_FAILOVER
         group = sorted(
             by_tier.get(tier, []),
             key=lambda x: (
+                1 if x.get("emergency_only") else 0,
                 0 if x.get("refill") else 1,
                 0 if int(x.get("max_cap_per_link", 0)) >= 100_000 else 1,
                 float(x["rate_per_1k"]),
                 -int(x["max_cap_per_link"]),
             ),
         )
+        em_idx = 0
         for idx, slot in enumerate(group):
             slot["priority"] = idx + 1
-            slot["role"] = "PRIMARY" if idx < primary_per_tier else f"FAILOVER_{idx - primary_per_tier + 1}"
+            if slot.get("emergency_only"):
+                em_idx += 1
+                slot["role"] = f"EMERGENCY_{em_idx}"
+            else:
+                slot["role"] = "PRIMARY" if idx < primary_per_tier else f"FAILOVER_{idx - primary_per_tier + 1}"
             ordered.append(slot)
     return ordered
 

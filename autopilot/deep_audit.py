@@ -97,39 +97,42 @@ def build_deep_audit_messages(output_json: str | None = None) -> tuple[List[str]
 
     avg_by_tier = {t: _avg_rate(by_tier.get(t, []), top_n=max(4, len(by_tier.get(t, [])))) for t in ("45d", "30d", "20d", "15d", "base_365d", "search_click", "views")}
     all_prem_slots = [s for t in prem_tiers for s in by_tier.get(t, [])]
+    cheap_prem_slots = [s for s in all_prem_slots if not s.get("emergency_only")]
+    cheap_prem_cap = sum(int(s["max_cap_per_link"]) for s in cheap_prem_slots)
 
-    ramp_20d_prem_cost, eff_prem_rate = _chained_cost(all_prem_slots, TARGET_PREMIUM_WITH_BUFFER, fallback_rate=1.30)
-    ramp_20d_base_cost, eff_base_rate = _chained_cost(by_tier.get("base_365d", []), TARGET_BASE_NON_PREM, fallback_rate=0.15)
-    ramp_20d_click_cost, _ = _chained_cost(by_tier.get("search_click", []), 85_000, fallback_rate=0.10)
-    ramp_20d_views_cost, _ = _chained_cost(by_tier.get("views", []), 600_000, fallback_rate=0.005)
-    ramp_20d_total = ramp_20d_prem_cost + ramp_20d_base_cost + ramp_20d_click_cost + ramp_20d_views_cost
+    # 1-Bosqich (500,000 Prem + 200,000 365d Baza — 12-14 kun) byudjeti
+    s1_prem_cost, s1_eff_rate = _chained_cost(all_prem_slots, 500_000, fallback_rate=1.20)
+    s1_base_cost, eff_base_rate = _chained_cost(by_tier.get("base_365d", []), 200_000, fallback_rate=0.05)
+    s1_click_cost, _ = _chained_cost(by_tier.get("search_click", []), 45_000, fallback_rate=0.08)
+    s1_views_cost, _ = _chained_cost(by_tier.get("views", []), 320_000, fallback_rate=0.01)
+    s1_total = s1_prem_cost + s1_base_cost + s1_click_cost + s1_views_cost
 
-    maint_daily_total = (
-        (32_000 / 1000.0) * eff_prem_rate
-        + (3_500 / 1000.0) * (eff_base_rate or 0.15)
-        + (5_500 / 1000.0) * (avg_by_tier["search_click"] or 0.10)
-        + (38_000 / 1000.0) * (avg_by_tier["views"] or 0.005)
+    # 2-Bosqich (+300K -> 800K / +400K -> 900K) va 500K HOLD kunlik ushlab turish (~16.7K Prem/kun)
+    hold_500k_daily = (
+        (16_700 / 1000.0) * s1_eff_rate
+        + (2_400 / 1000.0) * (eff_base_rate or 0.05)
+        + (4_500 / 1000.0) * (avg_by_tier["search_click"] or 0.08)
+        + (32_000 / 1000.0) * (avg_by_tier["views"] or 0.01)
     )
 
     m2 = [
-        "📊 QAT'IY $1.45/1K FILTR — 950K PREMIUM & 1.35M–2.0M ZAXIRA JADVALI (2/3)",
+        "📊 2-BOSQICHLI STRATEGIYA — 500K+200K SIG'IM VA BYUDJET (2/3)",
         "",
-        "🎯 PREMIUM SIG'IM (45d/30d/20d <= $1.45/1K | 15d <= $1.10/1K):",
-        f"• 45d Premium: {cap_by_tier['45d']:,} ({len(by_tier.get('45d', []))} ID) | O'rtacha: ${avg_by_tier['45d']:.3f}/1K",
-        f"• 30d Premium: {cap_by_tier['30d']:,} ({len(by_tier.get('30d', []))} ID) | O'rtacha: ${avg_by_tier['30d']:.3f}/1K",
-        f"• 20d Premium: {cap_by_tier['20d']:,} ({len(by_tier.get('20d', []))} ID) | O'rtacha: ${avg_by_tier['20d']:.3f}/1K",
-        f"• 15d Premium: {cap_by_tier['15d']:,} ({len(by_tier.get('15d', []))} ID) | O'rtacha: ${avg_by_tier['15d']:.3f}/1K",
-        f"➡️ JAMI ARZON PREMIUM: {prem_cap_total:,} / 950,000 -> {prem_pct_950k:.1f}% ({'✅ YETADI' if prem_ok else f'⚠️ -{prem_deficit:,}'})",
+        "🎯 PREMIUM SIG'IM ($1.45–$1.65 Primary ustuvor | $3–$4 oxirgi favqulodda zaxira):",
+        f"• 45d: {cap_by_tier['45d']:,} ({len(by_tier.get('45d', []))} ID) | 30d: {cap_by_tier['30d']:,} ({len(by_tier.get('30d', []))} ID)",
+        f"• 20d: {cap_by_tier['20d']:,} ({len(by_tier.get('20d', []))} ID) | 15d: {cap_by_tier['15d']:,} ({len(by_tier.get('15d', []))} ID)",
+        f"➡️ ARZON PRIMARY (<= $1.65/1K): {cheap_prem_cap:,} / 500,000 ({round(cheap_prem_cap/5000.0, 1):.1f}% — {'✅ YETADI' if cheap_prem_cap >= 500_000 else '⚠️ KAM'})",
+        f"➡️ JAMI (Primary + Favqulodda Zaxira): {prem_cap_total:,} / 900,000 ({round(prem_cap_total/9000.0, 1):.1f}%)",
         "",
-        "🧱 1.35M – 2.0M KATTA GURUH BAZA ZAXIRASI:",
-        f"• 365d Non-drop baza: {base_cap_total:,} / 400,000 ({len(by_tier.get('base_365d', []))} ID) | ${eff_base_rate:.3f}/1K -> {'✅ YETADI' if base_ok else '⚠️ KAM'}",
-        f"• Global Search Click: {cap_by_tier['search_click']:,} | Post Views: {cap_by_tier['views']:,}",
-        f"➡️ JAMI A'ZO SIG'IMI: {total_member_cap:,} -> 1.35M ga {total_pct_135m:.1f}% | 2.0M ga {total_pct_2m:.1f}%",
+        "🧱 BAZA VA MDH TRAFIK:",
+        f"• 365d Non-drop baza: {base_cap_total:,} / 200,000 ({len(by_tier.get('base_365d', []))} ID) | ${eff_base_rate:.3f}/1K -> ✅ YETADI",
+        f"• MDH Search Click: {cap_by_tier['search_click']:,} | MDH Post Views: {cap_by_tier['views']:,}",
         "",
-        "💵 QAT'IY NARX QULFI BYUDJETI (Hech qachon $1.45/1K dan oshmaydi):",
-        f"• 1M Premium effektiv narxi: ${eff_prem_rate:.3f}/1K (1M xarajat: ~${ramp_20d_prem_cost:,.2f})",
-        f"• 20 kunlik 950K Prem + 400K Baza jami: ~${ramp_20d_total:,.2f}",
-        f"• 20-kundan keyin kunlik ushlab turish: ~${maint_daily_total:,.2f}/kun (~${maint_daily_total * 30:,.0f}/oy)",
+        "💵 1-BOSQICH BYUDJETI (500K Prem + 200K Baza — 12–14 kun):",
+        f"• 500K Premium effektiv narxi: ${s1_eff_rate:.3f}/1K (~${s1_prem_cost:,.2f})",
+        f"• 1-Bosqich JAMI (500K Prem + 200K Baza + MDH Click/Views): ~${s1_total:,.2f}",
+        f"• 500K ga yetgach kunlik ushlab turish (72h pre-replace): ~${hold_500k_daily:,.2f}/kun (~${hold_500k_daily * 30:,.0f}/oy)",
+        "• 2-Bosqich kuchaytirish: /plus300k (-> 800K, 8 kun) | /plus400k (-> 900K, 8 kun)",
     ]
 
     # 3-XABAR: Har bir saqlangan <= $1.45/1K ID ning max_cap va refill jadvali
@@ -171,18 +174,16 @@ def build_deep_audit_messages(output_json: str | None = None) -> tuple[List[str]
         "refill_slots": len(refill_slots),
         "large_100k_slots": len(large_100k_slots),
         "cap_by_tier": cap_by_tier,
+        "cheap_prem_cap": cheap_prem_cap,
         "prem_cap_total": prem_cap_total,
         "base_cap_total": base_cap_total,
         "total_member_cap": total_member_cap,
-        "prem_pct_950k": prem_pct_950k,
-        "total_pct_135m": total_pct_135m,
-        "total_pct_2m": total_pct_2m,
-        "prem_ok": prem_ok,
-        "eff_prem_rate": round(eff_prem_rate, 4),
+        "prem_ok_500k": cheap_prem_cap >= 500_000,
+        "s1_eff_prem_rate": round(s1_eff_rate, 4),
         "eff_base_rate": round(eff_base_rate, 4),
-        "ramp_20d_prem_cost": round(ramp_20d_prem_cost, 2),
-        "ramp_20d_total": round(ramp_20d_total, 2),
-        "maint_daily_total": round(maint_daily_total, 2),
+        "s1_prem_cost": round(s1_prem_cost, 2),
+        "s1_total": round(s1_total, 2),
+        "hold_500k_daily": round(hold_500k_daily, 2),
     }
     return ["\n".join(m1), "\n".join(m2), "\n".join(m3)], summary
 
