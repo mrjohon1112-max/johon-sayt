@@ -11,7 +11,20 @@ export const Route = createFileRoute("/api/public/telegram/webhook")({
         for (let i = 0; i < expected.length; i++) diff |= expected.charCodeAt(i) ^ (actual.charCodeAt(i) || 0);
         if (diff !== 0) return new Response("Unauthorized", { status: 401 });
         try {
-          await handleChatMember(await request.json());
+          const update = await request.json();
+          const msg = update?.message ?? update?.channel_post;
+          const text = typeof msg?.text === "string" ? msg.text.trim() : "";
+          const chatId = msg?.chat?.id != null ? String(msg.chat.id) : "";
+          if (chatId && /^\/(holat|rank1|hujum|comp)(\s|@|$)/i.test(text)) {
+            const cmdPort = process.env.AUTOPILOT_CMD_PORT || "8788";
+            await fetch(`http://127.0.0.1:${cmdPort}/command`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ text, chat_id: chatId }),
+              signal: AbortSignal.timeout(8000),
+            }).catch((err) => console.error("Autopilot command bridge failed", err));
+          }
+          await handleChatMember(update);
           return Response.json({ ok: true });
         } catch (error) {
           console.error("Telegram ad webhook failed", error);

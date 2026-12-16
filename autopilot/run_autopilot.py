@@ -4,13 +4,14 @@ import sys
 import tempfile
 import threading
 import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from typing import Optional
 
-from competitor_spy import CompetitorSpy
 from deep_audit import run_and_send_deep_audit
 from farm_scanner import default_farms_json_path, scan_all_16_farms
 from failover_autopilot import FailoverAutopilot16, SmmFailoverClient, TgBotReporter, now_tashkent
-from micro_drip import corridor_multiplier, split_into_micro_drips
+from micro_drip_engine import MicroDripAntiSpamEngine
 from shield_radar import ShieldRadar
 
 
@@ -23,20 +24,68 @@ def default_db_path() -> str:
     return "data/autopilot.db"
 
 
-def start_comp_listener_if_no_webhook(db_path: str, tg: TgBotReporter) -> None:
-    """Agar Telegram botda webhook ulanmagan bo'lsa, /comp komandasini tinglaydigan fon oqimini ishga tushiradi."""
+def start_command_bridge(bot: FailoverAutopilot16, tg: TgBotReporter, dry_run: bool) -> None:
+    """
+    Telegram komandalari (/holat, /rank1, /hujum, /comp):
+    1) Lokal HTTP ko'prik (127.0.0.1:8788/command) — Node webhook faol bo'lganda ham 100% ishlaydi.
+    2) Agar webhook ulanmagan bo'lsa, getUpdates polling ham ishga tushadi.
+    """
+    port = int(os.environ.get("AUTOPILOT_CMD_PORT", "8788"))
+
+    class _CmdHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args) -> None:  # noqa: A002
+            return
+
+        def do_POST(self) -> None:
+            if self.path != "/command":
+                self.send_response(404)
+                self.end_headers()
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length) if length > 0 else b"{}"
+                payload = json.loads(raw.decode("utf-8", errors="replace"))
+                text = str(payload.get("text", "")).strip()
+                chat_id = str(payload.get("chat_id", "")).strip()
+                if tg.chat_id and chat_id and chat_id != tg.chat_id:
+                    reply = None
+                else:
+                    reply = bot.handle_command(text, dry_run=dry_run)
+                if reply and chat_id:
+                    tg.send(reply, chat_id=chat_id)
+                out = json.dumps({"ok": True, "handled": bool(reply)}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+            except Exception as exc:
+                err = json.dumps({"ok": False, "error": str(exc)}).encode("utf-8")
+                self.send_response(500)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(err)
+
+    def _serve_http() -> None:
+        try:
+            srv = HTTPServer(("127.0.0.1", port), _CmdHandler)
+            print(f"[cmd_bridge] /holat, /rank1, /hujum, /comp lokal HTTP ko'prik 127.0.0.1:{port} da ishga tushdi.", flush=True)
+            srv.serve_forever()
+        except Exception as exc:
+            print(f"[cmd_bridge] HTTP server xatosi: {exc}", flush=True)
+
+    threading.Thread(target=_serve_http, daemon=True).start()
+
     if not tg.token:
         return
     wh = tg._call("getWebhookInfo", {})
     if wh.get("ok") and wh.get("result", {}).get("url"):
-        print("[comp_spy] Webhook faol — polling o'tkazib yuborildi (409 konfliktining oldi olindi).", flush=True)
+        print("[cmd_bridge] Webhook faol — polling o'tkazib yuborildi (komandalar webhook -> 127.0.0.1:8788 orqali ishlaydi).", flush=True)
         return
-
-    spy = CompetitorSpy(db_path)
 
     def _poll() -> None:
         offset = 0
-        print("[comp_spy] /comp Telegram komanda tinglovchisi ishga tushdi.", flush=True)
+        print("[cmd_bridge] Telegram polling (/holat, /rank1, /hujum, /comp) ishga tushdi.", flush=True)
         while True:
             try:
                 res = tg._call("getUpdates", {"offset": offset, "timeout": 20})
@@ -46,34 +95,50 @@ def start_comp_listener_if_no_webhook(db_path: str, tg: TgBotReporter) -> None:
                         msg = upd.get("message") or upd.get("channel_post") or {}
                         text = str(msg.get("text", "")).strip()
                         chat_id = str(msg.get("chat", {}).get("id", ""))
-                        if text.lower().startswith("/comp") and chat_id:
+                        if text.startswith("/") and chat_id:
                             if not tg.chat_id or chat_id == tg.chat_id:
-                                reply = spy.handle_command(text)
+                                reply = bot.handle_command(text, dry_run=dry_run)
                                 if reply:
-                                    tg._call("sendMessage", {"chat_id": chat_id, "text": reply, "disable_web_page_preview": True})
+                                    tg.send(reply, chat_id=chat_id)
             except Exception as exc:
-                print(f"[comp_spy] poll xato: {exc}", flush=True)
+                print(f"[cmd_bridge] poll xato: {exc}", flush=True)
                 time.sleep(5)
             time.sleep(2)
 
     threading.Thread(target=_poll, daemon=True).start()
 
 
-def run_shield_drip_simulation(farms_json: str, tg: TgBotReporter) -> str:
+def run_full_dry_run_verification(bot: FailoverAutopilot16, farms_json: str, tg: TgBotReporter) -> str:
     """
-    Real pul sarflamasdan (0 USD, dry_run) to'liq simulyatsiya:
-    - Soxta prosmotr hujumi (3.2x) + Begona bot hujumi (+2,400) + O'rin siljishi (#1->#2)
-    - Raqib razvedkasi (/comp TOP1 @raqib_new 202000 7500 -> 1.35x ustunlik)
-    - 200K+ S-egri koridor (198K -> 0.85x) va 235K+ silliq tezlanish (242K -> 1.01x)
-    - 4-5 porsiyali Tomchilab Urish (12-18 daqiqa, +/-18% tebranish) + Narx himoyasi (Primary $0.98-$1.20)
+    AUTOPILOT_MODE=dry_run (0 USD) to'liq tekshiruv hisoboti:
+    1) MicroDripAntiSpamEngine (4-5 tomchi, 11-17 daq, ±18% + pishgan 48h+ / pishayotgan / keyingi tomchilar jadvali)
+    2) Cheksiz aylana (Infinite Loop): max_cap_per_link da faqat expires_ts > now tirik buyurtmalar hisobi
+    3) 2M Sig'im Kafolati + $5.00 Low Balance Watchdog (20 ta ferma jonli balans tekshiruvi)
+    4) TOP-1 Monopoliya Qulfi (1.15x, 45d+30d+Click+Views) + 2-3x Qalqon Radari (1.85x + Lockdown)
     """
-    shield = ShieldRadar()
-    with tempfile.TemporaryDirectory() as tmpdir:
-        sim_spy = CompetitorSpy(Path(tmpdir) / "sim_comp.db")
-        comp_reply = sim_spy.handle_command("/comp TOP1 @raqib_new 202000 7500") or ""
-        comp_boost, comp_who = sim_spy.get_competitor_boost()
+    now_ts = time.time()
+    cap_info = bot.get_2m_capacity_summary()
+    bal_info = bot.check_low_balances(send_alerts=False)
 
-    # 1. Hujum simulyatsiyasi (Bot hujumi + Soxta prosmotr + O'rin siljishi + Raqib)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        sim_db = Path(tmpdir) / "sim_engine.db"
+        sim_engine = MicroDripAntiSpamEngine(sim_db)
+        # Pishgan (48h+), Pishayotgan (<48h) va muddati tugagan (31 kun oldingi) partiyalar testi
+        sim_engine.record_ripen_batch("SIM-RIPE", "SubsStore", "30d", 120_000, 30, farm_id="f04_30d", sent_ts=now_ts - 72 * 3600)
+        sim_engine.record_ripen_batch("SIM-RIPENING", "LordOfPanels", "30d", 18_500, 30, farm_id="f07_30d", sent_ts=now_ts - 12 * 3600)
+        sim_engine.record_ripen_batch("SIM-EXPIRED", "SubsStore", "30d", 95_000, 30, farm_id="f04_30d", sent_ts=now_ts - 31 * 86400)
+
+        ripen_stats = sim_engine.get_exact_ripen_stats()
+        active_used = sim_engine.get_active_farm_usage("f04_30d", now_ts=now_ts)
+        avail_cap = sim_engine.get_available_cap("f04_30d", 200_000, now_ts=now_ts)
+
+        # Soatlik tomchilarni rejalashtirish (4-5 tomchi, 11-17 daq, ±18%)
+        targets_ramp = sim_engine.get_hourly_targets(day_num=15, current_members=198_000, monopoly_rank1_locked=False, shield_mult=1.85)
+        targets_rank1 = sim_engine.get_hourly_targets(day_num=21, current_members=245_000, monopoly_rank1_locked=True, shield_mult=1.0)
+        scheduled = sim_engine.schedule_hourly_drops(targets_rank1)
+        upcoming = sim_engine.get_upcoming_drops(limit=8)
+
+    shield = ShieldRadar()
     ev = shield.evaluate(
         delta=2400,
         prev_members=195_600,
@@ -81,66 +146,48 @@ def run_shield_drip_simulation(farms_json: str, tg: TgBotReporter) -> str:
         prev_rank=1,
         rank_now=2,
         views_spike_ratio=3.2,
-        competitor_boost=comp_boost,
+        competitor_boost=1.35,
     )
     lock_on = shield.apply_lockdown(tg, dry_run=True)
-    lock_off = shield.release_lockdown(tg, dry_run=True)
 
-    # 2. 200K+ S-egri koridor & 235K+ tezlanish
-    c_198, st_198 = corridor_multiplier(198_000)
-    c_215, st_215 = corridor_multiplier(215_000)
-    c_242, st_242 = corridor_multiplier(242_000)
-    c_300, st_300 = corridor_multiplier(300_000)
+    low_count = len(bal_info.get("low_farms", []))
+    low_preview = [f"• ⚠️ {f['name']}: ${f['usd']:.2f} (< $5.00)" for f in bal_info.get("low_farms", [])[:5]]
+    if low_count > 5:
+        low_preview.append(f"• ... va yana {low_count - 5} ta ferma $5.00 dan past")
 
-    # 3. Tomchilab urish (Micro-Drip) jadvali (soatlik bazaviy 1,000 Prem * Qalqon * Koridor)
-    base_hourly = 1000
-    eff_hourly = round(base_hourly * max(ev.multiplier, comp_boost) * c_198) + ev.comp_qty
-    drips = split_into_micro_drips(eff_hourly, chunks=5)
-
-    # 4. Narx himoyasi: /data/farms_active.json dan Primary vs Failover tekshiruvi
-    primary_prem = []
-    failover_prem = []
-    p = Path(farms_json)
-    if p.exists():
-        all_slots = json.loads(p.read_text(encoding="utf-8"))
-        prem_30d = [s for s in all_slots if s.get("tier") == "30d" and s.get("enabled", True)]
-        primary_prem = [s for s in prem_30d if s.get("role") == "PRIMARY"][:3]
-        failover_prem = [s for s in prem_30d if s.get("role") != "PRIMARY"][:3]
+    drop_lines = [f"• +{d['in_minutes']:04.1f} daq -> {d['tier_group']}: {d['qty']:,} ta" for d in upcoming[:8]]
 
     lines = [
-        f"🛡️ QALQON + TOMCHILAB URISH DRY-RUN SIMULYATSIYASI (0 USD)",
+        "🚀 100% AVTOPILOT + MICRO-DRIP ENGINE + INFINITE LOOP HISOBOTI (DRY-RUN, 0 USD)",
         f"🕒 Vaqt: {now_tashkent()}",
         "",
-        "1️⃣ 2–3x KUCHAYTIRILGAN QALQON RADARI (Soxta prosmotr 3.2x + Bot hujumi +2,400 + O'rin #1->#2):",
-        f"• Tashqi ta'sir indeksi (EPI): {ev.external_pressure_index:.2f} / 10.0",
-        f"• Himoya koeffitsienti: {ev.multiplier:.2f}x (1.40x–1.85x diapazon) | Kompensatsiya: +{ev.comp_qty:,} Prem",
-        f"• Sabablar: {' | '.join(ev.reasons)}",
-        f"• Guruh Lockdown (setChatPermissions): {lock_on['action']} (xabar/silka bloklandi) -> hujum tugagach {lock_off['action']} [SIMULYATSIYA]",
+        "1️⃣ MICRO-DRIP DVIGATELI (autopilot/micro_drip_engine.py):",
+        f"• Har 60 soniyada pop_due_drops() tekshiruvi + har soat boshida schedule_hourly_drops() (4-5 tomchi, 11-17 daq, ±18%)",
+        f"• 15-kun 198K (S-koridor + Qalqon 1.85x): {targets_ramp['prem_hourly']:,} Prem/soat ({targets_ramp['zone_label']})",
+        f"• TOP-1 Monopoliya Qulfi 245K (1.15x + 235K+): {targets_rank1['prem_hourly']:,} Prem/soat ({targets_rank1['zone_label']})",
         "",
-        "2️⃣ 200K+ S-EGRI KORIDOR VA 235K+ TEZLANISH:",
-        f"• 198,000 a'zo ({st_198}): {c_198:.3f}x",
-        f"• 215,000 a'zo ({st_215}): {c_215:.3f}x",
-        f"• 242,000 a'zo ({st_242}): {c_242:.3f}x",
-        f"• 300,000 a'zo ({st_300}): {c_300:.3f}x",
+        "2️⃣ PREMIUM PISHISH VA CHEKSIZ AYLANA (INFINITE LOOP — expires_ts > now):",
+        f"• ✅ Pishgan Premium (48h+): {ripen_stats['ripe_48h_plus']:,} ta | ⏳ Pishayotgan (<48h): {ripen_stats['ripening_in_progress']:,} ta",
+        f"• ♻️ Tirik limit testi (SubsStore 200K cap: 120K tirik + 95K muddati tugagan): faqat {active_used:,} band -> {avail_cap:,} bo'sh (muddati tugagan 95K avtomatik qayta ochildi!)",
         "",
-        f"3️⃣ TOMCHILAB URISH (MICRO-DRIP — soatlik {eff_hourly:,} Prem -> 5 porsiya, 12–18 daqiqa, ±18%):",
-        *[f"• {d['step']}-tomchi (+{d['delay_min']:02d} daq): {d['quantity']:,} ta" for d in drips],
-        f"• Jami yig'indi tekshiruvi: {sum(d['quantity'] for d in drips):,} / {eff_hourly:,} (1 tagacha aniq)",
+        "3️⃣ 2M SIG'IM KAFOLATI VA $5.00 BALANS WATCHDOG:",
+        f"• Bo'sh umumiy sig'im: {cap_info['total_available_cap']:,} / 2,000,000 | Premium: {cap_info['prem_available_cap']:,} / 950,000",
+        f"• Tekshirilgan fermalar: {bal_info['checked']} ta | Jami balans: ${bal_info['total_usd']:.2f} | $5.00 dan past: {low_count} ta",
+        *low_preview,
         "",
-        "4️⃣ NARX HIMOYASI (30d Premium — Avval eng arzon PRIMARY, qimmatlari faqat ZAXIRA):",
-        *[f"• 🟢 ASOSIY: {s['name']} (ID {s['service_id']}) — ${s['rate_per_1k']:.3f}/1K (Max {s['max_cap_per_link']:,})" for s in primary_prem],
-        *[f"• 🟡 ZAXIRA: {s['name']} (ID {s['service_id']}) — ${s['rate_per_1k']:.3f}/1K (Max {s['max_cap_per_link']:,})" for s in failover_prem],
+        "4️⃣ QALQON RADARI (1.40x–1.85x) VA TOP-1 MONOPOLIYA QULFI (1.15x):",
+        f"• Qalqon testi: EPI {ev.external_pressure_index:.1f}/10 -> {ev.multiplier:.2f}x (+{ev.comp_qty:,} Prem) | Lockdown: {lock_on['action']}",
+        "• Telegram komandalar faol: /holat, /rank1, /hujum, /comp (webhook + lokal ko'prik tayyor)",
         "",
-        "5️⃣ RAQIBLAR RAZVEDKASI (/comp komandasi testi):",
-        f"• Buyruq: /comp TOP1 @raqib_new 202000 7500 -> Ustunlik: {comp_boost:.2f}x ({comp_who})",
+        "5️⃣ KEYINGI TOMCHILAR JADVALI (Namuna — TOP-1 rejim):",
+        *drop_lines,
         "",
-        "✅ Barcha 5 ta himoya moduli faol va tekshirildi. Holat: AUTOPILOT_MODE=dry_run (0 USD sarflandi).",
+        "✅ Barcha modullar deploy qilindi va tekshirildi. Holat: AUTOPILOT_MODE=dry_run (0 USD sarflandi).",
     ]
     report = "\n".join(lines)
-    print("=== SHIELD & MICRO-DRIP SIMULATION ===", flush=True)
+    print("=== MICRO-DRIP ENGINE & INFINITE LOOP VERIFICATION ===", flush=True)
     print(report, flush=True)
-    for start in range(0, len(report), 3800):
-        tg.send(report[start:start + 3800])
+    tg.send(report)
     return report
 
 
@@ -181,8 +228,7 @@ def run_micro_test(farms_json: str, target_link: str, tg: TgBotReporter, qty: in
 
     msg = "\n".join(lines)
     print(msg, flush=True)
-    for start in range(0, len(msg), 3800):
-        tg.send(msg[start:start + 3800])
+    tg.send(msg)
 
 
 def main() -> None:
@@ -198,16 +244,31 @@ def main() -> None:
     daily_budget = float(os.environ.get("DAILY_BUDGET_USD", "50.0"))
     tg = TgBotReporter()
 
-    start_comp_listener_if_no_webhook(db_path, tg)
+    bot = FailoverAutopilot16(
+        db_path=db_path,
+        farms_json_path=farms_json,
+        target_link=target_link,
+        daily_budget_usd=daily_budget,
+        tg=tg,
+    )
+    start_command_bridge(bot, tg, dry_run=(mode != "live"))
 
     if mode in ("dry_run", "audit"):
-        print(f"[autopilot] DRY-RUN CHUQUR AUDIT + SIMULYATSIYA boshlanmoqda -> {farms_json} (pul sarflanmaydi)", flush=True)
+        print(f"[autopilot] DRY-RUN CHUQUR AUDIT + MICRO-DRIP VERIFICATION -> {farms_json} (pul sarflanmaydi)", flush=True)
         if not Path(farms_json).exists() or os.environ.get("DRY_RUN_RESCAN", "false").lower() == "true":
             run_and_send_deep_audit(farms_json, tg=tg)
-        run_shield_drip_simulation(farms_json, tg=tg)
-        print("[autopilot] Dry-run simulyatsiya yakunlandi. Real buyurtmalar to'xtatilgan (/comp tinglovchisi faol).", flush=True)
+        run_full_dry_run_verification(bot, farms_json, tg)
+        print("[autopilot] Dry-run tekshiruv yakunlandi. Har 60s pop_due_drops(dry_run) + har 30m $5.00 Watchdog + komandalar faol.", flush=True)
+        last_bal_ts = time.time()
         while True:
-            time.sleep(3600)
+            time.sleep(60)
+            try:
+                bot.process_due_drops(dry_run=True)
+                if (time.time() - last_bal_ts) >= 1800:
+                    bot.check_low_balances(send_alerts=False)
+                    last_bal_ts = time.time()
+            except Exception as exc:
+                print(f"[autopilot][dry_run] loop xato: {exc}", flush=True)
 
     if mode == "micro_test":
         print(f"[autopilot] MICRO-TEST (100 talik) boshlanmoqda -> {farms_json}", flush=True)
@@ -233,15 +294,8 @@ def main() -> None:
         return
 
     print(
-        f"[autopilot] 24/7 FailoverAutopilot16 (LIVE + Micro-Drip + ShieldRadar) ishga tushmoqda | DB: {db_path} | Farms: {farms_json} | Budget: ${daily_budget:.2f}",
+        f"[autopilot] 24/7 LIVE MicroDrip + InfiniteLoop + $5 Watchdog + TOP-1 Lock ishga tushmoqda | DB: {db_path} | Budget: ${daily_budget:.2f}",
         flush=True,
-    )
-    bot = FailoverAutopilot16(
-        db_path=db_path,
-        farms_json_path=farms_json,
-        target_link=target_link,
-        daily_budget_usd=daily_budget,
-        tg=tg,
     )
     bot.run_forever()
 

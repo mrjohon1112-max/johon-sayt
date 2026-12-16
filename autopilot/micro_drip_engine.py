@@ -1,0 +1,316 @@
+import math
+import random
+import sqlite3
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+try:
+    from zoneinfo import ZoneInfo
+    TASHKENT_TZ = ZoneInfo("Asia/Tashkent")
+except Exception:
+    TASHKENT_TZ = timezone(timedelta(hours=5))
+
+
+def now_tashkent() -> str:
+    return datetime.now(TASHKENT_TZ).strftime("%Y-%m-%d %H:%M:%S (Toshkent)")
+
+
+class MicroDripAntiSpamEngine:
+    """
+    Soatlik rejadagi hajmni birdaniga urmasdan, 1 soat ichida 4-5 ta kichik tomchi
+    (har 11-17 daqiqada ±18% tabiiy tebranish bilan) qilib tashlaydigan dvigatel.
+    - Telegram spam filtriga urilmaydi
+    - 180K-235K oralig'ida S-egri yumshoq koridor, 235K+ dan keyin 1.15x silliq tezlanish
+    - Har bir partiyaning 48 soatlik pishishini soatiga qarab aniq hisoblaydi
+    - max_cap_per_link limitida faqat hali muddati tugamagan tirik buyurtmalarni (expires_ts > now)
+      hisoblaydi — 30d/45d muddati tugaganlar o'rniga arzon Primary fermalardan cheksiz aylana (infinite loop) ishlaydi.
+    """
+
+    # Soatlik bazaviy jadval (Kunlar bo'yicha: soatlik_prem, soatlik_365d_baza, soatlik_click, soatlik_views)
+    HOURLY_CURVE = [
+        (1,  3,  355,  415,  42,  330),   # 1-3 kun: Yumshoq start (spam filtrini uyg'otmaydi)
+        (4,  10, 1000, 750,  125, 920),   # 4-10 kun: Barqaror o'sish
+        (11, 14, 1580, 830,  188, 1330),  # 11-14 kun: Tezlashish bosqichi
+        (15, 18, 2165, 625,  250, 1750),  # 15-18 kun: Maksimal zarba (raqibdan uzib ketish)
+        (19, 20, 835,  210,  270, 1875),  # 19-20 kun: Pishirish va mustahkamlash
+    ]
+    MONOPOLY_HOURLY = (1000, 145, 230, 1580)  # 20-kundan keyingi 24/7 TOP-1 ushlash
+
+    def __init__(self, db_path: str | Path) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._init_db()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path, timeout=30.0, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        return conn
+
+    def _init_db(self) -> None:
+        with self._lock, self._connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS drip_queue (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    tier_group TEXT NOT NULL,      -- 'prem' | 'base_365d' | 'search_click' | 'views'
+                    qty INTEGER NOT NULL,
+                    execute_after_ts REAL NOT NULL,
+                    executed INTEGER NOT NULL DEFAULT 0,
+                    created_tashkent TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS premium_ripen_ledger (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    order_id TEXT NOT NULL,
+                    farm_id TEXT NOT NULL DEFAULT '',
+                    farm_name TEXT NOT NULL,
+                    tier TEXT NOT NULL,
+                    qty INTEGER NOT NULL,
+                    sent_ts REAL NOT NULL,
+                    ripen_ts REAL NOT NULL,        -- sent_ts + 48 soat (pishish vaqti)
+                    expires_ts REAL NOT NULL       -- muddati tugash vaqti (15d/20d/30d/45d)
+                );
+                """
+            )
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(premium_ripen_ledger)").fetchall()}
+            if "farm_id" not in cols:
+                conn.execute("ALTER TABLE premium_ripen_ledger ADD COLUMN farm_id TEXT NOT NULL DEFAULT ''")
+
+    @staticmethod
+    def get_200k_corridor_multiplier(current_members: int) -> tuple[float, str]:
+        """
+        180K - 235K oralig'ida spam filtridan yumshoq o'tkazadi (0.80x -> 1.0x),
+        235K dan o'tgandan keyin esa bemalol 1.15x silliq tezlanish beradi.
+        """
+        if 180_000 <= current_members <= 235_000:
+            progress = (current_members - 180_000) / 55_000.0
+            mult = round(0.80 + 0.20 * abs(math.cos(progress * math.pi)), 3)
+            return mult, f"200K+ Silliq Koridor ({mult:.2f}x)"
+        if current_members > 235_000:
+            return 1.15, "235K+ Ochiq Tezlanish (1.15x)"
+        return 1.0, "Standart Kirish (1.00x)"
+
+    def get_hourly_targets(
+        self,
+        day_num: int,
+        current_members: int,
+        monopoly_rank1_locked: bool = False,
+        shield_mult: float = 1.0,
+        comp_qty: int = 0,
+    ) -> Dict[str, Any]:
+        """Aynan shu soatda nechta tomchi urilishini aniq hisoblab beradi."""
+        if monopoly_rank1_locked or day_num > 20:
+            h_prem, h_base, h_click, h_views = self.MONOPOLY_HOURLY
+        else:
+            h_prem, h_base, h_click, h_views = self.MONOPOLY_HOURLY
+            for d1, d2, p, b, c, v in self.HOURLY_CURVE:
+                if d1 <= day_num <= d2:
+                    h_prem, h_base, h_click, h_views = p, b, c, v
+                    break
+
+        corridor_mult, zone_label = self.get_200k_corridor_multiplier(current_members)
+        rank1_mult = 1.15 if monopoly_rank1_locked else 1.0
+
+        # 72 soat ichida muddati tugaydigan Premiumlarni oldindan pishirib o'rnini yopish
+        now_ts = time.time()
+        with self._lock, self._connect() as conn:
+            exp_72h = int(conn.execute(
+                "SELECT COALESCE(SUM(qty), 0) AS s FROM premium_ripen_ledger WHERE expires_ts > ? AND expires_ts <= ?",
+                (now_ts, now_ts + 72 * 3600),
+            ).fetchone()["s"])
+
+        pre_replace_hourly = (exp_72h / 72.0) * 1.05
+        total_mult = corridor_mult * shield_mult * rank1_mult
+
+        final_prem = round(max(h_prem, pre_replace_hourly) * total_mult) + max(0, int(comp_qty))
+        final_base = round(h_base * corridor_mult * shield_mult)
+        final_click = round(h_click * max(1.0, shield_mult) * rank1_mult)
+        final_views = round(h_views * max(1.0, shield_mult) * rank1_mult)
+
+        return {
+            "prem_hourly": final_prem,
+            "base_hourly": final_base,
+            "click_hourly": final_click,
+            "views_hourly": final_views,
+            "exp_72h": exp_72h,
+            "zone_label": zone_label,
+            "corridor_mult": corridor_mult,
+            "rank1_mult": rank1_mult,
+            "total_mult": round(total_mult, 3),
+        }
+
+    def schedule_hourly_drops(self, hourly_targets: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """
+        Soatlik hajmni 4-5 ta tasodifiy tomchiga bo'lib, har 11-17 daqiqada (±18% tebranish bilan)
+        navbatga (drip_queue) joylashtiradi.
+        Natijada Telegram spam filtri bitta katta sakrash emas, tabiiy odamlar oqimini ko'radi.
+        """
+        now_ts = time.time()
+        t_str = now_tashkent()
+        drop_count = random.choice([4, 5])  # Soatiga 4 yoki 5 marta tomchilaydi
+        scheduled: List[Dict[str, Any]] = []
+
+        mapping = [
+            ("prem", int(hourly_targets.get("prem_hourly", 0))),
+            ("base_365d", int(hourly_targets.get("base_hourly", 0))),
+            ("search_click", int(hourly_targets.get("click_hourly", 0))),
+            ("views", int(hourly_targets.get("views_hourly", 0))),
+        ]
+
+        with self._lock, self._connect() as conn:
+            for tier_group, total_qty in mapping:
+                if total_qty < 20:
+                    continue
+                # Tasodifiy vaznlar (bir xil robotdek bo'lmasligi uchun ±18% tebranish)
+                weights = [random.uniform(0.82, 1.18) for _ in range(drop_count)]
+                w_sum = sum(weights)
+                rem = total_qty
+                elapsed_sec = random.randint(15, 90)
+
+                for i in range(drop_count):
+                    if i == drop_count - 1:
+                        q = rem
+                    else:
+                        q = max(10, round(total_qty * (weights[i] / w_sum)))
+                        rem = max(0, rem - q)
+                    if q < 10:
+                        continue
+
+                    if i > 0:
+                        # Har bir tomchi orasida 11-17 daqiqa (660..1020 soniya)
+                        elapsed_sec += random.randint(11 * 60, 17 * 60)
+                    exec_ts = now_ts + elapsed_sec
+                    conn.execute(
+                        """
+                        INSERT INTO drip_queue (tier_group, qty, execute_after_ts, executed, created_tashkent)
+                        VALUES (?, ?, ?, 0, ?)
+                        """,
+                        (tier_group, q, exec_ts, t_str),
+                    )
+                    scheduled.append({
+                        "tier_group": tier_group,
+                        "qty": q,
+                        "in_minutes": round(elapsed_sec / 60.0, 1),
+                        "execute_after_ts": exec_ts,
+                    })
+
+        return scheduled
+
+    def pop_due_drops(self) -> List[Dict[str, Any]]:
+        """Vaqti yetgan tomchilarni navbatdan olib buyurtma urish uchun qaytaradi."""
+        now_ts = time.time()
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM drip_queue WHERE executed = 0 AND execute_after_ts <= ? ORDER BY execute_after_ts ASC",
+                (now_ts,),
+            ).fetchall()
+            ids = [r["id"] for r in rows]
+            if ids:
+                ph = ",".join("?" for _ in ids)
+                conn.execute(f"UPDATE drip_queue SET executed = 1 WHERE id IN ({ph})", ids)
+            return [dict(r) for r in rows]
+
+    def get_upcoming_drops(self, limit: int = 12) -> List[Dict[str, Any]]:
+        """Navbatda kutayotgan keyingi tomchilar jadvalini qaytaradi (Telegram hisobot uchun)."""
+        now_ts = time.time()
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, tier_group, qty, execute_after_ts FROM drip_queue WHERE executed = 0 ORDER BY execute_after_ts ASC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+        out: List[Dict[str, Any]] = []
+        for r in rows:
+            mins = max(0.0, round((float(r["execute_after_ts"]) - now_ts) / 60.0, 1))
+            out.append({
+                "id": int(r["id"]),
+                "tier_group": str(r["tier_group"]),
+                "qty": int(r["qty"]),
+                "in_minutes": mins,
+            })
+        return out
+
+    def record_ripen_batch(
+        self,
+        order_id: str,
+        farm_name: str,
+        tier: str,
+        qty: int,
+        duration_days: int,
+        farm_id: str = "",
+        sent_ts: Optional[float] = None,
+    ) -> None:
+        """Har bir yuborilgan Premium partiyani 48 soatlik pishish jadvaliga yozadi."""
+        now_ts = float(sent_ts) if sent_ts is not None else time.time()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO premium_ripen_ledger (order_id, farm_id, farm_name, tier, qty, sent_ts, ripen_ts, expires_ts)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(order_id),
+                    str(farm_id),
+                    str(farm_name),
+                    str(tier),
+                    int(qty),
+                    now_ts,
+                    now_ts + 48 * 3600,
+                    now_ts + max(1, int(duration_days)) * 86400,
+                ),
+            )
+
+    def get_exact_ripen_stats(self) -> Dict[str, int]:
+        """Nechta Premium to'liq pishgan (48h+) va nechtasi hozir pishish jarayonida ekanini qaytaradi."""
+        now_ts = time.time()
+        with self._lock, self._connect() as conn:
+            ripe = int(conn.execute(
+                "SELECT COALESCE(SUM(qty), 0) AS s FROM premium_ripen_ledger WHERE ripen_ts <= ? AND expires_ts > ?",
+                (now_ts, now_ts),
+            ).fetchone()["s"])
+            ripening = int(conn.execute(
+                "SELECT COALESCE(SUM(qty), 0) AS s FROM premium_ripen_ledger WHERE ripen_ts > ? AND expires_ts > ?",
+                (now_ts, now_ts),
+            ).fetchone()["s"])
+            exp_72h = int(conn.execute(
+                "SELECT COALESCE(SUM(qty), 0) AS s FROM premium_ripen_ledger WHERE expires_ts > ? AND expires_ts <= ?",
+                (now_ts, now_ts + 72 * 3600),
+            ).fetchone()["s"])
+        return {"ripe_48h_plus": ripe, "ripening_in_progress": ripening, "expiring_72h": exp_72h}
+
+    def get_active_farm_usage(self, farm_id: str, now_ts: Optional[float] = None) -> int:
+        """
+        Cheksiz aylana (infinite loop) uchun: max_cap_per_link limitini tekshirganda
+        jami tarixiy buyurtmalarni emas, FAQAT hali muddati tugamagan tirik buyurtmalarni (expires_ts > now) hisoblaydi!
+        """
+        ts = float(now_ts) if now_ts is not None else time.time()
+        with self._lock, self._connect() as conn:
+            has_fo = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='failover_orders'"
+            ).fetchone()
+            if has_fo:
+                return int(conn.execute(
+                    """
+                    SELECT COALESCE(SUM(quantity), 0) AS c
+                    FROM failover_orders
+                    WHERE farm_id = ? AND expires_ts > ? AND status NOT IN ('Canceled', 'Refunded')
+                    """,
+                    (farm_id, ts),
+                ).fetchone()["c"])
+            return int(conn.execute(
+                """
+                SELECT COALESCE(SUM(qty), 0) AS c
+                FROM premium_ripen_ledger
+                WHERE (farm_id = ? OR farm_name = ?) AND expires_ts > ?
+                """,
+                (farm_id, farm_id, ts),
+            ).fetchone()["c"])
+
+    def get_available_cap(self, farm_id: str, max_cap_per_link: int, now_ts: Optional[float] = None) -> int:
+        """Berilgan ferma uchun hali band qilinmagan tirik (expires_ts > now) sig'imni qaytaradi."""
+        active_used = self.get_active_farm_usage(farm_id, now_ts=now_ts)
+        return max(0, int(max_cap_per_link) - active_used)

@@ -7,12 +7,14 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from competitor_spy import CompetitorSpy
-from micro_drip import corridor_multiplier, split_into_micro_drips
+from farm_scanner import api_post, load_configured_farms, to_usd
+from micro_drip_engine import MicroDripAntiSpamEngine
 from shield_radar import ShieldRadar
 
 try:
@@ -58,6 +60,9 @@ class SmmFailoverClient:
     def status(self, order_id: str) -> Dict[str, Any]:
         return self.post({"action": "status", "order": str(order_id)})
 
+    def balance(self) -> Dict[str, Any]:
+        return self.post({"action": "balance"})
+
 
 class TgBotReporter:
     def __init__(self, token: Optional[str] = None, chat_id: Optional[str] = None, group_id: Optional[str] = None) -> None:
@@ -77,9 +82,12 @@ class TgBotReporter:
         except Exception:
             return {"ok": False}
 
-    def send(self, text: str) -> None:
-        if self.chat_id:
-            self._call("sendMessage", {"chat_id": self.chat_id, "text": text, "disable_web_page_preview": True})
+    def send(self, text: str, chat_id: Optional[str] = None) -> None:
+        target = (chat_id or self.chat_id).strip()
+        if not target:
+            return
+        for start in range(0, len(text), 3800):
+            self._call("sendMessage", {"chat_id": target, "text": text[start:start + 3800], "disable_web_page_preview": True})
 
     def get_members(self) -> Optional[int]:
         if not self.group_id:
@@ -92,20 +100,32 @@ class TgBotReporter:
 
 class FailoverAutopilot16:
     """
-    16 ta ferma bilan uzluksiz Failover (Zaxira) Avtopilot:
-    - Bitta ferma to'xtasa/xato bersa/balansi tugasa -> 0.1 soniyada keyingi zaxira fermaga o'tadi.
-    - 48h pishish + 72h oldindan o'rin yopish + 200K+ silliq koridor + Qalqon Radari.
-    - 24/7 hech qachon to'xtamasdan aylanadi.
+    20+ Fermali 100% Avtopilot:
+    - MicroDripAntiSpamEngine: har soat boshida 4-5 ta tomchiga bo'lib (11-17 daq, ±18%),
+      har 60 soniyada pop_due_drops() orqali yuboradi.
+    - Cheksiz aylana (Infinite Loop): max_cap_per_link limitida faqat tirik (expires_ts > now)
+      buyurtmalar hisoblanadi — 30d/45d muddati tugagan obunachilar o'rniga o'sha arzon Primary
+      fermalardan 1M+ dan keyin ham to'xtamasdan o'rin yopib boraveradi.
+    - 2M Sig'im Kafolati va Qimmatlashuvdan Himoya: 50% yuklama/sekinlashuvda keyingi arzon
+      fermaga o'tadi; $0.98-$1.40/1K Primary har doim $2.50-$4.00/1K Failoverdan ustun.
+    - $5.00 Low Balance Watchdog: har 30 daqiqada barcha fermalar balansini tekshiradi (4 soatlik anti-spam).
+    - TOP-1 Monopoliya Qulfi (1.15x): 1-o'ringa chiqqanda yoki /rank1 bilan darhol 1.15x va 45d+30d+Click+Views.
+    - 2-3x Qalqon Radari (1.40x-1.85x) + setChatPermissions Lockdown + /holat, /rank1, /hujum, /comp.
     """
 
-    RAMP_SCHEDULE = [
-        (1, 3,   8500,  10000, 1000, 8000,  ("45d", "30d", "base_365d", "search_click", "views")),
-        (4, 10,  24000, 18000, 3000, 22000, ("45d", "30d", "base_365d", "search_click", "views")),
-        (11, 14, 38000, 20000, 4500, 32000, ("45d", "30d", "20d", "base_365d", "search_click", "views")),
-        (15, 18, 52000, 15000, 6000, 42000, ("45d", "30d", "20d", "15d", "base_365d", "search_click", "views")),
-        (19, 20, 20000, 5000,  6500, 45000, ("45d", "30d", "search_click", "views")),
+    LOW_BALANCE_THRESHOLD_USD = 5.00
+    BALANCE_ALERT_COOLDOWN_SEC = 4 * 3600  # 4 soat (spam qilmaslik uchun)
+    TARGET_TOTAL_CAPACITY = 2_000_000
+    TARGET_PREM_CAPACITY = 950_000
+
+    RAMP_ALLOWED_TIERS = [
+        (1, 3,   ("45d", "30d", "base_365d", "search_click", "views")),
+        (4, 10,  ("45d", "30d", "base_365d", "search_click", "views")),
+        (11, 14, ("45d", "30d", "20d", "base_365d", "search_click", "views")),
+        (15, 18, ("45d", "30d", "20d", "15d", "base_365d", "search_click", "views")),
+        (19, 20, ("45d", "30d", "search_click", "views")),
     ]
-    MONOPOLY_DAILY = (24000, 3500, 5500, 38000, ("45d", "30d", "base_365d", "search_click", "views"))
+    MONOPOLY_ALLOWED_TIERS = ("45d", "30d", "base_365d", "search_click", "views")
 
     def __init__(
         self,
@@ -123,6 +143,7 @@ class FailoverAutopilot16:
         self.tg = tg or TgBotReporter()
         self.shield = ShieldRadar()
         self.comp_spy = CompetitorSpy(self.db_path)
+        self.drip_engine = MicroDripAntiSpamEngine(self.db_path)
         self._lock = threading.RLock()
         self._init_db()
 
@@ -157,6 +178,14 @@ class FailoverAutopilot16:
                     fail_reason TEXT NOT NULL DEFAULT ''
                 );
 
+                CREATE TABLE IF NOT EXISTS balance_alert_log (
+                    farm_key TEXT PRIMARY KEY,
+                    farm_name TEXT NOT NULL,
+                    last_balance_usd REAL NOT NULL DEFAULT 0.0,
+                    last_alert_ts REAL NOT NULL DEFAULT 0.0,
+                    checked_at TEXT NOT NULL DEFAULT ''
+                );
+
                 CREATE TABLE IF NOT EXISTS failover_orders (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     date_str TEXT NOT NULL,
@@ -181,7 +210,6 @@ class FailoverAutopilot16:
                     "INSERT INTO autopilot_state (id, started_ts, monopoly_mode, short_waves_on, shield_until_ts, shield_mult, shield_reason, last_members, last_expected_gain, current_rank, lockdown_active, last_epi) VALUES (1, ?, 0, 1, 0.0, 1.0, 'NORMAL', 0, 0, 0, 0, 0.0)",
                     (time.time(),),
                 )
-            # Safe migration for existing DBs
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(autopilot_state)").fetchall()}
             if "lockdown_active" not in cols:
                 conn.execute("ALTER TABLE autopilot_state ADD COLUMN lockdown_active INTEGER NOT NULL DEFAULT 0")
@@ -207,6 +235,172 @@ class FailoverAutopilot16:
                 fail_reason = excluded.fail_reason
             """,
             (farm_id, time.time() + minutes * 60, reason),
+        )
+
+    def _allowed_tiers(self, day_num: int, monopoly_mode: bool, short_waves_on: bool) -> tuple[str, ...]:
+        if monopoly_mode or day_num > 20:
+            allowed = self.MONOPOLY_ALLOWED_TIERS
+        else:
+            allowed = self.MONOPOLY_ALLOWED_TIERS
+            for d1, d2, tiers in self.RAMP_ALLOWED_TIERS:
+                if d1 <= day_num <= d2:
+                    allowed = tiers
+                    break
+        if monopoly_mode or not short_waves_on:
+            allowed = tuple(t for t in allowed if t not in ("20d", "15d"))
+        return allowed
+
+    def get_active_farm_usage(self, conn: sqlite3.Connection, farm_id: str, now_ts: float) -> int:
+        """
+        Cheksiz aylana (Infinite Loop): max_cap_per_link limitini tekshirganda
+        jami tarixiy buyurtmalarni emas, FAQAT hali muddati tugamagan tirik buyurtmalarni (expires_ts > now) hisoblaydi.
+        """
+        row = conn.execute(
+            """
+            SELECT COALESCE(SUM(quantity), 0) AS c
+            FROM failover_orders
+            WHERE farm_id = ? AND expires_ts > ? AND status NOT IN ('Canceled', 'Refunded')
+            """,
+            (farm_id, now_ts),
+        ).fetchone()
+        return int(row["c"]) if row else 0
+
+    def get_2m_capacity_summary(self, slots: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+        """2,000,000 umumiy va 950,000+ Premium sig'im zaxirasini tirik (expires_ts > now) hisobda tekshiradi."""
+        all_slots = slots if slots is not None else self._load_slots()
+        now_ts = time.time()
+        total_cap = 0
+        prem_cap = 0
+        active_live = 0
+        with self._lock, self._connect() as conn:
+            for s in all_slots:
+                max_c = int(s.get("max_cap_per_link", 0))
+                used = self.get_active_farm_usage(conn, s["farm_id"], now_ts)
+                avail = max(0, max_c - used)
+                active_live += used
+                total_cap += avail
+                if s.get("tier") in ("45d", "30d", "20d", "15d"):
+                    prem_cap += avail
+        warnings: List[str] = []
+        if total_cap < self.TARGET_TOTAL_CAPACITY:
+            warnings.append(f"⚠️ Umumiy sig'im 2,000,000 dan kam: {total_cap:,}")
+        if prem_cap < self.TARGET_PREM_CAPACITY:
+            warnings.append(f"⚠️ Premium zaxira 950,000 dan kam: {prem_cap:,}")
+        return {
+            "total_available_cap": total_cap,
+            "prem_available_cap": prem_cap,
+            "active_live_orders_qty": active_live,
+            "ok_2m": total_cap >= self.TARGET_TOTAL_CAPACITY,
+            "ok_950k_prem": prem_cap >= self.TARGET_PREM_CAPACITY,
+            "warnings": warnings,
+        }
+
+    def check_low_balances(self, send_alerts: bool = True) -> Dict[str, Any]:
+        """
+        $5.00 Low Balance Watchdog:
+        - Barcha ulangan fermalar balansini parallel tekshiradi (RUB/EUR -> USD).
+        - $5.00 dan past bo'lgan har bir ferma uchun 4 soatda 1 marta Telegram ogohlantirish yuboradi.
+        """
+        farms = [f for f in load_configured_farms() if f["key"] and not f["key"].startswith("API_KEY_")]
+        now_ts = time.time()
+        t_str = now_tashkent()
+
+        def _fetch_one(f: Dict[str, str]) -> Dict[str, Any]:
+            res = api_post(f["url"], f["key"], {"action": "balance"}, timeout=15.0)
+            if isinstance(res, dict) and "balance" in res:
+                raw_bal = float(res.get("balance") or 0.0)
+                cur = str(res.get("currency") or "USD").upper()
+                usd = round(to_usd(raw_bal, cur), 2)
+                return {"id": f["id"], "name": f["name"], "ok": True, "usd": usd, "currency": cur, "raw": raw_bal}
+            return {"id": f["id"], "name": f["name"], "ok": False, "usd": None, "error": str(res.get("error", "API xato")) if isinstance(res, dict) else "API xato"}
+
+        results: List[Dict[str, Any]] = []
+        if farms:
+            with ThreadPoolExecutor(max_workers=min(10, len(farms))) as ex:
+                futs = [ex.submit(_fetch_one, f) for f in farms]
+                for fut in as_completed(futs):
+                    results.append(fut.result())
+        results.sort(key=lambda x: x["id"])
+
+        low_farms: List[Dict[str, Any]] = []
+        alerts_sent: List[str] = []
+
+        with self._lock, self._connect() as conn:
+            for r in results:
+                if not r["ok"] or r["usd"] is None:
+                    continue
+                usd = float(r["usd"])
+                prev = conn.execute("SELECT last_alert_ts FROM balance_alert_log WHERE farm_key = ?", (r["id"],)).fetchone()
+                last_alert_ts = float(prev["last_alert_ts"]) if prev else 0.0
+
+                if usd < self.LOW_BALANCE_THRESHOLD_USD:
+                    low_farms.append(r)
+                    if send_alerts and (now_ts - last_alert_ts) >= self.BALANCE_ALERT_COOLDOWN_SEC:
+                        msg = f"⚠️ DIQQAT: {r['name']} balansi $5.00 dan tushdi (${usd:.2f} qoldi)! Uzluksiz ishlash uchun to'ldiring."
+                        alerts_sent.append(msg)
+                        last_alert_ts = now_ts
+
+                conn.execute(
+                    """
+                    INSERT INTO balance_alert_log (farm_key, farm_name, last_balance_usd, last_alert_ts, checked_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(farm_key) DO UPDATE SET
+                        farm_name = excluded.farm_name,
+                        last_balance_usd = excluded.last_balance_usd,
+                        last_alert_ts = excluded.last_alert_ts,
+                        checked_at = excluded.checked_at
+                    """,
+                    (r["id"], r["name"], usd, last_alert_ts, t_str),
+                )
+
+        if send_alerts and alerts_sent:
+            self.tg.send("\n".join(alerts_sent))
+
+        return {
+            "checked": len(results),
+            "total_usd": round(sum(float(r["usd"]) for r in results if r["ok"] and r["usd"] is not None), 2),
+            "low_farms": low_farms,
+            "alerts_sent": alerts_sent,
+            "results": results,
+        }
+
+    def activate_rank1_lock(self, reason: str = "Qo'lda /rank1 komandasi") -> str:
+        """
+        TOP-1 Monopoliya Qulfi (MONOPOLY_RANK1_LOCK):
+        - Umumiy ushlab turish tezligini 1.15x ga oshiradi
+        - 20d/15d qisqa to'lqinlarni o'chirib, barcha oqimni 45d + 30d Premium + Search Click + Post Views ga yo'naltiradi
+        """
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "UPDATE autopilot_state SET monopoly_mode = 1, short_waves_on = 0, current_rank = 1 WHERE id = 1"
+            )
+        return (
+            "👑 TOP-1 MONOPOLIYA QULFI YOQILDI (MONOPOLY_RANK1_LOCK)!\n"
+            f"• Sabab: {reason}\n"
+            "• Tezlik: avtomatik 1.15x ushlab turish rejimi\n"
+            "• Oqim: 20d/15d qisqa to'lqinlar o'chirildi -> 45d + 30d Premium + Global Search Click + Post Views\n"
+            "• Himoya: 48h pishish va 72h oldindan o'rin yopish 24/7 faol."
+        )
+
+    def activate_manual_shield(self, mult: float = 1.85, hours: int = 12, dry_run: bool = False) -> str:
+        """Qo'lda /hujum komandasi orqali Qalqon radarini 1.85x ga ko'tarish va lockdown yoqish."""
+        now_ts = time.time()
+        until_ts = now_ts + hours * 3600
+        lock_res = self.shield.apply_lockdown(self.tg, dry_run=dry_run)
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE autopilot_state
+                SET shield_until_ts = ?, shield_mult = ?, shield_reason = ?, lockdown_active = 1, last_epi = 9.5
+                WHERE id = 1
+                """,
+                (until_ts, float(mult), f"Qo'lda /hujum ({mult:.2f}x)"),
+            )
+        sim_tag = " [SIMULYATSIYA]" if dry_run else ""
+        return (
+            f"🚨 QALQON RADARI {mult:.2f}x GA KO'TARILDI ({hours} soat){sim_tag}!\n"
+            f"• Lockdown (setChatPermissions): {lock_res.get('action', 'LOCKDOWN_ON')}\n"
+            "• Tomchilab urish va kompensatsiya oqimi maksimal himoya rejimida."
         )
 
     def _check_recent_orders_and_trigger_failover(self, conn: sqlite3.Connection, slots: List[Dict[str, Any]]) -> List[str]:
@@ -241,32 +435,52 @@ class FailoverAutopilot16:
         is_prem: int,
     ) -> tuple[List[str], List[str], float, int]:
         """
-        Eng arzon 2-3 ta asosiy fermaga yukni bo'ladi; birortasi xato bersa yoki balansi tugasa
-        darhol keyingi ZAXIRA fermaga o'tib qolgan miqdorni to'liq urib yuboradi!
+        - Cheksiz aylana (Infinite Loop): max_cap_per_link limitini tekshirganda faqat tirik
+          (expires_ts > now) buyurtmalarni hisoblaydi.
+        - 2M Anti-Surge Guard: agar ferma tirik limitning 50% dan oshsa yoki oxirgi 1 soatda
+          navbatga tiqilgan (>= 4 Pending) bo'lsa, yukni keyingi arzon fermaga o'tkazadi.
+        - Narx himoyasi: $0.98-$1.40/1K Primary har doim $2.50-$4.00/1K Failoverdan oldin tanlanadi.
         """
         logs: List[str] = []
         failover_notes: List[str] = []
         spent = 0.0
         dispatched_total = 0
 
-        # Narx himoyasi: avval eng arzon PRIMARY ($0.98-$1.20/1K), keyin FAILOVER ($2.50-$4.00/1K)
-        ready: List[tuple[Dict[str, Any], int]] = []
-        for s in sorted(
-            candidates,
-            key=lambda x: (0 if x.get("role") == "PRIMARY" else 1, float(x["rate_per_1k"])),
-        ):
+        enriched: List[tuple[tuple[int, int, int, float], Dict[str, Any], int]] = []
+        for s in candidates:
             cd = conn.execute("SELECT cooldown_until_ts FROM farm_cooldowns WHERE farm_id = ?", (s["farm_id"],)).fetchone()
             if cd and float(cd["cooldown_until_ts"]) > now_ts:
                 continue
-            used = int(conn.execute("SELECT COALESCE(SUM(quantity), 0) AS c FROM failover_orders WHERE farm_id = ?", (s["farm_id"],)).fetchone()["c"])
-            rem_cap = max(0, int(s["max_cap_per_link"]) - used)
-            if rem_cap >= int(s.get("min_qty", 10)):
-                ready.append((s, rem_cap))
+
+            max_cap = max(1, int(s.get("max_cap_per_link", 0)))
+            active_used = self.get_active_farm_usage(conn, s["farm_id"], now_ts)
+            rem_cap = max(0, max_cap - active_used)
+            if rem_cap < int(s.get("min_qty", 10)):
+                continue
+
+            # 50% yuklama va soatlik navbat (orders_per_hour) tekshiruvi
+            pending_1h = int(conn.execute(
+                """
+                SELECT COUNT(*) AS c FROM failover_orders
+                WHERE farm_id = ? AND sent_ts >= ? AND status IN ('Pending', 'In progress', 'Processing')
+                """,
+                (s["farm_id"], now_ts - 3600),
+            ).fetchone()["c"])
+            load_ratio = active_used / float(max_cap)
+            congested = 1 if (load_ratio >= 0.50 or pending_1h >= 4) else 0
+
+            rate = float(s["rate_per_1k"])
+            is_primary_role = 0 if s.get("role") == "PRIMARY" else 1
+            is_cheap_band = 0 if rate <= 1.40 else (1 if rate <= 2.49 else 2)
+            sort_key = (is_cheap_band, is_primary_role, congested, rate)
+            enriched.append((sort_key, s, rem_cap))
+
+        enriched.sort(key=lambda item: item[0])
+        ready: List[tuple[Dict[str, Any], int]] = [(s, rem_cap) for _, s, rem_cap in enriched]
 
         if not ready or needed_qty <= 0:
             return logs, failover_notes, spent, dispatched_total
 
-        # Bir vaqtning o'zida eng arzon 3 ta asosiy fermaga bo'lamiz, qolganlari ZAXIRA zanjirida turadi
         primary_count = min(3, len(ready))
         qty_left = needed_qty
 
@@ -277,7 +491,6 @@ class FailoverAutopilot16:
             if idx < primary_count:
                 share = math.ceil(qty_left / (primary_count - idx))
             else:
-                # Zaxira fermaga o'tildi!
                 share = qty_left
 
             jitter_q = max(int(slot.get("min_qty", 10)), round(share * random.uniform(0.88, 1.12)))
@@ -308,6 +521,16 @@ class FailoverAutopilot16:
                     """,
                     (today, slot["farm_id"], slot["name"], slot["tier"], int(slot["service_id"]), oid, qty, is_prem, est_cost, now_ts, ripen_ts, expires_ts, t_str),
                 )
+                if is_prem:
+                    self.drip_engine.record_ripen_batch(
+                        order_id=oid,
+                        farm_name=slot["name"],
+                        tier=slot["tier"],
+                        qty=qty,
+                        duration_days=dur,
+                        farm_id=slot["farm_id"],
+                        sent_ts=now_ts,
+                    )
                 spent += est_cost
                 dispatched_total += qty
                 qty_left -= qty
@@ -315,19 +538,24 @@ class FailoverAutopilot16:
                 logs.append(f"• ✅ [{tag}] {slot['name']} (ID {slot['service_id']}): {qty} ta -> #{oid} (${est_cost:.3f})")
             else:
                 err = str(res.get("error", "API xatosi"))
-                # Xato bergan fermani 2 soat pauzaga olib, qolgan qty_left ni keyingi zaxira fermaga qoldiramiz!
                 self._put_farm_on_cooldown(conn, slot["farm_id"], 120, err)
                 failover_notes.append(f"⚡ {slot['name']} to'xtadi ({err}) -> Keyingi zaxira fermaga o'tkazildi!")
 
         return logs, failover_notes, spent, dispatched_total
 
-    def run_cycle(
+    def plan_and_schedule_hour(
         self,
         manual_members: Optional[int] = None,
         detected_rank: Optional[int] = None,
         views_spike_ratio: float = 1.0,
         dry_run: bool = False,
     ) -> str:
+        """
+        Har soat boshida ishlaydi:
+        - Qalqon Radari, TOP-1 Monopoliya Qulfi (1.15x), 200K+ koridorini baholaydi
+        - schedule_hourly_drops() orqali soatlik hajmni 4-5 ta tomchiga (11-17 daq, ±18%) bo'lib navbatga qo'yadi
+        - Telegram bot hisobotida pishgan Premium (48h+), pishayotgan Premium va keyingi tomchilar jadvalini chiqaradi.
+        """
         now_ts = time.time()
         t_str = now_tashkent()
         today = today_str()
@@ -346,7 +574,15 @@ class FailoverAutopilot16:
             rank_now = int(detected_rank) if (detected_rank and detected_rank > 0) else prev_rank
             delta = (members_now - prev_members) if prev_members > 0 else 0
 
-            # 2-3x Kuchaytirilgan Qalqon Radari + External Pressure Index + Lockdown
+            # Avtomatik TOP-1 Monopoliya Qulfi
+            monopoly_locked = bool(st["monopoly_mode"])
+            short_waves_on = bool(st["short_waves_on"])
+            rank1_note = ""
+            if rank_now == 1 and not monopoly_locked:
+                monopoly_locked = True
+                short_waves_on = False
+                rank1_note = "👑 1-O'RINGA CHIQILDI! MONOPOLY_RANK1_LOCK (1.15x) avtomatik yoqildi!"
+
             ev = self.shield.evaluate(
                 delta=delta,
                 prev_members=prev_members,
@@ -382,36 +618,105 @@ class FailoverAutopilot16:
                     lockdown_note = "🔓 LOCKDOWN YECHILDI (guruh ochildi)"
 
             shield_active = shield_until > now_ts
-
-            # 200K+ S-egri koridor (180K-235K: 0.80x->1.00x, 235K+: 1.00x->1.15x)
-            corridor_mult, corridor_stage = corridor_multiplier(members_now)
-
+            eff_shield = max(shield_mult if shield_active else 1.0, comp_boost)
             day_num = max(1, int((now_ts - float(st["started_ts"])) / 86400.0) + 1)
-            if bool(st["monopoly_mode"]) or day_num > 20:
-                d_prem, d_base, d_click, d_views, allowed = self.MONOPOLY_DAILY
-            else:
-                d_prem, d_base, d_click, d_views, allowed = self.MONOPOLY_DAILY
-                for d1, d2, p_d, b_d, c_d, v_d, tiers in self.RAMP_SCHEDULE:
-                    if d1 <= day_num <= d2:
-                        d_prem, d_base, d_click, d_views, allowed = p_d, b_d, c_d, v_d, tiers
-                        break
 
-            if not bool(st["short_waves_on"]):
-                allowed = tuple(t for t in allowed if t not in ("20d", "15d"))
+            targets = self.drip_engine.get_hourly_targets(
+                day_num=day_num,
+                current_members=members_now,
+                monopoly_rank1_locked=monopoly_locked,
+                shield_mult=eff_shield,
+                comp_qty=ev.comp_qty,
+            )
+            scheduled = self.drip_engine.schedule_hourly_drops(targets)
+            ripen_stats = self.drip_engine.get_exact_ripen_stats()
+            upcoming = self.drip_engine.get_upcoming_drops(limit=10)
+            cap_info = self.get_2m_capacity_summary(slots)
 
-            # 1 tagacha aniqlikda Premium hisob: pishgan (48h+), pishayotgan (<48h), 72h tugaydigan
-            ripe_prem = int(conn.execute(
-                "SELECT COALESCE(SUM(quantity), 0) AS s FROM failover_orders WHERE is_premium = 1 AND ripen_ts <= ? AND expires_ts > ?",
-                (now_ts, now_ts),
+            spent_today = float(conn.execute(
+                "SELECT COALESCE(SUM(cost_usd), 0.0) AS s FROM failover_orders WHERE date_str = ?",
+                (today,),
             ).fetchone()["s"])
-            ripening_48h = int(conn.execute(
-                "SELECT COALESCE(SUM(quantity), 0) AS s FROM failover_orders WHERE is_premium = 1 AND ripen_ts > ? AND expires_ts > ?",
-                (now_ts, now_ts),
-            ).fetchone()["s"])
-            exp_72h = int(conn.execute(
-                "SELECT COALESCE(SUM(quantity), 0) AS s FROM failover_orders WHERE is_premium = 1 AND expires_ts > ? AND expires_ts <= ?",
-                (now_ts, now_ts + 72 * 3600),
-            ).fetchone()["s"])
+
+            if not dry_run:
+                conn.execute(
+                    """
+                    UPDATE autopilot_state
+                    SET monopoly_mode = ?, short_waves_on = ?, shield_until_ts = ?, shield_mult = ?,
+                        shield_reason = ?, last_members = ?, last_expected_gain = ?, current_rank = ?,
+                        lockdown_active = ?, last_epi = ?
+                    WHERE id = 1
+                    """,
+                    (
+                        1 if monopoly_locked else 0,
+                        1 if short_waves_on else 0,
+                        shield_until,
+                        shield_mult,
+                        shield_reason,
+                        members_now,
+                        targets["prem_hourly"] + targets["base_hourly"],
+                        rank_now,
+                        lockdown_active,
+                        ev.external_pressure_index,
+                    ),
+                )
+
+        prem_drops = [d for d in scheduled if d["tier_group"] == "prem"]
+        drop_lines = [
+            f"• +{d['in_minutes']:04.1f} daq -> {d['tier_group']}: {d['qty']:,} ta"
+            for d in upcoming[:8]
+        ] or ["• Navbat bo'sh"]
+
+        shield_txt = f"🚨 QALQON ({eff_shield:.2f}x | EPI: {ev.external_pressure_index:.1f}/10): {shield_reason}" if shield_active else f"🛡️ Qalqon: Tinch (EPI: {ev.external_pressure_index:.1f}/10)"
+        monopoly_txt = "👑 MONOPOLY_RANK1_LOCK (1.15x | faqat 45d+30d+Click+Views)" if monopoly_locked else f"📈 {day_num}-kun Ramp rejimi"
+
+        lines = [
+            f"💧 SOATLIK TOMCHILAB URISH (MICRO-DRIP) REJASI{' [DRY-RUN]' if dry_run else ''}",
+            f"🕒 Vaqt: {t_str} | {lockdown_note}",
+            f"{monopoly_txt}",
+            *([rank1_note] if rank1_note else []),
+            f"{shield_txt} | {targets['zone_label']} | Raqib: {comp_boost:.2f}x ({comp_who})",
+            "",
+            "🧬 PREMIUM PISHISH HISOBI (1 tagacha aniq):",
+            f"• ✅ Pishgan Premium (48h+): {ripen_stats['ripe_48h_plus']:,} ta",
+            f"• ⏳ Pishayotgan Premium (<48h): {ripen_stats['ripening_in_progress']:,} ta",
+            f"• ♻️ 72 soatda tugaydigan (oldindan yopiladi): {ripen_stats['expiring_72h']:,} ta",
+            "",
+            f"📦 2M SIG'IM KAFOLATI (Cheksiz aylana / faqat tirik expires_ts > now):",
+            f"• Bo'sh umumiy sig'im: {cap_info['total_available_cap']:,} / 2,000,000 | Premium: {cap_info['prem_available_cap']:,} / 950,000",
+            *cap_info["warnings"],
+            "",
+            f"⏱️ KEYINGI TOMCHILAR JADVALI (Prem: {targets['prem_hourly']:,}/soat -> {len(prem_drops)} porsiya, 11-17 daq, ±18%):",
+            *drop_lines,
+            *(["🔄 Avto-Zaxira Almashinuvi:"] + status_alerts if status_alerts else []),
+            f"\n💵 Bugungi sarf: ${spent_today:.2f} / ${self.daily_budget_usd:.2f}",
+        ]
+        return "\n".join(lines)
+
+    def process_due_drops(self, dry_run: bool = False) -> Optional[str]:
+        """Har 60 soniyada pop_due_drops() ni tekshirib, vaqti yetgan tomchilarni darhol uradi."""
+        due = self.drip_engine.pop_due_drops()
+        if not due:
+            return None
+
+        now_ts = time.time()
+        t_str = now_tashkent()
+        today = today_str()
+        slots = self._load_slots()
+
+        if dry_run:
+            summary = ", ".join(f"{d['tier_group']}:{d['qty']}" for d in due)
+            print(f"[micro_drip][dry_run] Vaqti yetgan {len(due)} ta tomchi simulyatsiya qilindi: {summary}", flush=True)
+            return None
+
+        all_logs: List[str] = []
+        all_failovers: List[str] = []
+        spent = 0.0
+
+        with self._lock, self._connect() as conn:
+            st = dict(conn.execute("SELECT * FROM autopilot_state WHERE id = 1").fetchone())
+            day_num = max(1, int((now_ts - float(st["started_ts"])) / 86400.0) + 1)
+            allowed = self._allowed_tiers(day_num, bool(st["monopoly_mode"]), bool(st["short_waves_on"]))
 
             spent_today = float(conn.execute(
                 "SELECT COALESCE(SUM(cost_usd), 0.0) AS s FROM failover_orders WHERE date_str = ?",
@@ -419,72 +724,136 @@ class FailoverAutopilot16:
             ).fetchone()["s"])
             rem_budget = max(0.0, self.daily_budget_usd - spent_today)
 
-            eff_mult = round(max(shield_mult, comp_boost) * corridor_mult, 3)
-            h_prem = round((max(d_prem / 24.0, (exp_72h / 72.0) * 1.05) * eff_mult) + ev.comp_qty)
-            h_base = round((d_base / 24.0) * eff_mult)
-            h_click = round((d_click / 24.0) * max(1.0, shield_mult))
-            h_views = round((d_views / 24.0) * max(1.0, shield_mult))
+            for drop in due:
+                tg_name = drop["tier_group"]
+                qty = int(drop["qty"])
+                if qty <= 0 or (rem_budget - spent) <= 0.05:
+                    continue
 
-            # Tomchilab urish (Micro-Drip): soatlik hajmni 4-5 ta porsiyaga bo'lib 12-18 daqiqada uradi
-            prem_drips = split_into_micro_drips(h_prem)
-            first_prem_qty = prem_drips[0]["quantity"] if prem_drips else h_prem
+                if tg_name == "prem":
+                    cands = [s for s in slots if s["tier"] in ("45d", "30d", "20d", "15d") and s["tier"] in allowed]
+                    is_p = 1
+                elif tg_name == "base_365d":
+                    cands = [s for s in slots if s["tier"] == "base_365d" and "base_365d" in allowed]
+                    is_p = 0
+                elif tg_name == "search_click":
+                    cands = [s for s in slots if s["tier"] == "search_click" and "search_click" in allowed]
+                    is_p = 0
+                else:
+                    cands = [s for s in slots if s["tier"] == "views" and "views" in allowed]
+                    is_p = 0
 
-            all_logs: List[str] = []
-            all_failovers: List[str] = status_alerts
-            hour_spent = 0.0
-            exp_gain_next = 0
-
-            if not dry_run:
-                groups = [
-                    ("prem", [s for s in slots if s["tier"] in ("45d", "30d", "20d", "15d") and s["tier"] in allowed], first_prem_qty, 1),
-                    ("base", [s for s in slots if s["tier"] == "base_365d" and "base_365d" in allowed], max(1, round(h_base / max(1, len(prem_drips)))), 0),
-                    ("click", [s for s in slots if s["tier"] == "search_click" and "search_click" in allowed], max(1, round(h_click / max(1, len(prem_drips)))), 0),
-                    ("views", [s for s in slots if s["tier"] == "views" and "views" in allowed], max(1, round(h_views / max(1, len(prem_drips)))), 0),
-                ]
-
-                for gname, cands, target_q, is_p in groups:
-                    if target_q <= 0 or (rem_budget - hour_spent) <= 0.05:
-                        continue
-                    lgs, fvs, sp, disp = self._dispatch_with_failover(
-                        conn, cands, target_q, rem_budget - hour_spent, now_ts, t_str, today, is_p
-                    )
-                    all_logs.extend(lgs)
-                    all_failovers.extend(fvs)
-                    hour_spent += sp
-                    if gname in ("prem", "base"):
-                        exp_gain_next += disp
-
-                conn.execute(
-                    """
-                    UPDATE autopilot_state
-                    SET shield_until_ts = ?, shield_mult = ?, shield_reason = ?,
-                        last_members = ?, last_expected_gain = ?, current_rank = ?,
-                        lockdown_active = ?, last_epi = ?
-                    WHERE id = 1
-                    """,
-                    (shield_until, shield_mult, shield_reason, members_now, exp_gain_next, rank_now, lockdown_active, ev.external_pressure_index),
+                lgs, fvs, sp, _ = self._dispatch_with_failover(
+                    conn, cands, qty, rem_budget - spent, now_ts, t_str, today, is_p
                 )
+                all_logs.extend(lgs)
+                all_failovers.extend(fvs)
+                spent += sp
 
-        shield_txt = f"🚨 QALQON ({shield_mult:.2f}x | EPI: {ev.external_pressure_index:.1f}/10): {shield_reason}" if shield_active else f"🛡️ Qalqon: Tinch (EPI: {ev.external_pressure_index:.1f}/10)"
-        drip_summary = " -> ".join(f"+{d['delay_min']}m: {d['quantity']}" for d in prem_drips)
+        if not all_logs and not all_failovers:
+            return None
+
+        ripen = self.drip_engine.get_exact_ripen_stats()
+        upcoming = self.drip_engine.get_upcoming_drops(limit=4)
+        next_txt = ", ".join(f"+{u['in_minutes']:.0f}m {u['tier_group']}:{u['qty']}" for u in upcoming) or "keyingi soatda"
+        lines = [
+            f"💧 TOMCHI YUBORILDI ({t_str})",
+            *all_logs,
+            *(["🔄 Avto-Zaxira:"] + all_failovers if all_failovers else []),
+            f"🧬 Pishgan (48h+): {ripen['ripe_48h_plus']:,} | Pishmoqda: {ripen['ripening_in_progress']:,} | 72h: {ripen['expiring_72h']:,}",
+            f"⏭️ Keyingi tomchilar: {next_txt} | Sarf: ${spent:.3f}",
+        ]
+        return "\n".join(lines)
+
+    def format_holat_report(self, check_balances: bool = True) -> str:
+        """/holat komandasi uchun to'liq jonli monitoring hisoboti."""
+        slots = self._load_slots()
+        cap_info = self.get_2m_capacity_summary(slots)
+        ripen = self.drip_engine.get_exact_ripen_stats()
+        upcoming = self.drip_engine.get_upcoming_drops(limit=8)
+        comp_boost, comp_who = self.comp_spy.get_competitor_boost()
+        bal = self.check_low_balances(send_alerts=False) if check_balances else {"checked": 0, "total_usd": 0.0, "low_farms": []}
+
+        with self._lock, self._connect() as conn:
+            st = dict(conn.execute("SELECT * FROM autopilot_state WHERE id = 1").fetchone())
+            spent_today = float(conn.execute(
+                "SELECT COALESCE(SUM(cost_usd), 0.0) AS s FROM failover_orders WHERE date_str = ?",
+                (today_str(),),
+            ).fetchone()["s"])
+
+        now_ts = time.time()
+        shield_active = float(st["shield_until_ts"]) > now_ts
+        shield_line = f"🚨 FAOL ({float(st['shield_mult']):.2f}x | {st['shield_reason']})" if shield_active else "🛡️ Tinch (1.00x)"
+        rank1_line = "👑 YOQILGAN (MONOPOLY_RANK1_LOCK 1.15x | 45d+30d+Click+Views)" if bool(st["monopoly_mode"]) else "📈 Ramp rejimi (1-o'ringa chiqish jarayonida)"
+
+        low_lines = [
+            f"• ⚠️ {f['name']}: ${f['usd']:.2f} (< $5.00!)"
+            for f in bal.get("low_farms", [])
+        ] or ["• ✅ Barcha ulangan fermalar balansi $5.00 dan yuqori"]
+
+        drop_lines = [
+            f"• +{u['in_minutes']:04.1f} daq -> {u['tier_group']}: {u['qty']:,} ta"
+            for u in upcoming
+        ] or ["• Navbat bo'sh (keyingi soat boshida to'ldiriladi)"]
+
         return "\n".join([
-            "⚙️ 20-FERMALI ZAXIRA (FAILOVER) + MICRO-DRIP AVTOPILOT HISOBOTI",
-            f"🕒 Vaqt: {t_str} | {day_num}-kun | {lockdown_note}",
-            f"{shield_txt} | Koridor ({corridor_stage}): {corridor_mult:.2f}x | Raqib: {comp_boost:.2f}x ({comp_who})",
-            f"👥 A'zolar: {members_now:,} ({delta:+d}) | Pishgan (48h+): {ripe_prem:,} | Pishmoqda: {ripening_48h:,} | 72h tugaydigan: {exp_72h:,}",
-            f"💧 Tomchilab urish jadvali (soatlik {h_prem:,} Prem): {drip_summary}",
-            "📦 Yuborilgan Buyurtmalar (Asosiy + Zaxira):",
-            *(all_logs if all_logs else ["• Buyurtma yuborilmadi (dry_run yoki balans/byudjet tugagan)"]),
-            *(["🔄 Avto-Zaxira Almashinuvi:"] + all_failovers if all_failovers else []),
-            f"💵 Shu sikl: ${hour_spent:.3f} | Bugun: ${(spent_today + hour_spent):.2f} / ${self.daily_budget_usd:.2f}",
+            f"📊 JONLI AVTOPILOT HOLATI ({now_tashkent()})",
+            f"• TOP-1 Monopoliya Qulfi: {rank1_line}",
+            f"• Qalqon Radari: {shield_line} | Raqib: {comp_boost:.2f}x ({comp_who})",
+            f"• Bugungi sarf: ${spent_today:.2f} / ${self.daily_budget_usd:.2f}",
+            "",
+            "🧬 PREMIUM HISOBI:",
+            f"• ✅ Pishgan (48h+): {ripen['ripe_48h_plus']:,} ta",
+            f"• ⏳ Pishayotgan (<48h): {ripen['ripening_in_progress']:,} ta",
+            f"• ♻️ 72 soatda tugaydigan: {ripen['expiring_72h']:,} ta",
+            "",
+            f"📦 2M SIG'IM (Cheksiz aylana / tirik expires_ts > now):",
+            f"• Bo'sh umumiy: {cap_info['total_available_cap']:,} / 2,000,000 | Premium: {cap_info['prem_available_cap']:,} / 950,000",
+            "",
+            f"💰 BALANSLAR (Jami: ${bal.get('total_usd', 0.0):.2f} | $5.00 Watchdog):",
+            *low_lines[:10],
+            "",
+            "💧 KEYINGI TOMCHILAR JADVALI:",
+            *drop_lines,
         ])
 
+    def handle_command(self, text: str, dry_run: bool = False) -> Optional[str]:
+        cmd = text.strip().split()[0].lower().split("@")[0] if text.strip() else ""
+        if cmd == "/holat":
+            return self.format_holat_report(check_balances=True)
+        if cmd == "/rank1":
+            return self.activate_rank1_lock(reason="Telegram /rank1 komandasi")
+        if cmd == "/hujum":
+            return self.activate_manual_shield(mult=1.85, hours=12, dry_run=dry_run)
+        if cmd == "/comp":
+            return self.comp_spy.handle_command(text)
+        return None
+
     def run_forever(self) -> None:
-        """24/7 har 12-18 daqiqada tomchilab urish sikli bilan to'xtamasdan ishlaydi."""
+        """
+        24/7 asosiy sikl:
+        - Har soat boshida schedule_hourly_drops() orqali buyurtmalarni 4-5 ta tomchiga bo'lib navbatga qo'yadi
+          va Telegram hisobot yuboradi.
+        - Har 60 soniyada pop_due_drops() ni tekshirib, vaqti yetgan tomchilarni yuboradi.
+        - Har 30 daqiqada $5.00 Low Balance Watchdog barcha fermalar balansini tekshiradi.
+        """
+        last_hour_ts = 0.0
+        last_bal_ts = 0.0
         while True:
+            now_ts = time.time()
             try:
-                msg = self.run_cycle()
-                self.tg.send(msg)
+                if (now_ts - last_hour_ts) >= 3600:
+                    report = self.plan_and_schedule_hour(dry_run=False)
+                    self.tg.send(report)
+                    last_hour_ts = now_ts
+
+                drop_msg = self.process_due_drops(dry_run=False)
+                if drop_msg:
+                    self.tg.send(drop_msg)
+
+                if (now_ts - last_bal_ts) >= 1800:
+                    self.check_low_balances(send_alerts=True)
+                    last_bal_ts = now_ts
             except Exception as exc:
                 self.tg.send(f"⚠️ Avtopilot xatosi: {exc}")
-            time.sleep(random.randint(12 * 60, 18 * 60))
+            time.sleep(60)
