@@ -50,11 +50,12 @@ def build_deep_audit_messages(output_json: str | None = None) -> tuple[List[str]
     for s in slots:
         by_tier.setdefault(s["tier"], []).append(s)
 
-    # 1-XABAR: 16 ta ferma balansi va API holati
+    # 1-XABAR: Barcha ferma balansi va API holati
+    total_farms = len(results)
     m1 = [
-        "🧪 CHUQUR DRY-RUN AUDIT (1/3) — 16 FERMA HOLATI",
+        f"🧪 CHUQUR DRY-RUN AUDIT (1/3) — {total_farms} FERMA HOLATI",
         f"🕒 Vaqt: {t_str}",
-        f"🔌 Ulangan: {len(ok_farms)}/16 | Jami balans: ${total_bal_usd:.2f} USD | Bloklangan qimmat tariflar: {total_blocked} ta",
+        f"🔌 Ulangan: {len(ok_farms)}/{total_farms} | Jami balans: ${total_bal_usd:.2f} USD | Bloklangan qimmat tariflar: {total_blocked} ta",
         "",
     ]
     for r in results:

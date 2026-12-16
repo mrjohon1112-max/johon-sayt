@@ -26,15 +26,26 @@ _DEFAULT_16_FARMS = [
     (16, "f16", "16. SmmMain",          "https://smmmain.com/api/v2"),
 ]
 
-RAW_16_FARMS = [
-    {
-        "id": fid,
-        "name": os.environ.get(f"FARM_NAME_{idx}", default_name).strip() or default_name,
-        "url": os.environ.get(f"FARM_API_URL_{idx}", default_url).strip() or default_url,
-        "key": os.environ.get(f"FARM_API_KEY_{idx}", f"API_KEY_{idx}").strip() or f"API_KEY_{idx}",
-    }
-    for idx, fid, default_name, default_url in _DEFAULT_16_FARMS
-]
+def load_configured_farms() -> List[Dict[str, str]]:
+    farms: List[Dict[str, str]] = [
+        {
+            "id": fid,
+            "name": os.environ.get(f"FARM_NAME_{idx}", default_name).strip() or default_name,
+            "url": os.environ.get(f"FARM_API_URL_{idx}", default_url).strip() or default_url,
+            "key": os.environ.get(f"FARM_API_KEY_{idx}", f"API_KEY_{idx}").strip() or f"API_KEY_{idx}",
+        }
+        for idx, fid, default_name, default_url in _DEFAULT_16_FARMS
+    ]
+    for idx in range(17, 51):
+        key = os.environ.get(f"FARM_API_KEY_{idx}", "").strip()
+        url = os.environ.get(f"FARM_API_URL_{idx}", "").strip()
+        if key and url:
+            name = os.environ.get(f"FARM_NAME_{idx}", f"{idx}. Farm{idx}").strip() or f"{idx}. Farm{idx}"
+            farms.append({"id": f"f{idx:02d}", "name": name, "url": url, "key": key})
+    return farms
+
+
+RAW_16_FARMS = load_configured_farms()
 
 # Premium yo'nalishlari uchun $4.00/1K gacha, qolganlari uchun standart chegaralar (1K uchun USD)
 MAX_RATES_1K = {
