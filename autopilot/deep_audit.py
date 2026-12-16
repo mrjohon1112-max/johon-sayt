@@ -18,6 +18,24 @@ def _avg_rate(slots: List[Dict[str, Any]], top_n: int = 4) -> float:
     return sum(float(s["rate_per_1k"]) for s in sample) / len(sample)
 
 
+def _chained_cost(slots: List[Dict[str, Any]], target_qty: int, fallback_rate: float = 2.0) -> tuple[float, float]:
+    """Eng arzon fermadan boshlab max_cap bo'yicha to'ldirib, haqiqiy o'rtacha 1K narx va jami USD ni hisoblaydi."""
+    ordered = sorted(slots, key=lambda x: float(x["rate_per_1k"]))
+    rem = target_qty
+    cost = 0.0
+    for s in ordered:
+        if rem <= 0:
+            break
+        take = min(rem, int(s["max_cap_per_link"]))
+        cost += (take / 1000.0) * float(s["rate_per_1k"])
+        rem -= take
+    if rem > 0:
+        avg = (cost / ((target_qty - rem) / 1000.0)) if (target_qty - rem) > 0 else fallback_rate
+        cost += (rem / 1000.0) * avg
+    eff_rate = cost / (target_qty / 1000.0) if target_qty > 0 else 0.0
+    return cost, eff_rate
+
+
 def build_deep_audit_messages(output_json: str | None = None) -> tuple[List[str], Dict[str, Any]]:
     data = scan_all_16_farms_detailed(output_json or default_farms_json_path())
     results = data["results"]
@@ -62,46 +80,53 @@ def build_deep_audit_messages(output_json: str | None = None) -> tuple[List[str]
     prem_ok = prem_cap_total >= TARGET_PREMIUM_WITH_BUFFER
     base_ok = base_cap_total >= TARGET_BASE_NON_PREM
     prem_deficit = max(0, TARGET_PREMIUM_WITH_BUFFER - prem_cap_total)
+    prem_surplus = max(0, prem_cap_total - TARGET_PREMIUM_WITH_BUFFER)
     base_deficit = max(0, TARGET_BASE_NON_PREM - base_cap_total)
     extra_prem_farms_needed = math.ceil(prem_deficit / 120_000) if prem_deficit > 0 else 0
 
-    # O'rtacha 1K narxlar
-    avg_by_tier = {t: _avg_rate(by_tier.get(t, []), top_n=4) for t in ("45d", "30d", "20d", "15d", "base_365d", "search_click", "views")}
+    # O'rtacha 1K narxlar va Primary -> Failover zanjiri bo'yicha aniq byudjet
+    avg_by_tier = {t: _avg_rate(by_tier.get(t, []), top_n=max(4, len(by_tier.get(t, [])))) for t in ("45d", "30d", "20d", "15d", "base_365d", "search_click", "views")}
     all_prem_slots = [s for t in prem_tiers for s in by_tier.get(t, [])]
-    avg_prem_rate = _avg_rate(all_prem_slots, top_n=max(4, len(all_prem_slots)))
 
-    # 20 kunlik 950K (1,000,000 buyurtma) + 400K baza + click/views byudjeti
-    ramp_20d_prem_cost = (TARGET_PREMIUM_WITH_BUFFER / 1000.0) * (avg_prem_rate or 1.45)
-    ramp_20d_base_cost = (TARGET_BASE_NON_PREM / 1000.0) * (avg_by_tier["base_365d"] or 0.15)
-    ramp_20d_click_cost = (85_000 / 1000.0) * (avg_by_tier["search_click"] or 0.10)
-    ramp_20d_views_cost = (600_000 / 1000.0) * (avg_by_tier["views"] or 0.005)
+    # 20 kunlik 950K (1,000,000 buyurtma) + 400K baza + click/views byudjeti (arzonidan to'ldirib borish)
+    ramp_20d_prem_cost, eff_prem_rate = _chained_cost(all_prem_slots, TARGET_PREMIUM_WITH_BUFFER, fallback_rate=2.0)
+    ramp_20d_base_cost, eff_base_rate = _chained_cost(by_tier.get("base_365d", []), TARGET_BASE_NON_PREM, fallback_rate=0.15)
+    ramp_20d_click_cost, _ = _chained_cost(by_tier.get("search_click", []), 85_000, fallback_rate=0.10)
+    ramp_20d_views_cost, _ = _chained_cost(by_tier.get("views", []), 600_000, fallback_rate=0.005)
     ramp_20d_total = ramp_20d_prem_cost + ramp_20d_base_cost + ramp_20d_click_cost + ramp_20d_views_cost
 
-    # 20-kundan keyingi kunlik ushlab turish (950K/30d = ~31,700 prem/kun + 3,500 baza + 5,500 click + 38,000 views)
+    # 20-kundan keyingi kunlik ushlab turish (~32K Prem/kun + 3.5K baza + 5.5K click + 38K views)
     maint_daily_prem_qty = 32_000
-    maint_daily_prem = (maint_daily_prem_qty / 1000.0) * (avg_prem_rate or 1.45)
-    maint_daily_base = (3_500 / 1000.0) * (avg_by_tier["base_365d"] or 0.15)
+    maint_daily_prem = (maint_daily_prem_qty / 1000.0) * eff_prem_rate
+    maint_daily_base = (3_500 / 1000.0) * (eff_base_rate or 0.15)
     maint_daily_click = (5_500 / 1000.0) * (avg_by_tier["search_click"] or 0.10)
     maint_daily_views = (38_000 / 1000.0) * (avg_by_tier["views"] or 0.005)
     maint_daily_total = maint_daily_prem + maint_daily_base + maint_daily_click + maint_daily_views
 
+    prem_status_line = (
+        f"✅ YETADI (+{prem_surplus:,} zaxira sig'im)"
+        if prem_ok
+        else f"⚠️ YETMAYDI (-{prem_deficit:,}, yana ~{extra_prem_farms_needed} ta Premium ferma kerak)"
+    )
+
     m2 = [
-        "📊 CHUQUR DRY-RUN AUDIT (2/3) — 950K SIG'IM VA BYUDJET",
+        "📊 CHUQUR DRY-RUN AUDIT (2/3) — $4.00/1K FILTR | 950K SIG'IM VA BYUDJET",
         "",
-        "🎯 950K Pishgan Premium (~1,000,000 buyurtma, 5% zaxira) SIG'IMI:",
+        "🎯 950K Pishgan Premium (~1,000,000 buyurtma, 5% zaxira) SIG'IMI ($4.00/1K gacha):",
         f"• 45d Premium: {cap_by_tier['45d']:,} ({len(by_tier.get('45d', []))} ferma) | O'rtacha: ${avg_by_tier['45d']:.3f}/1K",
         f"• 30d Premium: {cap_by_tier['30d']:,} ({len(by_tier.get('30d', []))} ferma) | O'rtacha: ${avg_by_tier['30d']:.3f}/1K",
         f"• 20d Premium: {cap_by_tier['20d']:,} ({len(by_tier.get('20d', []))} ferma) | O'rtacha: ${avg_by_tier['20d']:.3f}/1K",
         f"• 15d Premium: {cap_by_tier['15d']:,} ({len(by_tier.get('15d', []))} ferma) | O'rtacha: ${avg_by_tier['15d']:.3f}/1K",
-        f"➡️ JAMI PREMIUM SIG'IM: {prem_cap_total:,} / 1,000,000 -> {'✅ YETADI' if prem_ok else f'⚠️ YETMAYDI (-{prem_deficit:,}, yana ~{extra_prem_farms_needed} ta arzon Premium ferma kerak)'}",
+        f"➡️ JAMI PREMIUM SIG'IM: {prem_cap_total:,} / 1,000,000 -> {prem_status_line}",
         "",
         "🧱 1.35M UMUMIY BAZA (950K Prem + 400K Non-drop):",
-        f"• 365d Non-drop baza: {base_cap_total:,} / 400,000 ({len(by_tier.get('base_365d', []))} ferma) | O'rtacha: ${avg_by_tier['base_365d']:.3f}/1K -> {'✅ YETADI' if base_ok else f'⚠️ -{base_deficit:,}'}",
+        f"• 365d Non-drop baza: {base_cap_total:,} / 400,000 ({len(by_tier.get('base_365d', []))} ferma) | Effektiv: ${eff_base_rate:.3f}/1K -> {'✅ YETADI' if base_ok else f'⚠️ -{base_deficit:,}'}",
         f"• Global Search Click: {cap_by_tier['search_click']:,} ({len(by_tier.get('search_click', []))} ferma) | O'rtacha: ${avg_by_tier['search_click']:.3f}/1K",
         f"• Post Views: {cap_by_tier['views']:,} ({len(by_tier.get('views', []))} ferma) | O'rtacha: ${avg_by_tier['views']:.3f}/1K",
         f"➡️ JAMI A'ZO SIG'IMI: {total_member_cap:,} / 1,350,000",
         "",
-        "💵 BYUDJET HISOB-KITOBI:",
+        "💵 BYUDJET HISOB-KITOBI (Primary -> Failover zanjiri bo'yicha):",
+        f"• Effektiv Premium narx (1M buyurtma bo'yicha): ${eff_prem_rate:.3f}/1K",
         f"• 20 kunlik 950K Prem + 400K Baza chiqish: ~${ramp_20d_total:,.2f} (Prem: ${ramp_20d_prem_cost:,.2f} + Baza: ${ramp_20d_base_cost:,.2f} + Click/Views: ${(ramp_20d_click_cost + ramp_20d_views_cost):,.2f})",
         f"• 20-kundan keyin kunlik ushlab turish (~32K Prem/kun): ~${maint_daily_total:,.2f}/kun (~${maint_daily_total * 30:,.0f}/oy)",
     ]
@@ -126,11 +151,12 @@ def build_deep_audit_messages(output_json: str | None = None) -> tuple[List[str]
             m3.append(f"• {label}: ❌ Mos arzon ID topilmadi")
             continue
         m3.append(f"📌 {label} ({len(grp)} ta):")
-        for s in grp[:6]:
+        limit = 16 if tier in ("45d", "30d", "20d", "15d") else 6
+        for s in grp[:limit]:
             tag = "🟢 ASOSIY" if s["role"] == "PRIMARY" else f"🟡 {s['role']}"
             m3.append(f"  {tag} | {s['name']} | ID {s['service_id']} | ${s['rate_per_1k']:.3f}/1K | Max {s['max_cap_per_link']:,}")
-        if len(grp) > 6:
-            m3.append(f"  ... va yana {len(grp) - 6} ta ZAXIRA ferma")
+        if len(grp) > limit:
+            m3.append(f"  ... va yana {len(grp) - limit} ta ZAXIRA ferma")
 
     m3.extend([
         "",
@@ -149,11 +175,16 @@ def build_deep_audit_messages(output_json: str | None = None) -> tuple[List[str]
         "total_member_cap": total_member_cap,
         "prem_ok": prem_ok,
         "prem_deficit": prem_deficit,
+        "prem_surplus": prem_surplus,
         "extra_prem_farms_needed": extra_prem_farms_needed,
         "avg_by_tier": {k: round(v, 4) for k, v in avg_by_tier.items()},
-        "avg_prem_rate": round(avg_prem_rate, 4),
+        "eff_prem_rate": round(eff_prem_rate, 4),
+        "eff_base_rate": round(eff_base_rate, 4),
         "ramp_20d_total": round(ramp_20d_total, 2),
+        "ramp_20d_prem_cost": round(ramp_20d_prem_cost, 2),
+        "ramp_20d_base_cost": round(ramp_20d_base_cost, 2),
         "maint_daily_total": round(maint_daily_total, 2),
+        "maint_monthly_total": round(maint_daily_total * 30, 2),
     }
     return ["\n".join(m1), "\n".join(m2), "\n".join(m3)], summary
 

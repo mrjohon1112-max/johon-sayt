@@ -36,12 +36,12 @@ RAW_16_FARMS = [
     for idx, fid, default_name, default_url in _DEFAULT_16_FARMS
 ]
 
-# Qimmat ($4.00 lik) resellerlarni avtomatik kesadigan narx chegaralari (1K uchun USD)
+# Premium yo'nalishlari uchun $4.00/1K gacha, qolganlari uchun standart chegaralar (1K uchun USD)
 MAX_RATES_1K = {
-    "45d": 1.85,
-    "30d": 1.75,
-    "20d": 1.45,
-    "15d": 1.30,
+    "45d": 4.00,
+    "30d": 4.00,
+    "20d": 4.00,
+    "15d": 4.00,
     "base_365d": 0.65,
     "search_click": 0.95,
     "views": 0.15,
