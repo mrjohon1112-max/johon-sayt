@@ -718,14 +718,13 @@ class FailoverAutopilot16:
             if tier in MEMBER_TIERS and not s.get("refill"):
                 continue
 
-            # ZERO-WASTE QOIDA 2: Faqat 5 ta PRIMARY ferma va <= $1.45/1K (30d) / <= $0.35/1K (365d).
-            # Qimmat ($1.60+/1K) yoki zaxira fermalar faqat foydalanuvchi ruxsati (allow_expensive_backup=1) bilan ochiladi!
-            is_p5 = bool(s.get("is_primary_5")) or is_primary_5_farm(str(s.get("name", "")), str(s.get("api_url", "")))
-            primary_ceil = self.PRIMARY_PRICE_CEILING.get(tier, 1.45)
-            if (not is_p5 or rate > primary_ceil) and not allow_exp_backup:
+            # 20-FERMA PREMIUM-FIRST QOIDA: Barcha 20 ta fermadan <= $2.00/1K (30d) / <= $0.35/1K (365d) Refill navbatda.
+            # > $2.00/1K qimmat zaxira fermalar faqat foydalanuvchi ruxsati (allow_expensive_backup=1) bilan ochiladi!
+            primary_ceil = self.PRIMARY_PRICE_CEILING.get(tier, 2.00)
+            if rate > primary_ceil and not allow_exp_backup:
                 continue
 
-            ceiling = self.HARD_PRICE_CEILING.get(tier, 1.60)
+            ceiling = self.HARD_PRICE_CEILING.get(tier, 2.00)
             if rate > ceiling and not allow_exp_backup:
                 continue
 
@@ -768,8 +767,9 @@ class FailoverAutopilot16:
             load_ratio = active_used / float(max_cap)
             congested = 1 if (load_ratio >= 0.50 or pending_1h >= 4) else 0
 
-            # 5 ta PRIMARY ferma o'rtasida TENG TAQSIMOT (eng kam yuklangan + eng arzon Refill)
-            sort_key = (0 if is_p5 else 1, congested, round(load_ratio, 3), rate)
+            # 20-ferma rotatsiyasi: QAT'IY ARZONIDAN BOSHLAB (1. LordOfPanels, 2. 1xPanel, 3. N1Panel, ...)
+            # Balans tugasa yoki Max limitga yetsa, to'xtamasdan keyingi eng arzon Refill fermaga o'tadi!
+            sort_key = (congested, rate, round(load_ratio, 3))
             enriched.append((sort_key, s, rem_cap))
 
         enriched.sort(key=lambda item: item[0])
@@ -778,16 +778,15 @@ class FailoverAutopilot16:
         if not ready or needed_qty <= 0:
             return logs, failover_notes, spent, dispatched_total
 
-        primary_count = min(5, len(ready))
+        primary_count = len(ready)
         qty_left = needed_qty
 
         for idx, (slot, rem_cap) in enumerate(ready):
             if qty_left < int(slot.get("min_qty", 10)) or (remaining_budget - spent) <= 0.05:
                 break
 
-            share = math.ceil(qty_left / (primary_count - idx)) if idx < primary_count else qty_left
-            jitter_q = max(int(slot.get("min_qty", 10)), round(share * random.uniform(0.88, 1.12)))
-            qty = min(qty_left, rem_cap, jitter_q)
+            # Arzonidan to'liq ishlatish (Max limit yoki balans tugagach qoldiq avtomatik keyingi fermaga o'tadi)
+            qty = min(qty_left, rem_cap)
 
             rate = float(slot["rate_per_1k"])
             est_cost = round((qty / 1000.0) * rate, 4)
@@ -1021,8 +1020,15 @@ class FailoverAutopilot16:
                 "SELECT COALESCE(SUM(cost_usd), 0.0) AS s FROM failover_orders WHERE date_str = ?",
                 (today,),
             ).fetchone()["s"])
+            spent_non_prem_today = float(conn.execute(
+                "SELECT COALESCE(SUM(cost_usd), 0.0) AS s FROM failover_orders WHERE date_str = ? AND is_premium = 0",
+                (today,),
+            ).fetchone()["s"])
             eff_budget, _ = self.get_effective_daily_budget()
             rem_budget = max(0.0, eff_budget - spent_today)
+            # Kunlik byudjetning 90%+ qismi faqat 30d Premium (Refill) uchun qulflanadi (365d baza + views <= 10%)
+            max_non_prem_daily = eff_budget * 0.10
+            rem_non_prem_budget = max(0.0, max_non_prem_daily - spent_non_prem_today)
 
             for drop in due:
                 tg_name = drop["tier_group"]
@@ -1030,24 +1036,33 @@ class FailoverAutopilot16:
                 if qty <= 0 or (rem_budget - spent) <= 0.05:
                     continue
                 if tg_name == "prem":
-                    cands = [s for s in slots if s["tier"] in ("45d", "30d", "20d", "15d") and s["tier"] in allowed]
+                    # Asosiy fokus: faqat 30d (va <=$2.00 bo'lsa 45d) Refill Premium
+                    cands = [s for s in slots if s["tier"] in ("30d", "45d") and s.get("refill")]
                     is_p = 1
+                    drop_budget = rem_budget - spent
                 elif tg_name == "base_365d":
-                    cands = [s for s in slots if s["tier"] == "base_365d" and "base_365d" in allowed]
+                    cands = [s for s in slots if s["tier"] == "base_365d" and s.get("refill")]
                     is_p = 0
+                    drop_budget = min(rem_budget - spent, rem_non_prem_budget)
                 elif tg_name == "search_click":
-                    cands = [s for s in slots if s["tier"] == "search_click" and "search_click" in allowed]
+                    cands = [s for s in slots if s["tier"] == "search_click"]
                     is_p = 0
+                    drop_budget = min(rem_budget - spent, rem_non_prem_budget)
                 else:
-                    cands = [s for s in slots if s["tier"] == "views" and "views" in allowed]
+                    cands = [s for s in slots if s["tier"] == "views"]
                     is_p = 0
+                    drop_budget = min(rem_budget - spent, rem_non_prem_budget)
 
+                if drop_budget <= 0.02:
+                    continue
                 lgs, fvs, sp, _ = self._dispatch_with_failover(
-                    conn, cands, qty, rem_budget - spent, now_ts, t_str, today, is_p
+                    conn, cands, qty, drop_budget, now_ts, t_str, today, is_p
                 )
                 all_logs.extend(lgs)
                 all_failovers.extend(fvs)
                 spent += sp
+                if is_p == 0:
+                    rem_non_prem_budget = max(0.0, rem_non_prem_budget - sp)
 
         if not all_logs and not all_failovers:
             return None

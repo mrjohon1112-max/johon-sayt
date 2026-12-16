@@ -29,17 +29,17 @@ class MicroDripAntiSpamEngine:
       hisoblaydi — 30d/45d muddati tugaganlar o'rniga arzon Primary fermalardan cheksiz aylana (infinite loop) ishlaydi.
     """
 
-    # 1-BOSQICH: 12-14 kunlik 500,000 Premium + 200,000 365d Baza silliq Micro-Drip jadvali
+    # PREMIUM-FIRST (90%+ byudjet 30d Premium Refill ga, 365d baza minimal ulushda)
     # (Kunlar oralig'i: soatlik_prem, soatlik_365d_baza, soatlik_click, soatlik_views)
     HOURLY_CURVE = [
-        (1,  3,  900,  500,  60,  400),   # 1-3 kun: Yumshoq start (64.8K Prem + 36K Baza)
-        (4,  7,  1650, 800,  125, 920),   # 4-7 kun: Barqaror ko'tarilish (158.4K Prem + 76.8K Baza)
-        (8,  11, 2150, 720,  185, 1350),  # 8-11 kun: Asosiy zarba (206.4K Prem + 69.1K Baza)
-        (12, 14, 1465, 380,  210, 1500),  # 12-14 kun: 500K ga yetkazish va 72h oldindan pishirish
+        (1,  3,  900,  50,  40,  250),   # 1-3 kun: Yumshoq start (90%+ 30d Premium)
+        (4,  7,  1650, 60,  80,  400),   # 4-7 kun: Barqaror ko'tarilish (90%+ 30d Premium)
+        (8,  11, 2150, 60,  100, 500),   # 8-11 kun: Asosiy zarba (90%+ 30d Premium)
+        (12, 14, 1500, 40,  100, 500),   # 12-14 kun: 500K ga yetkazish
     ]
-    # 500K ga yetgach avtomatik ushlab turish (30d/45d o'rnini 72h oldin yopib borish)
-    HOLD_500K_HOURLY = (700, 100, 190, 1350)
-    MONOPOLY_HOURLY = (750, 100, 230, 1580)
+    # 500K ga yetgach avtomatik ushlab turish (30d o'rnini 72h oldin yopib borish)
+    HOLD_500K_HOURLY = (700, 25, 80, 400)
+    MONOPOLY_HOURLY = (750, 25, 100, 500)
 
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = Path(db_path)

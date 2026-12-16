@@ -69,24 +69,24 @@ def is_primary_5_farm(farm_name: str, api_url: str = "") -> bool:
     return False
 
 
-# ZERO-WASTE QAT'IY NARX QULFI (1K uchun USD):
-# - 30d Premium <= $1.45/1K (FAQAT Refill kafolatli!)
-# - 365d Non-Drop Baza <= $0.35/1K (FAQAT Refill kafolatli!)
-# - > $1.60/1K zaxira fermalar avtomatik pul sarflamaydi (faqat foydalanuvchi ruxsati bilan ochiladi)
+# 20-FERMA PREMIUM-FIRST NARX QULFI (1K uchun USD):
+# - Barcha 20 ta ulangan fermadan FAQAT Refill kafolatli 30d Premium (<= $2.00/1K) bitta arzonidan-qimmatiga navbatga qo'shiladi!
+# - 365d Non-Drop Baza <= $0.35/1K (FAQAT Refill kafolatli, minimal ulush)
+# - > $2.00/1K qimmat zaxira fermalar avtomatik pul sarflamaydi (faqat /unlock_backup bilan ochiladi)
 PRIMARY_CEILING_1K = {
-    "45d": 1.60,
-    "30d": 1.45,
-    "20d": 1.45,
-    "15d": 1.10,
+    "45d": 2.00,
+    "30d": 2.00,
+    "20d": 2.00,
+    "15d": 1.45,
     "base_365d": 0.35,
     "search_click": 0.95,
     "views": 0.15,
 }
 
 MAX_RATES_1K = {
-    "45d": 1.60,
-    "30d": 1.60,
-    "20d": 1.60,
+    "45d": 2.00,
+    "30d": 2.00,
+    "20d": 2.00,
     "15d": 1.45,
     "base_365d": 0.35,
     "search_click": 0.95,
@@ -299,7 +299,7 @@ def scan_single_farm(farm: Dict[str, str]) -> Dict[str, Any]:
         cancel_ok = bool(item.get("cancel")) or str(item.get("cancel", "")).lower() in ("true", "1", "yes")
         eff_max = min(max_cap, 500_000)
         is_p5 = is_primary_5_farm(farm["name"], farm["url"])
-        is_emergency = (not is_p5) or (rate > PRIMARY_CEILING_1K.get(tier, 1.45))
+        is_emergency = rate > PRIMARY_CEILING_1K.get(tier, 2.00)
 
         candidate = {
             "farm_id": f"{farm['id']}_{tier}",
@@ -349,18 +349,18 @@ def scan_single_farm(farm: Dict[str, str]) -> Dict[str, Any]:
     }
 
 
-def assign_failover_roles(all_slots: List[Dict[str, Any]], primary_per_tier: int = 5) -> List[Dict[str, Any]]:
+def assign_failover_roles(all_slots: List[Dict[str, Any]], primary_per_tier: int = 20) -> List[Dict[str, Any]]:
     by_tier: Dict[str, List[Dict[str, Any]]] = {}
     for s in all_slots:
         by_tier.setdefault(s["tier"], []).append(s)
 
     ordered: List[Dict[str, Any]] = []
-    for tier in ("45d", "30d", "20d", "15d", "base_365d", "search_click", "views"):
-        # Ustuvorlik: faqat 5 ta PRIMARY ferma (LordOfPanels, 1xPanel, PRM4U, N1Panel, ProSmm) + Refill + eng arzon narx
+    for tier in ("30d", "45d", "20d", "15d", "base_365d", "search_click", "views"):
+        # Barcha 20 ta fermadan Refill + <= $2.00/1K bitta navbatda: ENG ARZONIDAN BOSHLAB!
         group = sorted(
             by_tier.get(tier, []),
             key=lambda x: (
-                0 if (x.get("is_primary_5") and not x.get("emergency_only")) else 1,
+                1 if x.get("emergency_only") else 0,
                 0 if x.get("refill") else 1,
                 float(x["rate_per_1k"]),
                 -int(x["max_cap_per_link"]),
@@ -369,8 +369,8 @@ def assign_failover_roles(all_slots: List[Dict[str, Any]], primary_per_tier: int
         em_idx = 0
         for idx, slot in enumerate(group):
             slot["priority"] = idx + 1
-            if slot.get("is_primary_5") and not slot.get("emergency_only"):
-                slot["role"] = "PRIMARY"
+            if not slot.get("emergency_only"):
+                slot["role"] = "PRIMARY" if idx < primary_per_tier else f"FAILOVER_{idx - primary_per_tier + 1}"
             else:
                 em_idx += 1
                 slot["role"] = f"LOCKED_BACKUP_{em_idx}"
@@ -393,7 +393,7 @@ def scan_all_16_farms_detailed(output_json: Optional[str] = None) -> Dict[str, A
         if r["ok"]:
             all_slots.extend(r["matched"])
 
-    all_slots = assign_failover_roles(all_slots, primary_per_tier=3)
+    all_slots = assign_failover_roles(all_slots, primary_per_tier=20)
 
     out_path = Path(output_json)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -427,8 +427,18 @@ def scan_all_16_farms(output_json: Optional[str] = None) -> str:
                 f"   • [{m['tier']}] ID {m['service_id']} — ${m['rate_per_1k']:.3f}/1K | Max: {m['max_cap_per_link']:,} | {ref_tag}"
             )
 
+    prem30_queue = [s for s in all_slots if s.get("tier") == "30d" and s.get("refill")]
+    report_lines.append("\n🏆 30D PREMIUM REFILL NAVBATI (<= $2.00/1K, ARZONIDAN BOSHLAB):")
+    if prem30_queue:
+        for i, s in enumerate(prem30_queue, 1):
+            report_lines.append(
+                f"   {i}. {s['name']} | ID {s['service_id']} | ${s['rate_per_1k']:.3f}/1K | Max: {s['max_cap_per_link']:,} | Balans: ${float(s.get('balance_usd', 0.0)):.2f} | ♻️Refill"
+            )
+    else:
+        report_lines.append("   • Mos 30d Premium Refill (<= $2.00/1K) topilmadi")
+
     report_lines.append(
-        f"\n💾 Jami {len(all_slots)} ta <= $1.45/1K arzon va katta guruhga mos kanal '{data['output_json']}' ga saqlandi."
+        f"\n💾 Jami {len(all_slots)} ta <= $2.00/1K Refill va katta guruhga mos kanal '{data['output_json']}' ga saqlandi."
     )
     return "\n".join(report_lines)
 
