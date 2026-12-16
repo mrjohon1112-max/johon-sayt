@@ -47,6 +47,15 @@ MAX_RATES_1K = {
     "views": 0.15,
 }
 
+NON_MEMBER_KEYWORDS = (
+    "reaction", "реакц", "comment", "коммент", "poll", "vote", "опрос",
+    "share", "repost", "репост", "story", "stories", "истори",
+    "bot start", "bot activity", "referral", "boost", "буст", "star", "звезд",
+    "view", "просмотр",
+)
+
+MEMBER_KEYWORDS = ("member", "sub", "подпис", "участник", "channel", "group", "канал", "групп")
+
 
 def default_farms_json_path() -> str:
     env_path = os.environ.get("AUTOPILOT_FARMS_JSON", "").strip()
@@ -74,26 +83,51 @@ def api_post(url: str, key: str, params: Dict[str, Any], timeout: float = 20.0) 
         return {"error": str(exc)}
 
 
+def to_usd(amount: float, currency: str) -> float:
+    cur = (currency or "USD").upper()
+    if cur == "RUB":
+        rub_per_usd = float(os.environ.get("RUB_PER_USD", "90.0"))
+        return amount / max(1.0, rub_per_usd)
+    if cur == "EUR":
+        return amount * 1.08
+    return amount
+
+
 def classify_service(name: str) -> Optional[tuple[str, int]]:
     low = name.lower()
-    if "telegram" not in low and "tg" not in low:
+    if "telegram" not in low and "tg" not in low and "телеграм" not in low:
         return None
-    if "search" in low or "global" in low:
+
+    # 1. Global Search Click / Search Views
+    if ("search" in low or "поиск" in low) and ("view" in low or "click" in low or "member" in low or "join" in low or "global" in low or "просмотр" in low):
         return ("search_click", 0)
-    if "view" in low or "просмотр" in low:
+
+    # 2. Post Views (exclude reactions/comments)
+    if ("view" in low or "просмотр" in low) and not any(k in low for k in ("reaction", "реакц", "story", "stories", "comment", "коммент")):
         return ("views", 0)
+
+    # 3. Member / Subscriber checks only (strictly exclude reactions, shares, comments, boosts, bot starts)
+    if any(k in low for k in NON_MEMBER_KEYWORDS):
+        return None
+    if not any(k in low for k in MEMBER_KEYWORDS):
+        return None
+
     if "premium" in low or "премиум" in low:
-        if "45" in low:
+        if "45" in low or "60" in low or "90" in low:
             return ("45d", 45)
         if "30" in low:
             return ("30d", 30)
         if "20" in low:
             return ("20d", 20)
-        if "15" in low:
+        if "15" in low or "14" in low:
+            return ("15d", 15)
+        if any(x in low for x in ("1 day", "1d", "3 day", "3d", "7 day", "7d", "7-15")):
             return ("15d", 15)
         return ("30d", 30)
-    if ("365" in low or "non drop" in low or "nondrop" in low or "refill" in low) and ("member" in low or "sub" in low or "подпис" in low):
+
+    if any(k in low for k in ("365", "non drop", "nondrop", "no drop", "refill", "гарант", "без спис", "real", "ranked")):
         return ("base_365d", 365)
+
     return None
 
 
@@ -101,15 +135,19 @@ def scan_single_farm(farm: Dict[str, str]) -> Dict[str, Any]:
     bal_res = api_post(farm["url"], farm["key"], {"action": "balance"})
     if not isinstance(bal_res, dict) or "balance" not in bal_res:
         err = bal_res.get("error", "Balans olinmadi") if isinstance(bal_res, dict) else "Xato javob"
-        return {"farm": farm, "ok": False, "error": err, "balance": 0.0, "matched": []}
+        return {"farm": farm, "ok": False, "error": err, "balance": 0.0, "balance_usd": 0.0, "currency": "USD", "matched": [], "blocked_expensive": 0}
 
     balance = float(bal_res.get("balance", 0.0))
-    currency = str(bal_res.get("currency", "USD"))
+    currency = str(bal_res.get("currency", "USD")).upper()
+    balance_usd = round(to_usd(balance, currency), 4)
+
     srv_res = api_post(farm["url"], farm["key"], {"action": "services"})
     if not isinstance(srv_res, list):
-        return {"farm": farm, "ok": False, "error": "Services ro'yxati kelmadi", "balance": balance, "matched": []}
+        return {"farm": farm, "ok": False, "error": "Services ro'yxati kelmadi", "balance": balance, "balance_usd": balance_usd, "currency": currency, "matched": [], "blocked_expensive": 0}
 
     best_by_tier: Dict[str, Dict[str, Any]] = {}
+    blocked_expensive = 0
+
     for item in srv_res:
         srv_name = str(item.get("name", ""))
         cat = classify_service(srv_name)
@@ -117,14 +155,18 @@ def scan_single_farm(farm: Dict[str, str]) -> Dict[str, Any]:
             continue
         tier, dur_days = cat
         try:
-            rate = float(item.get("rate", 999.0))
+            raw_rate = float(item.get("rate", 999.0))
+            rate = round(to_usd(raw_rate, currency), 4)
             max_cap = int(float(item.get("max", 100000)))
             min_qty = int(float(item.get("min", 10)))
             sid = int(item.get("service"))
         except Exception:
             continue
 
-        if rate > MAX_RATES_1K[tier] or max_cap < 5000:
+        if rate > MAX_RATES_1K[tier]:
+            blocked_expensive += 1
+            continue
+        if max_cap < 5000:
             continue
 
         if tier not in best_by_tier or rate < best_by_tier[tier]["rate_per_1k"]:
@@ -140,7 +182,9 @@ def scan_single_farm(farm: Dict[str, str]) -> Dict[str, Any]:
                 "duration_days": dur_days,
                 "min_qty": min_qty,
                 "max_cap_per_link": min(max_cap, 150000),
+                "raw_max_cap": max_cap,
                 "rate_per_1k": rate,
+                "currency": currency,
                 "enabled": True,
             }
 
@@ -148,12 +192,29 @@ def scan_single_farm(farm: Dict[str, str]) -> Dict[str, Any]:
         "farm": farm,
         "ok": True,
         "balance": balance,
+        "balance_usd": balance_usd,
         "currency": currency,
         "matched": list(best_by_tier.values()),
+        "blocked_expensive": blocked_expensive,
     }
 
 
-def scan_all_16_farms(output_json: Optional[str] = None) -> str:
+def assign_failover_roles(all_slots: List[Dict[str, Any]], primary_per_tier: int = 3) -> List[Dict[str, Any]]:
+    by_tier: Dict[str, List[Dict[str, Any]]] = {}
+    for s in all_slots:
+        by_tier.setdefault(s["tier"], []).append(s)
+
+    ordered: List[Dict[str, Any]] = []
+    for tier in ("45d", "30d", "20d", "15d", "base_365d", "search_click", "views"):
+        group = sorted(by_tier.get(tier, []), key=lambda x: (float(x["rate_per_1k"]), -int(x["max_cap_per_link"])))
+        for idx, slot in enumerate(group):
+            slot["priority"] = idx + 1
+            slot["role"] = "PRIMARY" if idx < primary_per_tier else f"FAILOVER_{idx - primary_per_tier + 1}"
+            ordered.append(slot)
+    return ordered
+
+
+def scan_all_16_farms_detailed(output_json: Optional[str] = None) -> Dict[str, Any]:
     output_json = output_json or default_farms_json_path()
     results: List[Dict[str, Any]] = []
     with ThreadPoolExecutor(max_workers=8) as pool:
@@ -163,6 +224,27 @@ def scan_all_16_farms(output_json: Optional[str] = None) -> str:
 
     results.sort(key=lambda r: r["farm"]["id"])
     all_slots: List[Dict[str, Any]] = []
+    for r in results:
+        if r["ok"]:
+            all_slots.extend(r["matched"])
+
+    all_slots = assign_failover_roles(all_slots, primary_per_tier=3)
+
+    out_path = Path(output_json)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(all_slots, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    return {
+        "results": results,
+        "slots": all_slots,
+        "output_json": str(output_json),
+    }
+
+
+def scan_all_16_farms(output_json: Optional[str] = None) -> str:
+    data = scan_all_16_farms_detailed(output_json)
+    results = data["results"]
+    all_slots = data["slots"]
     report_lines = ["🔎 16 TA FERMA AVTO-SKANER NATIJASI:"]
 
     for r in results:
@@ -171,19 +253,17 @@ def scan_all_16_farms(output_json: Optional[str] = None) -> str:
             report_lines.append(f"❌ {fname}: Ulanmadi ({r['error']})")
             continue
         matched = r["matched"]
-        report_lines.append(f"✅ {fname} | Balans: {r['balance']:.2f} {r.get('currency', 'USD')} | Arzon ID lar: {len(matched)} ta")
+        report_lines.append(
+            f"✅ {fname} | Balans: {r['balance']:.2f} {r['currency']} (${r['balance_usd']:.2f}) | Arzon ID: {len(matched)} ta | Bloklangan qimmat: {r['blocked_expensive']}"
+        )
         for m in matched:
-            report_lines.append(f"   • [{m['tier']}] ID {m['service_id']} — ${m['rate_per_1k']:.3f}/1K (Max: {m['max_cap_per_link']:,}) | {m['service_name'][:45]}")
-            all_slots.append(m)
+            report_lines.append(
+                f"   • [{m['tier']}] ID {m['service_id']} — ${m['rate_per_1k']:.3f}/1K (Max: {m['max_cap_per_link']:,}) | {m['service_name'][:45]}"
+            )
 
-    # Eng arzonlari birinchi navbatda (Priority 1), qimmatroqlari zaxirada (Failover) turadi!
-    all_slots.sort(key=lambda x: (x["tier"], x["rate_per_1k"]))
-
-    out_path = Path(output_json)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(all_slots, indent=2, ensure_ascii=False), encoding="utf-8")
-
-    report_lines.append(f"\n💾 Jami {len(all_slots)} ta arzon va sifatli kanal '{output_json}' ga saqlandi (eng arzonlari 1-navbatda, qolganlari ZAXIRA).")
+    report_lines.append(
+        f"\n💾 Jami {len(all_slots)} ta arzon kanal '{data['output_json']}' ga saqlandi (eng arzon 3 tasi PRIMARY, qolganlari FAILOVER)."
+    )
     return "\n".join(report_lines)
 
 
