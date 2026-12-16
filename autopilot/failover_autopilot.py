@@ -610,12 +610,26 @@ class FailoverAutopilot16:
                     retry_qty = int(r["quantity"])
                     alerts.append(f"⏱️ {r['farm_name']} #{r['order_id']} 20 daq Pendingda qoldi -> bekor qilindi va zaxiradan qayta urilmoqda!")
 
-                # 3. Auto-Refill (bepul qoplash)
-                if s.get("refill") and not int(r["refill_requested"]) and ("partial" in low_st or (age_sec >= 12 * 3600 and "completed" in low_st and remains > 0)):
+                # 3. Auto-Refill (bepul qoplash — partial, qoldiq yoki >5% drop bo'lganda)
+                order_drop_cnt = 0
+                has_ml = conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='member_leaves'"
+                ).fetchone()
+                if has_ml:
+                    order_drop_cnt = int(conn.execute(
+                        "SELECT COUNT(*) AS c FROM member_leaves WHERE attributed_order_id = ? OR (attributed_farm_id = ? AND left_ts >= ?)",
+                        (str(r["order_id"]), str(r["farm_id"]), float(r["sent_ts"])),
+                    ).fetchone()["c"])
+                order_drop_pct = (order_drop_cnt / max(1, int(r["quantity"]))) * 100.0
+                if s.get("refill") and not int(r["refill_requested"]) and (
+                    "partial" in low_st
+                    or (age_sec >= 12 * 3600 and "completed" in low_st and remains > 0)
+                    or (int(r["quantity"]) >= 20 and order_drop_pct > 5.0)
+                ):
                     ref_res = client.refill(r["order_id"])
                     conn.execute("UPDATE failover_orders SET refill_requested = 1 WHERE id = ?", (r["id"],))
                     if "refill" in ref_res:
-                        alerts.append(f"♻️ Auto-Refill yuborildi: {r['farm_name']} #{r['order_id']} -> Refill #{ref_res['refill']}")
+                        alerts.append(f"♻️ Auto-Refill yuborildi ({order_drop_pct:.1f}% drop): {r['farm_name']} #{r['order_id']} -> Refill #{ref_res['refill']}")
 
                 # 4. Darhol zaxiradagi keyingi arzon (<= $1.45/1K) fermadan qayta urish
                 if retry_qty >= 10 and rem_budget > 0.05:
@@ -883,11 +897,18 @@ class FailoverAutopilot16:
         low_cnt = len(bal_info.get("low_farms", []))
         active_bal_str = ", ".join(f"{f['name'].split('. ', 1)[-1]} ${f['usd']:.2f}" for f in bal_info.get("active_farms", [])[:6]) or "yo'q"
         drop_lines = [f"• +{u['in_minutes']:04.1f} daq -> {u['tier_group']}: {u['qty']:,} ta" for u in upcoming[:6]] or ["• Navbat bo'sh"]
+        leave_stats = self.get_hourly_leave_and_drop_stats(3600)
+        high_drop_lines = [
+            f"⚠️ DROP >5% OGOHLANTIRISH: {f['farm_name']} — {f['drop_pct']:.1f}% ({f['dropped']}/{f['ordered']} ta chiqib ketdi)"
+            for f in leave_stats["high_drop_farms"][:5]
+        ]
 
         return "\n".join([
             f"🕒 SOATLIK ANIQ HISOBOT ({t_str}){' [DRY-RUN]' if dry_run else ''}{' [PAUZA]' if paused else ''}",
             *([rank1_note] if rank1_note else []),
             f"👥 Guruh a'zolari: {members_now:,} (soatlik real o'sish: {delta:+d} ta)",
+            f"📉 Oxirgi soat chiqib ketdi: {leave_stats['left_total']:,} ta (shundan Premium: {leave_stats['left_premium']:,} ta)",
+            *high_drop_lines,
             self.get_global_search_timer_line(),
             f"🧬 Pishgan Premium (48h+): {ripen_stats['ripe_48h_plus']:,} | Pishayotgan (<48h): {ripen_stats['ripening_in_progress']:,} | 72h tugaydigan: {ripen_stats['expiring_72h']:,}",
             f"📦 Oxirgi soat: {int(h_row['cnt'])} ta tomchi ({h_qty:,} ta) | ♻️ Refill: {int(h_row['refills'])} | 🔁 Qayta urilgan: {int(h_row['retried'])}",
@@ -967,6 +988,108 @@ class FailoverAutopilot16:
             f"🧬 Pishgan (48h+): {ripen['ripe_48h_plus']:,} | Pishmoqda: {ripen['ripening_in_progress']:,} | Sarf: ${spent:.3f}",
         ])
 
+    def get_hourly_leave_and_drop_stats(self, window_sec: int = 3600) -> Dict[str, Any]:
+        """
+        Oxirgi soatda chiqib ketganlar (jami va Premium) hamda so'nggi 72 soatdagi
+        buyurtmalarda chiqib ketish (drop) 5% dan oshgan fermalarni hisoblaydi.
+        """
+        now_ts = time.time()
+        hour_ago = now_ts - float(window_sec)
+        cutoff_72h = now_ts - 72 * 3600
+        left_total = 0
+        left_premium = 0
+        high_drop_farms: List[Dict[str, Any]] = []
+
+        with self._lock, self._connect() as conn:
+            has_ml = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='member_leaves'"
+            ).fetchone()
+            if has_ml:
+                row = conn.execute(
+                    """
+                    SELECT COUNT(*) AS tot, COALESCE(SUM(is_premium), 0) AS prem
+                    FROM member_leaves WHERE left_ts >= ?
+                    """,
+                    (hour_ago,),
+                ).fetchone()
+                left_total = int(row["tot"]) if row else 0
+                left_premium = int(row["prem"]) if row else 0
+
+            # Har bir ferma bo'yicha 72h buyurtma hajmi vs chiqib ketishlar (drop > 5%)
+            farm_ordered: Dict[str, Dict[str, Any]] = {}
+            for r in conn.execute(
+                """
+                SELECT farm_id, farm_name, COALESCE(SUM(quantity), 0) AS qty, MIN(sent_ts) AS first_ts
+                FROM failover_orders
+                WHERE sent_ts >= ? AND status NOT IN ('Canceled', 'Refunded')
+                GROUP BY farm_id, farm_name
+                """,
+                (cutoff_72h,),
+            ).fetchall():
+                fid = str(r["farm_id"])
+                farm_ordered[fid] = {
+                    "farm_id": fid,
+                    "farm_name": str(r["farm_name"]),
+                    "ordered": int(r["qty"]),
+                    "first_ts": float(r["first_ts"]),
+                    "dropped": 0,
+                }
+
+            has_rl = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='premium_ripen_ledger'"
+            ).fetchone()
+            if has_rl:
+                for r in conn.execute(
+                    """
+                    SELECT farm_id, farm_name, COALESCE(SUM(qty), 0) AS qty, COALESCE(SUM(dropped_qty), 0) AS drp, MIN(sent_ts) AS first_ts
+                    FROM premium_ripen_ledger
+                    WHERE sent_ts >= ?
+                    GROUP BY farm_id, farm_name
+                    """,
+                    (cutoff_72h,),
+                ).fetchall():
+                    fid = str(r["farm_id"] or r["farm_name"])
+                    if fid not in farm_ordered:
+                        farm_ordered[fid] = {
+                            "farm_id": fid,
+                            "farm_name": str(r["farm_name"]),
+                            "ordered": int(r["qty"]),
+                            "first_ts": float(r["first_ts"]),
+                            "dropped": int(r["drp"]),
+                        }
+                    else:
+                        farm_ordered[fid]["dropped"] = max(farm_ordered[fid]["dropped"], int(r["drp"]))
+
+            if has_ml:
+                for fid, info in farm_ordered.items():
+                    ml_cnt = int(conn.execute(
+                        """
+                        SELECT COUNT(*) AS c FROM member_leaves
+                        WHERE attributed_farm_id = ? AND left_ts >= ?
+                        """,
+                        (fid, info["first_ts"]),
+                    ).fetchone()["c"])
+                    info["dropped"] = max(info["dropped"], ml_cnt)
+
+            for info in farm_ordered.values():
+                if info["ordered"] >= 20 and info["dropped"] > 0:
+                    pct = (info["dropped"] / float(info["ordered"])) * 100.0
+                    if pct > 5.0:
+                        high_drop_farms.append({
+                            "farm_id": info["farm_id"],
+                            "farm_name": info["farm_name"],
+                            "ordered": info["ordered"],
+                            "dropped": info["dropped"],
+                            "drop_pct": round(pct, 1),
+                        })
+
+        high_drop_farms.sort(key=lambda x: x["drop_pct"], reverse=True)
+        return {
+            "left_total": left_total,
+            "left_premium": left_premium,
+            "high_drop_farms": high_drop_farms,
+        }
+
     def get_global_search_timer_line(self) -> str:
         """Oxirgi Global Search aylanish sanasi (2026-12-16 18:44) va 19-21 dekabr / 15-20 yanvar oynalari taymeri."""
         now_dt = datetime.now(TASHKENT_TZ)
@@ -1023,6 +1146,11 @@ class FailoverAutopilot16:
             for f in bal.get("active_farms", [])
         ] or ["• Faol balansli ferma topilmadi"]
         drop_lines = [f"• +{u['in_minutes']:04.1f} daq -> {u['tier_group']}: {u['qty']:,} ta" for u in upcoming] or ["• Navbat bo'sh"]
+        leave_stats = self.get_hourly_leave_and_drop_stats(3600)
+        high_drop_lines = [
+            f"• ⚠️ DROP >5%: {f['farm_name']} — {f['drop_pct']:.1f}% ({f['dropped']}/{f['ordered']})"
+            for f in leave_stats["high_drop_farms"][:5]
+        ]
 
         return "\n".join([
             f"📊 JONLI AVTOPILOT HOLATI ({now_tashkent()})",
@@ -1030,6 +1158,8 @@ class FailoverAutopilot16:
             f"• Narx Qulfi: $1.45–$1.65/1K Primary ustuvor ($3–$4 oxirgi favqulodda zaxira)",
             f"• TOP-1 Qulf: {rank1_line} | Qalqon: {shield_line}",
             f"• {self.get_global_search_timer_line()}",
+            f"• 📉 Oxirgi soat chiqib ketdi: {leave_stats['left_total']:,} ta (shundan Premium: {leave_stats['left_premium']:,} ta)",
+            *high_drop_lines,
             f"• Raqib: {comp_boost:.2f}x ({comp_who}) | Bugungi sarf: ${spent_today:.2f} / ${self.daily_budget_usd:.2f}",
             "",
             "🧬 PREMIUM PISHISH (/48h batafsil):",

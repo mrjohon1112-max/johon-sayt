@@ -82,6 +82,8 @@ class MicroDripAntiSpamEngine:
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(premium_ripen_ledger)").fetchall()}
             if "farm_id" not in cols:
                 conn.execute("ALTER TABLE premium_ripen_ledger ADD COLUMN farm_id TEXT NOT NULL DEFAULT ''")
+            if "dropped_qty" not in cols:
+                conn.execute("ALTER TABLE premium_ripen_ledger ADD COLUMN dropped_qty INTEGER NOT NULL DEFAULT 0")
 
     def backfill_micro_test_premiums(self) -> int:
         """
@@ -342,20 +344,87 @@ class MicroDripAntiSpamEngine:
                 ),
             )
 
+    def enqueue_drop_replacement(self, tier_group: str, qty: int) -> None:
+        """Chiqib ketgan (left) a'zolar o'rnini qoplash uchun avtomatik almashtirish tomchisini navbatga qo'shadi."""
+        q = max(10, int(qty))
+        now_ts = time.time()
+        t_str = now_tashkent()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "INSERT INTO drip_queue (tier_group, qty, execute_after_ts, executed, created_tashkent) VALUES (?, ?, ?, 0, ?)",
+                (str(tier_group), q, now_ts + 45, t_str),
+            )
+
+    def deduct_premium_drop(self, is_ripe: bool, farm_id: str = "", order_id: str = "", count: int = 1) -> bool:
+        """
+        Guruhdan chiqib ketgan Premium a'zoni Pishgan (48h+) yoki Pishayotgan (<48h)
+        hisoblagichidan darhol ayiradi (dropped_qty += count).
+        """
+        now_ts = time.time()
+        n = max(1, int(count))
+        cond = "ripen_ts <= ?" if is_ripe else "ripen_ts > ?"
+        with self._lock, self._connect() as conn:
+            row = None
+            if order_id:
+                row = conn.execute(
+                    f"""
+                    SELECT id, qty, dropped_qty FROM premium_ripen_ledger
+                    WHERE order_id = ? AND expires_ts > ? AND qty > dropped_qty
+                    ORDER BY sent_ts DESC LIMIT 1
+                    """,
+                    (str(order_id), now_ts),
+                ).fetchone()
+            if row is None and farm_id:
+                row = conn.execute(
+                    f"""
+                    SELECT id, qty, dropped_qty FROM premium_ripen_ledger
+                    WHERE farm_id = ? AND {cond} AND expires_ts > ? AND qty > dropped_qty
+                    ORDER BY sent_ts DESC LIMIT 1
+                    """,
+                    (str(farm_id), now_ts, now_ts),
+                ).fetchone()
+            if row is None:
+                row = conn.execute(
+                    f"""
+                    SELECT id, qty, dropped_qty FROM premium_ripen_ledger
+                    WHERE {cond} AND expires_ts > ? AND qty > dropped_qty
+                    ORDER BY sent_ts DESC LIMIT 1
+                    """,
+                    (now_ts, now_ts),
+                ).fetchone()
+            if row is None:
+                # Agar aniq bucket bo'sh bo'lsa, istalgan tirik Premium partiyadan ayiramiz
+                row = conn.execute(
+                    """
+                    SELECT id, qty, dropped_qty FROM premium_ripen_ledger
+                    WHERE expires_ts > ? AND qty > dropped_qty
+                    ORDER BY sent_ts DESC LIMIT 1
+                    """,
+                    (now_ts,),
+                ).fetchone()
+            if row is None:
+                return False
+            new_dropped = min(int(row["qty"]), int(row["dropped_qty"]) + n)
+            conn.execute(
+                "UPDATE premium_ripen_ledger SET dropped_qty = ? WHERE id = ?",
+                (new_dropped, int(row["id"])),
+            )
+            return True
+
     def get_exact_ripen_stats(self) -> Dict[str, int]:
-        """Nechta Premium to'liq pishgan (48h+) va nechtasi hozir pishish jarayonida ekanini qaytaradi."""
+        """Nechta Premium to'liq pishgan (48h+) va nechtasi hozir pishish jarayonida ekanini (drop ayirilgan) qaytaradi."""
         now_ts = time.time()
         with self._lock, self._connect() as conn:
             ripe = int(conn.execute(
-                "SELECT COALESCE(SUM(qty), 0) AS s FROM premium_ripen_ledger WHERE ripen_ts <= ? AND expires_ts > ?",
+                "SELECT COALESCE(SUM(MAX(0, qty - dropped_qty)), 0) AS s FROM premium_ripen_ledger WHERE ripen_ts <= ? AND expires_ts > ?",
                 (now_ts, now_ts),
             ).fetchone()["s"])
             ripening = int(conn.execute(
-                "SELECT COALESCE(SUM(qty), 0) AS s FROM premium_ripen_ledger WHERE ripen_ts > ? AND expires_ts > ?",
+                "SELECT COALESCE(SUM(MAX(0, qty - dropped_qty)), 0) AS s FROM premium_ripen_ledger WHERE ripen_ts > ? AND expires_ts > ?",
                 (now_ts, now_ts),
             ).fetchone()["s"])
             exp_72h = int(conn.execute(
-                "SELECT COALESCE(SUM(qty), 0) AS s FROM premium_ripen_ledger WHERE expires_ts > ? AND expires_ts <= ?",
+                "SELECT COALESCE(SUM(MAX(0, qty - dropped_qty)), 0) AS s FROM premium_ripen_ledger WHERE expires_ts > ? AND expires_ts <= ?",
                 (now_ts, now_ts + 72 * 3600),
             ).fetchone()["s"])
         return {"ripe_48h_plus": ripe, "ripening_in_progress": ripening, "expiring_72h": exp_72h}

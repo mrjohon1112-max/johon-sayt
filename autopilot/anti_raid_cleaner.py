@@ -94,8 +94,38 @@ class AntiRaidCleaner:
                     unbanned_ts REAL NOT NULL,
                     ok INTEGER NOT NULL DEFAULT 1
                 );
+
+                CREATE TABLE IF NOT EXISTS member_leaves (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    is_premium INTEGER NOT NULL DEFAULT 0,
+                    left_ts REAL NOT NULL,
+                    was_ripening INTEGER NOT NULL DEFAULT 0,
+                    was_ripe INTEGER NOT NULL DEFAULT 0,
+                    attributed_farm_id TEXT NOT NULL DEFAULT '',
+                    attributed_farm_name TEXT NOT NULL DEFAULT '',
+                    attributed_order_id TEXT NOT NULL DEFAULT ''
+                );
+
+                CREATE TABLE IF NOT EXISTS drop_replacement_buffer (
+                    tier_group TEXT PRIMARY KEY,
+                    pending_qty INTEGER NOT NULL DEFAULT 0
+                );
                 """
             )
+            uj_cols = {r["name"] for r in conn.execute("PRAGMA table_info(user_joins)").fetchall()}
+            if "is_premium" not in uj_cols:
+                conn.execute("ALTER TABLE user_joins ADD COLUMN is_premium INTEGER NOT NULL DEFAULT 0")
+            if "status" not in uj_cols:
+                conn.execute("ALTER TABLE user_joins ADD COLUMN status TEXT NOT NULL DEFAULT 'member'")
+            if "left_ts" not in uj_cols:
+                conn.execute("ALTER TABLE user_joins ADD COLUMN left_ts REAL NOT NULL DEFAULT 0.0")
+            if "attributed_farm_id" not in uj_cols:
+                conn.execute("ALTER TABLE user_joins ADD COLUMN attributed_farm_id TEXT NOT NULL DEFAULT ''")
+            if "attributed_farm_name" not in uj_cols:
+                conn.execute("ALTER TABLE user_joins ADD COLUMN attributed_farm_name TEXT NOT NULL DEFAULT ''")
+            if "attributed_order_id" not in uj_cols:
+                conn.execute("ALTER TABLE user_joins ADD COLUMN attributed_order_id TEXT NOT NULL DEFAULT ''")
 
     @property
     def raid_mode_active(self) -> bool:
@@ -133,19 +163,179 @@ class AntiRaidCleaner:
             pass
         return self._admin_ids
 
-    def _record_join(self, user_id: int, username: str, full_name: str, now_ts: float) -> None:
+    def _find_recent_order_attribution(self, conn: sqlite3.Connection, is_premium: int, now_ts: float) -> tuple[str, str, str]:
+        """So'nggi 24 soat ichida yuborilgan mos buyurtmaga (fermaga) a'zoni bog'laydi (drop >5% kuzatuvi uchun)."""
+        cutoff = now_ts - 24 * 3600
+        has_fo = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='failover_orders'"
+        ).fetchone()
+        if has_fo:
+            row = conn.execute(
+                """
+                SELECT farm_id, farm_name, order_id FROM failover_orders
+                WHERE sent_ts >= ? AND is_premium = ? AND status NOT IN ('Canceled', 'Refunded')
+                ORDER BY sent_ts DESC LIMIT 1
+                """,
+                (cutoff, int(is_premium)),
+            ).fetchone()
+            if row:
+                return str(row["farm_id"]), str(row["farm_name"]), str(row["order_id"])
+        if is_premium:
+            has_rl = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='premium_ripen_ledger'"
+            ).fetchone()
+            if has_rl:
+                row = conn.execute(
+                    """
+                    SELECT farm_id, farm_name, order_id FROM premium_ripen_ledger
+                    WHERE sent_ts >= ? AND expires_ts > ?
+                    ORDER BY sent_ts DESC LIMIT 1
+                    """,
+                    (cutoff, now_ts),
+                ).fetchone()
+                if row:
+                    return str(row["farm_id"]), str(row["farm_name"]), str(row["order_id"])
+        return "", "", ""
+
+    def _record_join(
+        self,
+        user_id: int,
+        username: str,
+        full_name: str,
+        now_ts: float,
+        is_premium: bool = False,
+    ) -> None:
+        prem_i = 1 if is_premium else 0
         with self._lock, self._connect() as conn:
+            fid, fname, oid = self._find_recent_order_attribution(conn, prem_i, now_ts)
             conn.execute(
                 """
-                INSERT INTO user_joins (user_id, username, full_name, joined_ts)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO user_joins (user_id, username, full_name, joined_ts, is_premium, status, left_ts, attributed_farm_id, attributed_farm_name, attributed_order_id)
+                VALUES (?, ?, ?, ?, ?, 'member', 0.0, ?, ?, ?)
                 ON CONFLICT(user_id) DO UPDATE SET
                     username = excluded.username,
                     full_name = excluded.full_name,
-                    joined_ts = excluded.joined_ts
+                    joined_ts = excluded.joined_ts,
+                    is_premium = MAX(user_joins.is_premium, excluded.is_premium),
+                    status = 'member',
+                    left_ts = 0.0,
+                    attributed_farm_id = CASE WHEN excluded.attributed_farm_id != '' THEN excluded.attributed_farm_id ELSE user_joins.attributed_farm_id END,
+                    attributed_farm_name = CASE WHEN excluded.attributed_farm_name != '' THEN excluded.attributed_farm_name ELSE user_joins.attributed_farm_name END,
+                    attributed_order_id = CASE WHEN excluded.attributed_order_id != '' THEN excluded.attributed_order_id ELSE user_joins.attributed_order_id END
                 """,
-                (int(user_id), username or "", full_name or "", now_ts),
+                (int(user_id), username or "", full_name or "", now_ts, prem_i, fid, fname, oid),
             )
+
+    def _record_leave(self, user_obj: Dict[str, Any], now_ts: float, dry_run: bool = False) -> Optional[Dict[str, Any]]:
+        """
+        Guruhdan chiqib ketgan (status: left) foydalanuvchini darhol 'left' deb belgilaydi:
+        - Agar Premium bo'lsa, Pishayotgan (<48h) yoki Pishgan (48h+) hisoblagichidan ayiradi
+        - Avtomatik almashtirish buferiga qo'shadi (>= 10 ta yig'ilganda drip_queue ga navbatga soladi)
+        """
+        uid = int(user_obj.get("id", 0) or 0)
+        if not uid:
+            return None
+        u_is_prem = 1 if user_obj.get("is_premium") else 0
+        uname = str(user_obj.get("username", "") or "")
+        full_name = f"{user_obj.get('first_name', '')} {user_obj.get('last_name', '')}".strip()
+
+        with self._lock, self._connect() as conn:
+            prev = conn.execute(
+                """
+                SELECT joined_ts, is_premium, status, left_ts, attributed_farm_id, attributed_farm_name, attributed_order_id
+                FROM user_joins WHERE user_id = ?
+                """,
+                (uid,),
+            ).fetchone()
+
+            # Bir xil chiqish uchun left_chat_member + chat_member ikki marta yozilmasligi (30s dedupe)
+            if prev and prev["status"] == "left" and (now_ts - float(prev["left_ts"] or 0.0)) < 30.0:
+                return None
+
+            is_prem = 1 if (u_is_prem or (prev and int(prev["is_premium"]))) else 0
+            joined_ts = float(prev["joined_ts"]) if prev else 0.0
+            attr_fid = str(prev["attributed_farm_id"]) if prev and prev["attributed_farm_id"] else ""
+            attr_fname = str(prev["attributed_farm_name"]) if prev and prev["attributed_farm_name"] else ""
+            attr_oid = str(prev["attributed_order_id"]) if prev and prev["attributed_order_id"] else ""
+
+            if not attr_fid:
+                attr_fid, attr_fname, attr_oid = self._find_recent_order_attribution(conn, is_prem, now_ts)
+
+            if prev:
+                conn.execute(
+                    """
+                    UPDATE user_joins
+                    SET status = 'left', left_ts = ?, is_premium = MAX(is_premium, ?),
+                        attributed_farm_id = CASE WHEN attributed_farm_id = '' THEN ? ELSE attributed_farm_id END,
+                        attributed_farm_name = CASE WHEN attributed_farm_name = '' THEN ? ELSE attributed_farm_name END,
+                        attributed_order_id = CASE WHEN attributed_order_id = '' THEN ? ELSE attributed_order_id END
+                    WHERE user_id = ?
+                    """,
+                    (now_ts, is_prem, attr_fid, attr_fname, attr_oid, uid),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO user_joins (user_id, username, full_name, joined_ts, is_premium, status, left_ts, attributed_farm_id, attributed_farm_name, attributed_order_id)
+                    VALUES (?, ?, ?, ?, ?, 'left', ?, ?, ?, ?)
+                    """,
+                    (uid, uname, full_name, now_ts, is_prem, now_ts, attr_fid, attr_fname, attr_oid),
+                )
+
+            was_ripening = 0
+            was_ripe = 0
+            if is_prem:
+                if joined_ts > 0 and (now_ts - joined_ts) >= 48 * 3600:
+                    was_ripe = 1
+                else:
+                    was_ripening = 1
+
+            conn.execute(
+                """
+                INSERT INTO member_leaves (user_id, is_premium, left_ts, was_ripening, was_ripe, attributed_farm_id, attributed_farm_name, attributed_order_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (uid, is_prem, now_ts, was_ripening, was_ripe, attr_fid, attr_fname, attr_oid),
+            )
+
+            # Avtomatik almashtirish buferi (>= 10 ta yig'ilganda drip_queue ga tashlanadi)
+            tier_group = "prem" if is_prem else "base_365d"
+            buf_row = conn.execute(
+                "SELECT pending_qty FROM drop_replacement_buffer WHERE tier_group = ?",
+                (tier_group,),
+            ).fetchone()
+            new_pending = (int(buf_row["pending_qty"]) if buf_row else 0) + 1
+            queued_qty = 0
+            if new_pending >= 10:
+                queued_qty = new_pending
+                new_pending = 0
+            conn.execute(
+                """
+                INSERT INTO drop_replacement_buffer (tier_group, pending_qty) VALUES (?, ?)
+                ON CONFLICT(tier_group) DO UPDATE SET pending_qty = excluded.pending_qty
+                """,
+                (tier_group, new_pending),
+            )
+
+        deducted = False
+        if is_prem:
+            deducted = self.drip_engine.deduct_premium_drop(
+                is_ripe=bool(was_ripe),
+                farm_id=attr_fid,
+                order_id=attr_oid,
+                count=1,
+            )
+
+        if queued_qty >= 10 and not dry_run:
+            self.drip_engine.enqueue_drop_replacement(tier_group, queued_qty)
+
+        return {
+            "user_id": uid,
+            "is_premium": bool(is_prem),
+            "deducted": deducted,
+            "queued_replacement": queued_qty,
+            "farm_name": attr_fname,
+        }
 
     def register_unexpected_joins(self, count: int, chat_id: str, planned_per_min: int = 0, dry_run: bool = False) -> Optional[Dict[str, Any]]:
         """O'chirilgan: SMM tomchi obunachilarini xato bloklamaslik uchun RAID_MODE ban/lockdown qilinmaydi."""
@@ -274,7 +464,12 @@ class AntiRaidCleaner:
                         if uid:
                             fname = f"{u.get('first_name', '')} {u.get('last_name', '')}".strip()
                             uname = str(u.get("username", "") or "")
-                            self._record_join(uid, uname, fname, now_ts)
+                            self._record_join(uid, uname, fname, now_ts, is_premium=bool(u.get("is_premium")))
+
+                if left_member and isinstance(left_member, dict):
+                    l_res = self._record_leave(left_member, now_ts, dry_run=dry_run)
+                    if l_res:
+                        actions.append(f"RECORD_LEFT({l_res['user_id']}{',PREM' if l_res['is_premium'] else ''})")
 
                 # 2. Xabar yozilganda taqiqlangan reklama silka bo'lsa -> FAQAT xabarni o'chirish (ban YO'Q!)
                 sender = msg.get("from") or {}
@@ -287,7 +482,7 @@ class AntiRaidCleaner:
                             self.deleted_ad_msgs += 1
                             actions.append(f"DELETE_AD_MSG({msg_id})")
 
-        # chat_member update: faqat bazaga qayd etish, ban/kick/raid YO'Q
+        # chat_member update: kirish (member) va chiqish (left) kuzatuvi (ban/kick/raid YO'Q)
         cm = upd.get("chat_member") or {}
         if cm:
             chat_id = str(cm.get("chat", {}).get("id", ""))
@@ -296,10 +491,15 @@ class AntiRaidCleaner:
             old_st = str(cm.get("old_chat_member", {}).get("status", ""))
             u = cm.get("new_chat_member", {}).get("user") or {}
             uid = int(u.get("id", 0) or 0)
-            if is_target_group and uid and old_st in ("left", "kicked") and new_st == "member":
-                fname = f"{u.get('first_name', '')} {u.get('last_name', '')}".strip()
-                uname = str(u.get("username", "") or "")
-                self._record_join(uid, uname, fname, now_ts)
+            if is_target_group and uid:
+                if old_st in ("left", "kicked") and new_st == "member":
+                    fname = f"{u.get('first_name', '')} {u.get('last_name', '')}".strip()
+                    uname = str(u.get("username", "") or "")
+                    self._record_join(uid, uname, fname, now_ts, is_premium=bool(u.get("is_premium")))
+                elif new_st == "left" and old_st in ("member", "restricted"):
+                    l_res = self._record_leave(u, now_ts, dry_run=dry_run)
+                    if l_res:
+                        actions.append(f"RECORD_LEFT({l_res['user_id']}{',PREM' if l_res['is_premium'] else ''})")
 
         return {"actions": actions, "raid_mode": False}
 
