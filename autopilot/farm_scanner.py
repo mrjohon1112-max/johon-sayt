@@ -321,6 +321,7 @@ def scan_single_farm(farm: Dict[str, str]) -> Dict[str, Any]:
             "cancel": cancel_ok,
             "large_group_ok": max_cap >= 50_000,
             "geo_cis": (tier not in ("search_click", "views")) or True,
+            "balance_usd": balance_usd,
             "currency": currency,
             "enabled": True,
         }

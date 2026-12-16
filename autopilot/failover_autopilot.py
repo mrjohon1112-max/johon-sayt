@@ -174,11 +174,13 @@ class FailoverAutopilot16:
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path, timeout=30.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=30000")
+        conn.execute("PRAGMA synchronous=NORMAL")
         return conn
 
     def _init_db(self) -> None:
         with self._lock, self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS autopilot_state (
@@ -735,6 +737,21 @@ class FailoverAutopilot16:
             if cd and float(cd["cooldown_until_ts"]) > now_ts:
                 continue
 
+            # Balansi < $0.05 ($0.00) bo'lgan PRIMARY fermalarni (ProSmm, N1Panel, PRM4U va b.)
+            # 'Not enough funds' chiqarmasdan, balans to'ldirilguncha vaqtincha o'tkazib yuborish
+            parent_key = str(s.get("parent_farm") or s["farm_id"].split("_")[0])
+            bal_row = conn.execute(
+                "SELECT last_balance_usd FROM balance_alert_log WHERE farm_key = ?",
+                (parent_key,),
+            ).fetchone()
+            known_bal: Optional[float] = (
+                float(bal_row["last_balance_usd"])
+                if bal_row is not None
+                else (float(s["balance_usd"]) if s.get("balance_usd") is not None else None)
+            )
+            if known_bal is not None and known_bal < self.ACTIVE_FARM_MIN_BAL_USD:
+                continue
+
             max_cap = max(1, int(s.get("max_cap_per_link", 0)))
             active_used = self.get_active_farm_usage(conn, s["farm_id"], now_ts)
             rem_cap = max(0, max_cap - active_used)
@@ -780,6 +797,7 @@ class FailoverAutopilot16:
             if qty < int(slot.get("min_qty", 10)):
                 continue
 
+            conn.commit()
             client = SmmFailoverClient(slot["api_url"], slot["api_key"])
             res = client.add(int(slot["service_id"]), self.target_link, qty)
 
@@ -797,6 +815,7 @@ class FailoverAutopilot16:
                     """,
                     (today, slot["farm_id"], slot["name"], slot["tier"], int(slot["service_id"]), oid, qty, is_prem, est_cost, now_ts, ripen_ts, expires_ts, t_str),
                 )
+                conn.commit()
                 if is_prem:
                     self.drip_engine.record_ripen_batch(
                         order_id=oid, farm_name=slot["name"], tier=slot["tier"],
@@ -809,7 +828,18 @@ class FailoverAutopilot16:
                 logs.append(f"• ✅ [{tag}] {slot['name']} (ID {slot['service_id']}): {qty} ta -> #{oid} (${est_cost:.3f})")
             else:
                 err = str(res.get("error", "API xatosi"))
+                if "not enough funds" in err.lower() or "insufficient" in err.lower():
+                    p_key = str(slot.get("parent_farm") or slot["farm_id"].split("_")[0])
+                    conn.execute(
+                        """
+                        INSERT INTO balance_alert_log (farm_key, farm_name, last_balance_usd, last_alert_ts, checked_at)
+                        VALUES (?, ?, 0.0, 0.0, ?)
+                        ON CONFLICT(farm_key) DO UPDATE SET last_balance_usd = 0.0, checked_at = excluded.checked_at
+                        """,
+                        (p_key, slot["name"], t_str),
+                    )
                 self._put_farm_on_cooldown(conn, slot["farm_id"], 120, err)
+                conn.commit()
                 failover_notes.append(f"⚡ {slot['name']} to'xtadi ({err}) -> Keyingi arzon zaxira fermaga o'tkazildi!")
 
         return logs, failover_notes, spent, dispatched_total
