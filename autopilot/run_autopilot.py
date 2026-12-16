@@ -1,18 +1,20 @@
 import json
 import os
 import sys
-import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from typing import Optional
 
 from deep_audit import run_and_send_deep_audit
 from farm_scanner import default_farms_json_path, scan_all_16_farms
-from failover_autopilot import FailoverAutopilot16, SmmFailoverClient, TgBotReporter, now_tashkent
-from micro_drip_engine import MicroDripAntiSpamEngine
-from shield_radar import ShieldRadar
+from failover_autopilot import (
+    FailoverAutopilot16,
+    SmmFailoverClient,
+    TgBotReporter,
+    current_hour_key_tashkent,
+    now_tashkent,
+)
 
 
 def default_db_path() -> str:
@@ -24,11 +26,12 @@ def default_db_path() -> str:
     return "data/autopilot.db"
 
 
-def start_command_bridge(bot: FailoverAutopilot16, tg: TgBotReporter, dry_run: bool) -> None:
+def start_command_listener(bot: FailoverAutopilot16, tg: TgBotReporter, dry_run: bool) -> None:
     """
-    Telegram komandalari (/holat, /rank1, /hujum, /comp):
-    1) Lokal HTTP ko'prik (127.0.0.1:8788/command) — Node webhook faol bo'lganda ham 100% ishlaydi.
-    2) Agar webhook ulanmagan bo'lsa, getUpdates polling ham ishga tushadi.
+    Telegram bot komandalari (/holat, /48h, /rank1, /hujum, /comp, /start_auto, /pause):
+    1) Lokal HTTP ko'prik (127.0.0.1:8788/command)
+    2) Eski/begona webhook band qilib turgan bo'lsa avtomatik deleteWebhook qilib,
+       to'g'ridan-to'g'ri Python getUpdates polling orqali barcha komandalarni 100% ushlaydi!
     """
     port = int(os.environ.get("AUTOPILOT_CMD_PORT", "8788"))
 
@@ -69,7 +72,7 @@ def start_command_bridge(bot: FailoverAutopilot16, tg: TgBotReporter, dry_run: b
     def _serve_http() -> None:
         try:
             srv = HTTPServer(("127.0.0.1", port), _CmdHandler)
-            print(f"[cmd_bridge] /holat, /rank1, /hujum, /comp lokal HTTP ko'prik 127.0.0.1:{port} da ishga tushdi.", flush=True)
+            print(f"[cmd_bridge] Lokal HTTP ko'prik 127.0.0.1:{port} da ishga tushdi.", flush=True)
             srv.serve_forever()
         except Exception as exc:
             print(f"[cmd_bridge] HTTP server xatosi: {exc}", flush=True)
@@ -78,17 +81,37 @@ def start_command_bridge(bot: FailoverAutopilot16, tg: TgBotReporter, dry_run: b
 
     if not tg.token:
         return
+
+    # Eski webhook (masalan chat_member-only webhook) message komandalarini bloklayotgan bo'lsa deleteWebhook qilamiz
+    keep_wh = os.environ.get("AUTOPILOT_KEEP_WEBHOOK", "false").strip().lower() in ("1", "true", "yes")
     wh = tg._call("getWebhookInfo", {})
-    if wh.get("ok") and wh.get("result", {}).get("url"):
-        print("[cmd_bridge] Webhook faol — polling o'tkazib yuborildi (komandalar webhook -> 127.0.0.1:8788 orqali ishlaydi).", flush=True)
-        return
+    wh_url = wh.get("result", {}).get("url", "") if wh.get("ok") else ""
+    if wh_url and not keep_wh:
+        del_res = tg._call("deleteWebhook", {"drop_pending_updates": "false"})
+        print(f"[cmd_bridge] Eski webhook o'chirildi ({wh_url}) -> ok={del_res.get('ok')} | Python polling yoqilmoqda!", flush=True)
+
+    # Bot menyusiga komandalarni ro'yxatdan o'tkazish
+    cmds = [
+        {"command": "holat", "description": "Jonli balanslar, pishgan Premium, Qalqon va TOP-1 holati"},
+        {"command": "48h", "description": "48 soatlik pishish konveyeri va 72h zaxira"},
+        {"command": "rank1", "description": "1-o'ringa chiqdik! 1.15x Monopoliya Qulfini yoqish"},
+        {"command": "hujum", "description": "Qalqon radarini qo'lda 1.85x ga ko'tarish"},
+        {"command": "comp", "description": "Raqiblar razvedkasi (/comp TOP1 @link azolar osish)"},
+        {"command": "start_auto", "description": "Avtopilotni davom ettirish"},
+        {"command": "pause", "description": "Avtopilotni vaqtincha pauzaga olish"},
+    ]
+    tg._call("setMyCommands", {"commands": json.dumps(cmds, ensure_ascii=False)})
 
     def _poll() -> None:
         offset = 0
-        print("[cmd_bridge] Telegram polling (/holat, /rank1, /hujum, /comp) ishga tushdi.", flush=True)
+        print("[cmd_bridge] Telegram getUpdates polling (/holat, /48h, /rank1, /hujum, /comp, /start_auto, /pause) 100% ishga tushdi!", flush=True)
         while True:
             try:
-                res = tg._call("getUpdates", {"offset": offset, "timeout": 20})
+                res = tg._call("getUpdates", {
+                    "offset": offset,
+                    "timeout": 20,
+                    "allowed_updates": json.dumps(["message", "channel_post"]),
+                })
                 if res.get("ok"):
                     for upd in res.get("result", []):
                         offset = max(offset, int(upd.get("update_id", 0)) + 1)
@@ -97,102 +120,22 @@ def start_command_bridge(bot: FailoverAutopilot16, tg: TgBotReporter, dry_run: b
                         chat_id = str(msg.get("chat", {}).get("id", ""))
                         if text.startswith("/") and chat_id:
                             if not tg.chat_id or chat_id == tg.chat_id:
+                                print(f"[cmd_bridge] Komanda qabul qilindi: {text} (chat_id={chat_id})", flush=True)
                                 reply = bot.handle_command(text, dry_run=dry_run)
                                 if reply:
                                     tg.send(reply, chat_id=chat_id)
+                else:
+                    time.sleep(3)
             except Exception as exc:
                 print(f"[cmd_bridge] poll xato: {exc}", flush=True)
                 time.sleep(5)
-            time.sleep(2)
+            time.sleep(1)
 
     threading.Thread(target=_poll, daemon=True).start()
 
 
-def run_full_dry_run_verification(bot: FailoverAutopilot16, farms_json: str, tg: TgBotReporter) -> str:
-    """
-    AUTOPILOT_MODE=dry_run (0 USD) to'liq tekshiruv hisoboti:
-    1) MicroDripAntiSpamEngine (4-5 tomchi, 11-17 daq, ±18% + pishgan 48h+ / pishayotgan / keyingi tomchilar jadvali)
-    2) Cheksiz aylana (Infinite Loop): max_cap_per_link da faqat expires_ts > now tirik buyurtmalar hisobi
-    3) 2M Sig'im Kafolati + $5.00 Low Balance Watchdog (20 ta ferma jonli balans tekshiruvi)
-    4) TOP-1 Monopoliya Qulfi (1.15x, 45d+30d+Click+Views) + 2-3x Qalqon Radari (1.85x + Lockdown)
-    """
-    now_ts = time.time()
-    cap_info = bot.get_2m_capacity_summary()
-    bal_info = bot.check_low_balances(send_alerts=False)
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        sim_db = Path(tmpdir) / "sim_engine.db"
-        sim_engine = MicroDripAntiSpamEngine(sim_db)
-        # Pishgan (48h+), Pishayotgan (<48h) va muddati tugagan (31 kun oldingi) partiyalar testi
-        sim_engine.record_ripen_batch("SIM-RIPE", "SubsStore", "30d", 120_000, 30, farm_id="f04_30d", sent_ts=now_ts - 72 * 3600)
-        sim_engine.record_ripen_batch("SIM-RIPENING", "LordOfPanels", "30d", 18_500, 30, farm_id="f07_30d", sent_ts=now_ts - 12 * 3600)
-        sim_engine.record_ripen_batch("SIM-EXPIRED", "SubsStore", "30d", 95_000, 30, farm_id="f04_30d", sent_ts=now_ts - 31 * 86400)
-
-        ripen_stats = sim_engine.get_exact_ripen_stats()
-        active_used = sim_engine.get_active_farm_usage("f04_30d", now_ts=now_ts)
-        avail_cap = sim_engine.get_available_cap("f04_30d", 200_000, now_ts=now_ts)
-
-        # Soatlik tomchilarni rejalashtirish (4-5 tomchi, 11-17 daq, ±18%)
-        targets_ramp = sim_engine.get_hourly_targets(day_num=15, current_members=198_000, monopoly_rank1_locked=False, shield_mult=1.85)
-        targets_rank1 = sim_engine.get_hourly_targets(day_num=21, current_members=245_000, monopoly_rank1_locked=True, shield_mult=1.0)
-        scheduled = sim_engine.schedule_hourly_drops(targets_rank1)
-        upcoming = sim_engine.get_upcoming_drops(limit=8)
-
-    shield = ShieldRadar()
-    ev = shield.evaluate(
-        delta=2400,
-        prev_members=195_600,
-        last_expected_gain=700,
-        prev_rank=1,
-        rank_now=2,
-        views_spike_ratio=3.2,
-        competitor_boost=1.35,
-    )
-    lock_on = shield.apply_lockdown(tg, dry_run=True)
-
-    low_count = len(bal_info.get("low_farms", []))
-    low_preview = [f"• ⚠️ {f['name']}: ${f['usd']:.2f} (< $5.00)" for f in bal_info.get("low_farms", [])[:5]]
-    if low_count > 5:
-        low_preview.append(f"• ... va yana {low_count - 5} ta ferma $5.00 dan past")
-
-    drop_lines = [f"• +{d['in_minutes']:04.1f} daq -> {d['tier_group']}: {d['qty']:,} ta" for d in upcoming[:8]]
-
-    lines = [
-        "🚀 100% AVTOPILOT + MICRO-DRIP ENGINE + INFINITE LOOP HISOBOTI (DRY-RUN, 0 USD)",
-        f"🕒 Vaqt: {now_tashkent()}",
-        "",
-        "1️⃣ MICRO-DRIP DVIGATELI (autopilot/micro_drip_engine.py):",
-        f"• Har 60 soniyada pop_due_drops() tekshiruvi + har soat boshida schedule_hourly_drops() (4-5 tomchi, 11-17 daq, ±18%)",
-        f"• 15-kun 198K (S-koridor + Qalqon 1.85x): {targets_ramp['prem_hourly']:,} Prem/soat ({targets_ramp['zone_label']})",
-        f"• TOP-1 Monopoliya Qulfi 245K (1.15x + 235K+): {targets_rank1['prem_hourly']:,} Prem/soat ({targets_rank1['zone_label']})",
-        "",
-        "2️⃣ PREMIUM PISHISH VA CHEKSIZ AYLANA (INFINITE LOOP — expires_ts > now):",
-        f"• ✅ Pishgan Premium (48h+): {ripen_stats['ripe_48h_plus']:,} ta | ⏳ Pishayotgan (<48h): {ripen_stats['ripening_in_progress']:,} ta",
-        f"• ♻️ Tirik limit testi (SubsStore 200K cap: 120K tirik + 95K muddati tugagan): faqat {active_used:,} band -> {avail_cap:,} bo'sh (muddati tugagan 95K avtomatik qayta ochildi!)",
-        "",
-        "3️⃣ 2M SIG'IM KAFOLATI VA $5.00 BALANS WATCHDOG:",
-        f"• Bo'sh umumiy sig'im: {cap_info['total_available_cap']:,} / 2,000,000 | Premium: {cap_info['prem_available_cap']:,} / 950,000",
-        f"• Tekshirilgan fermalar: {bal_info['checked']} ta | Jami balans: ${bal_info['total_usd']:.2f} | $5.00 dan past: {low_count} ta",
-        *low_preview,
-        "",
-        "4️⃣ QALQON RADARI (1.40x–1.85x) VA TOP-1 MONOPOLIYA QULFI (1.15x):",
-        f"• Qalqon testi: EPI {ev.external_pressure_index:.1f}/10 -> {ev.multiplier:.2f}x (+{ev.comp_qty:,} Prem) | Lockdown: {lock_on['action']}",
-        "• Telegram komandalar faol: /holat, /rank1, /hujum, /comp (webhook + lokal ko'prik tayyor)",
-        "",
-        "5️⃣ KEYINGI TOMCHILAR JADVALI (Namuna — TOP-1 rejim):",
-        *drop_lines,
-        "",
-        "✅ Barcha modullar deploy qilindi va tekshirildi. Holat: AUTOPILOT_MODE=dry_run (0 USD sarflandi).",
-    ]
-    report = "\n".join(lines)
-    print("=== MICRO-DRIP ENGINE & INFINITE LOOP VERIFICATION ===", flush=True)
-    print(report, flush=True)
-    tg.send(report)
-    return report
-
-
 def run_micro_test(farms_json: str, target_link: str, tg: TgBotReporter, qty: int = 100) -> None:
-    """Har bir PRIMARY (eng arzon) ID dan faqat 100 tadan sinov buyurtma urib, start tezligini tekshiradi."""
+    """Har bir PRIMARY (eng arzon <= $1.45/1K) ID dan faqat 100 tadan sinov buyurtma urib, start tezligini tekshiradi."""
     p = Path(farms_json)
     if not p.exists():
         tg.send("⚠️ Micro-Test: farms_active.json topilmadi.")
@@ -251,19 +194,31 @@ def main() -> None:
         daily_budget_usd=daily_budget,
         tg=tg,
     )
-    start_command_bridge(bot, tg, dry_run=(mode != "live"))
+    start_command_listener(bot, tg, dry_run=(mode != "live"))
 
     if mode in ("dry_run", "audit"):
-        print(f"[autopilot] DRY-RUN CHUQUR AUDIT + MICRO-DRIP VERIFICATION -> {farms_json} (pul sarflanmaydi)", flush=True)
-        if not Path(farms_json).exists() or os.environ.get("DRY_RUN_RESCAN", "false").lower() == "true":
-            run_and_send_deep_audit(farms_json, tg=tg)
-        run_full_dry_run_verification(bot, farms_json, tg)
-        print("[autopilot] Dry-run tekshiruv yakunlandi. Har 60s pop_due_drops(dry_run) + har 30m $5.00 Watchdog + komandalar faol.", flush=True)
+        print(f"[autopilot] QAT'IY $1.45/1K + 1M-2M KATTA GURUH + REFILL AUDITI -> {farms_json} (0 USD)", flush=True)
+        run_and_send_deep_audit(farms_json, tg=tg)
+
+        # /holat komandasini 100% tekshirish va Telegramga test javobini yuborish
+        holat_test = bot.handle_command("/holat", dry_run=True)
+        if holat_test:
+            print("=== /holat SELF-TEST ===", flush=True)
+            print(holat_test, flush=True)
+            tg.send("🧪 TEST /holat KOMANDASI (100% FAOL):\n\n" + holat_test)
+
+        print("[autopilot] Dry-run audit + /holat testi yakunlandi. Har soat 00-daqiqada Soatlik Hisobot + getUpdates polling faol.", flush=True)
+        last_hour_key = current_hour_key_tashkent()
         last_bal_ts = time.time()
         while True:
             time.sleep(60)
             try:
                 bot.process_due_drops(dry_run=True)
+                h_key = current_hour_key_tashkent()
+                if h_key != last_hour_key:
+                    hourly = bot.plan_and_schedule_hour(dry_run=True)
+                    tg.send(hourly)
+                    last_hour_key = h_key
                 if (time.time() - last_bal_ts) >= 1800:
                     bot.check_low_balances(send_alerts=False)
                     last_bal_ts = time.time()
@@ -284,7 +239,7 @@ def main() -> None:
     # LIVE 24/7 mode
     scan_on_start = os.environ.get("AUTOPILOT_SCAN_ON_START", "true").strip().lower() not in ("0", "false", "no")
     if scan_on_start:
-        print(f"[autopilot] Barcha fermalar skanerlanmoqda -> {farms_json}", flush=True)
+        print(f"[autopilot] Barcha fermalar $1.45/1K qulfi + Refill bilan skanerlanmoqda -> {farms_json}", flush=True)
         report = scan_all_16_farms(farms_json)
         print(report, flush=True)
         tg.send(report)
@@ -294,7 +249,7 @@ def main() -> None:
         return
 
     print(
-        f"[autopilot] 24/7 LIVE MicroDrip + InfiniteLoop + $5 Watchdog + TOP-1 Lock ishga tushmoqda | DB: {db_path} | Budget: ${daily_budget:.2f}",
+        f"[autopilot] 24/7 LIVE ($1.45/1K Hard Ceiling + MicroDrip + 5m Auto-Retry/Refill + /holat) ishga tushmoqda | Budget: ${daily_budget:.2f}",
         flush=True,
     )
     bot.run_forever()

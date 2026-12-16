@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-# 16 TA FERMA RO'YXATI (API kalit, URL va nomni Railway Variables ga FARM_API_KEY_1..16 / FARM_API_URL_1..16 / FARM_NAME_1..16 qilib qo'yish mumkin)
+# 16+ TA FERMA RO'YXATI (API kalit, URL va nomni Railway Variables ga FARM_API_KEY_1..50 / FARM_API_URL_1..50 / FARM_NAME_1..50 qilib qo'yish mumkin)
 _DEFAULT_16_FARMS = [
     (1,  "f01", "1. TgSmmServer",       "https://tgsmmserver.com/api/v2"),
     (2,  "f02", "2. TeleSmmPanel",      "https://telesmm-panel.com/api/v2"),
@@ -25,6 +25,7 @@ _DEFAULT_16_FARMS = [
     (15, "f15", "15. SmoService",       "https://smoservice.media/api/v2"),
     (16, "f16", "16. SmmMain",          "https://smmmain.com/api/v2"),
 ]
+
 
 def load_configured_farms() -> List[Dict[str, str]]:
     farms: List[Dict[str, str]] = [
@@ -47,12 +48,14 @@ def load_configured_farms() -> List[Dict[str, str]]:
 
 RAW_16_FARMS = load_configured_farms()
 
-# Premium yo'nalishlari uchun $4.00/1K gacha, qolganlari uchun standart chegaralar (1K uchun USD)
+# QAT'IY NARX QULFI (Hard Price Ceiling — 1K uchun USD):
+# 45d/30d/20d Premium <= $1.45/1K, 15d Premium <= $1.10/1K.
+# $1.45/1K dan qimmat tariflar ($2.00 - $4.00/1K) avtomatik oqimga umuman qo'shilmaydi!
 MAX_RATES_1K = {
-    "45d": 4.00,
-    "30d": 4.00,
-    "20d": 4.00,
-    "15d": 4.00,
+    "45d": 1.45,
+    "30d": 1.45,
+    "20d": 1.45,
+    "15d": 1.10,
     "base_365d": 0.65,
     "search_click": 0.95,
     "views": 0.15,
@@ -66,6 +69,14 @@ NON_MEMBER_KEYWORDS = (
 )
 
 MEMBER_KEYWORDS = ("member", "sub", "подпис", "участник", "channel", "group", "канал", "групп")
+
+# 1M - 2M katta guruhlarga kirishda cheklovi bor xizmatlarni bloklash
+SMALL_GROUP_RESTRICTIONS = (
+    "only small", "small channel", "small group", "max 50k", "max 10k", "max 20k", "max 30k",
+    "max 5k", "no supergroup", "not for supergroup", "not for large", "under 50k", "under 100k",
+    "less than 50k", "only new channel", "only empty", "только для мал", "не для больших",
+    "до 50к", "до 10к", "до 20к", "не супергруп", "маленьк",
+)
 
 
 def default_farms_json_path() -> str:
@@ -102,6 +113,22 @@ def to_usd(amount: float, currency: str) -> float:
     if cur == "EUR":
         return amount * 1.08
     return amount
+
+
+def is_small_group_restricted(name: str, category: str = "", desc: str = "") -> bool:
+    blob = f"{name} {category} {desc}".lower()
+    return any(k in blob for k in SMALL_GROUP_RESTRICTIONS)
+
+
+def has_refill_support(item: Dict[str, Any], srv_name: str) -> bool:
+    raw = item.get("refill")
+    if isinstance(raw, bool):
+        if raw:
+            return True
+    elif str(raw or "").strip().lower() in ("true", "1", "yes"):
+        return True
+    low = srv_name.lower()
+    return any(k in low for k in ("refill", "гарант", "non drop", "nondrop", "no drop", "без спис"))
 
 
 def classify_service(name: str) -> Optional[tuple[str, int]]:
@@ -146,7 +173,10 @@ def scan_single_farm(farm: Dict[str, str]) -> Dict[str, Any]:
     bal_res = api_post(farm["url"], farm["key"], {"action": "balance"})
     if not isinstance(bal_res, dict) or "balance" not in bal_res:
         err = bal_res.get("error", "Balans olinmadi") if isinstance(bal_res, dict) else "Xato javob"
-        return {"farm": farm, "ok": False, "error": err, "balance": 0.0, "balance_usd": 0.0, "currency": "USD", "matched": [], "blocked_expensive": 0}
+        return {
+            "farm": farm, "ok": False, "error": err, "balance": 0.0, "balance_usd": 0.0,
+            "currency": "USD", "matched": [], "blocked_expensive": 0, "blocked_small_group": 0,
+        }
 
     balance = float(bal_res.get("balance", 0.0))
     currency = str(bal_res.get("currency", "USD")).upper()
@@ -154,13 +184,19 @@ def scan_single_farm(farm: Dict[str, str]) -> Dict[str, Any]:
 
     srv_res = api_post(farm["url"], farm["key"], {"action": "services"})
     if not isinstance(srv_res, list):
-        return {"farm": farm, "ok": False, "error": "Services ro'yxati kelmadi", "balance": balance, "balance_usd": balance_usd, "currency": currency, "matched": [], "blocked_expensive": 0}
+        return {
+            "farm": farm, "ok": False, "error": "Services ro'yxati kelmadi", "balance": balance,
+            "balance_usd": balance_usd, "currency": currency, "matched": [], "blocked_expensive": 0, "blocked_small_group": 0,
+        }
 
     best_by_tier: Dict[str, Dict[str, Any]] = {}
     blocked_expensive = 0
+    blocked_small_group = 0
 
     for item in srv_res:
         srv_name = str(item.get("name", ""))
+        srv_cat = str(item.get("category", ""))
+        srv_desc = str(item.get("desc", "") or item.get("description", ""))
         cat = classify_service(srv_name)
         if not cat:
             continue
@@ -174,30 +210,53 @@ def scan_single_farm(farm: Dict[str, str]) -> Dict[str, Any]:
         except Exception:
             continue
 
+        # 1. Qat'iy narx qulfi ($1.45/1K, 15d uchun $1.10/1K)
         if rate > MAX_RATES_1K[tier]:
             blocked_expensive += 1
             continue
+
+        # 2. 1M-2M katta guruhga cheklovi bor ID larni bloklash
+        if tier in ("45d", "30d", "20d", "15d", "base_365d") and is_small_group_restricted(srv_name, srv_cat, srv_desc):
+            blocked_small_group += 1
+            continue
+
         if max_cap < 5000:
             continue
 
-        if tier not in best_by_tier or rate < best_by_tier[tier]["rate_per_1k"]:
-            best_by_tier[tier] = {
-                "farm_id": f"{farm['id']}_{tier}",
-                "parent_farm": farm["id"],
-                "name": f"{farm['name']} [{tier}]",
-                "api_url": farm["url"],
-                "api_key": farm["key"],
-                "service_id": sid,
-                "service_name": srv_name,
-                "tier": tier,
-                "duration_days": dur_days,
-                "min_qty": min_qty,
-                "max_cap_per_link": min(max_cap, 150000),
-                "raw_max_cap": max_cap,
-                "rate_per_1k": rate,
-                "currency": currency,
-                "enabled": True,
-            }
+        refill_ok = has_refill_support(item, srv_name)
+        cancel_ok = bool(item.get("cancel")) or str(item.get("cancel", "")).lower() in ("true", "1", "yes")
+        eff_max = min(max_cap, 500_000)
+
+        candidate = {
+            "farm_id": f"{farm['id']}_{tier}",
+            "parent_farm": farm["id"],
+            "name": f"{farm['name']} [{tier}]",
+            "api_url": farm["url"],
+            "api_key": farm["key"],
+            "service_id": sid,
+            "service_name": srv_name,
+            "tier": tier,
+            "duration_days": dur_days,
+            "min_qty": min_qty,
+            "max_cap_per_link": eff_max,
+            "raw_max_cap": max_cap,
+            "rate_per_1k": rate,
+            "refill": refill_ok,
+            "cancel": cancel_ok,
+            "large_group_ok": max_cap >= 50_000,
+            "currency": currency,
+            "enabled": True,
+        }
+
+        prev = best_by_tier.get(tier)
+        if prev is None:
+            best_by_tier[tier] = candidate
+        else:
+            # Ustuvorlik: refill: true + max_cap >= 100K+ + eng arzon narx
+            cand_rank = (0 if refill_ok else 1, 0 if eff_max >= 100_000 else 1, rate)
+            prev_rank = (0 if prev.get("refill") else 1, 0 if int(prev.get("max_cap_per_link", 0)) >= 100_000 else 1, float(prev["rate_per_1k"]))
+            if cand_rank < prev_rank:
+                best_by_tier[tier] = candidate
 
     return {
         "farm": farm,
@@ -207,6 +266,7 @@ def scan_single_farm(farm: Dict[str, str]) -> Dict[str, Any]:
         "currency": currency,
         "matched": list(best_by_tier.values()),
         "blocked_expensive": blocked_expensive,
+        "blocked_small_group": blocked_small_group,
     }
 
 
@@ -217,7 +277,16 @@ def assign_failover_roles(all_slots: List[Dict[str, Any]], primary_per_tier: int
 
     ordered: List[Dict[str, Any]] = []
     for tier in ("45d", "30d", "20d", "15d", "base_365d", "search_click", "views"):
-        group = sorted(by_tier.get(tier, []), key=lambda x: (float(x["rate_per_1k"]), -int(x["max_cap_per_link"])))
+        # Ustuvorlik: refill bor + max_cap >= 100K+ + eng arzon narx (barchasi <= $1.45/1K qulfi ichida)
+        group = sorted(
+            by_tier.get(tier, []),
+            key=lambda x: (
+                0 if x.get("refill") else 1,
+                0 if int(x.get("max_cap_per_link", 0)) >= 100_000 else 1,
+                float(x["rate_per_1k"]),
+                -int(x["max_cap_per_link"]),
+            ),
+        )
         for idx, slot in enumerate(group):
             slot["priority"] = idx + 1
             slot["role"] = "PRIMARY" if idx < primary_per_tier else f"FAILOVER_{idx - primary_per_tier + 1}"
@@ -227,9 +296,10 @@ def assign_failover_roles(all_slots: List[Dict[str, Any]], primary_per_tier: int
 
 def scan_all_16_farms_detailed(output_json: Optional[str] = None) -> Dict[str, Any]:
     output_json = output_json or default_farms_json_path()
+    farms = load_configured_farms()
     results: List[Dict[str, Any]] = []
     with ThreadPoolExecutor(max_workers=8) as pool:
-        futures = [pool.submit(scan_single_farm, f) for f in RAW_16_FARMS]
+        futures = [pool.submit(scan_single_farm, f) for f in farms]
         for fut in as_completed(futures):
             results.append(fut.result())
 
@@ -256,7 +326,7 @@ def scan_all_16_farms(output_json: Optional[str] = None) -> str:
     data = scan_all_16_farms_detailed(output_json)
     results = data["results"]
     all_slots = data["slots"]
-    report_lines = ["🔎 16 TA FERMA AVTO-SKANER NATIJASI:"]
+    report_lines = ["🔎 20 TA FERMA AVTO-SKANER NATIJASI (QAT'IY $1.45/1K QULFI + KATTA GURUH + REFILL):"]
 
     for r in results:
         fname = r["farm"]["name"]
@@ -265,15 +335,16 @@ def scan_all_16_farms(output_json: Optional[str] = None) -> str:
             continue
         matched = r["matched"]
         report_lines.append(
-            f"✅ {fname} | Balans: {r['balance']:.2f} {r['currency']} (${r['balance_usd']:.2f}) | Arzon ID: {len(matched)} ta | Bloklangan qimmat: {r['blocked_expensive']}"
+            f"✅ {fname} | Balans: {r['balance']:.2f} {r['currency']} (${r['balance_usd']:.2f}) | Arzon ID: {len(matched)} ta | Qimmat blok: {r['blocked_expensive']} | Kichik guruh blok: {r['blocked_small_group']}"
         )
         for m in matched:
+            ref_tag = "♻️Refill" if m.get("refill") else "➖NoRefill"
             report_lines.append(
-                f"   • [{m['tier']}] ID {m['service_id']} — ${m['rate_per_1k']:.3f}/1K (Max: {m['max_cap_per_link']:,}) | {m['service_name'][:45]}"
+                f"   • [{m['tier']}] ID {m['service_id']} — ${m['rate_per_1k']:.3f}/1K | Max: {m['max_cap_per_link']:,} | {ref_tag}"
             )
 
     report_lines.append(
-        f"\n💾 Jami {len(all_slots)} ta arzon kanal '{data['output_json']}' ga saqlandi (eng arzon 3 tasi PRIMARY, qolganlari FAILOVER)."
+        f"\n💾 Jami {len(all_slots)} ta <= $1.45/1K arzon va katta guruhga mos kanal '{data['output_json']}' ga saqlandi."
     )
     return "\n".join(report_lines)
 
