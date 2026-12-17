@@ -295,14 +295,17 @@ class FailoverAutopilot16:
                 conn.execute("ALTER TABLE failover_orders ADD COLUMN replacement_queued INTEGER NOT NULL DEFAULT 0")
 
     def sync_farm_registry(self, slots: List[Dict[str, Any]]) -> None:
-        """farms_active.json dagi ASOSIY (PRIMARY) va qulflangan NITRO ZAXIRA kanallarini autopilot.db ga saqlaydi."""
+        """farms_active.json dagi ASOSIY (PRIMARY), NITRO ZAXIRA va TEST_ONLY kanallarni autopilot.db ga saqlaydi."""
         if not slots:
             return
         now_str = now_tashkent()
         with self._lock, self._connect() as conn:
             conn.execute("DELETE FROM farm_registry")
             for s in slots:
-                is_nitro = bool(s.get("emergency_only"))
+                is_test = bool(s.get("test_only"))
+                is_nitro = bool(s.get("emergency_only")) and not is_test
+                mode = "TEST_ONLY" if is_test else ("NITRO_LOCKED" if is_nitro else "PRIMARY")
+                enabled_int = 0 if (is_test or is_nitro) else (1 if s.get("enabled", True) else 0)
                 conn.execute(
                     """
                     INSERT OR REPLACE INTO farm_registry
@@ -318,8 +321,8 @@ class FailoverAutopilot16:
                         float(s.get("rate_per_1k", 0.0)),
                         int(s.get("max_cap_per_link", 0)),
                         str(s.get("role", "PRIMARY")),
-                        "NITRO_LOCKED" if is_nitro else "PRIMARY",
-                        0 if is_nitro else (1 if s.get("enabled", True) else 0),
+                        mode,
+                        enabled_int,
                         now_str,
                     ),
                 )
@@ -329,11 +332,61 @@ class FailoverAutopilot16:
             return []
         try:
             data = json.loads(self.farms_json_path.read_text(encoding="utf-8"))
-            slots = [s for s in data if s.get("enabled", True)]
-            self.sync_farm_registry(slots)
-            return slots
+            self.sync_farm_registry(data)
+            return [s for s in data if s.get("enabled", True) and not s.get("test_only")]
         except Exception:
             return []
+
+    def run_cheap_micro_test(self, requested_qty: int = 100, dry_run: bool = False) -> str:
+        """Faqat TEST_ONLY anomal arzon ID'lar (headsmm 6796/6798/6809, smmdevil 744) uchun 100-500 talik yagona micro-test."""
+        if not self.farms_json_path.exists():
+            return "⚠️ farms_active.json topilmadi."
+        all_data = json.loads(self.farms_json_path.read_text(encoding="utf-8"))
+        test_slots = [s for s in all_data if s.get("test_only")]
+        if not test_slots:
+            return "⚠️ TEST_ONLY ro'yxatida xizmat topilmadi."
+        if not self.target_link:
+            return "⚠️ TARGET_LINK sozlanmagan."
+
+        base_qty = max(100, min(500, int(requested_qty)))
+        lines = [f"🧪 ANOMAL ARZON MICRO-TEST ({now_tashkent()} | Limit: 100–500 ta):"]
+        now_ts = time.time()
+        today = datetime.now(TASHKENT_TZ).strftime("%Y-%m-%d")
+
+        for s in test_slots:
+            q = max(base_qty, int(s.get("min_qty", 100)))
+            q = min(500, q)
+            client = SmmFailoverClient(s["api_url"], s["api_key"])
+            bal = client.balance()
+            bal_usd = float(bal.get("balance", 0.0)) if isinstance(bal, dict) and "balance" in bal else 0.0
+            est_cost = round((q / 1000.0) * float(s["rate_per_1k"]), 4)
+            if bal_usd < max(0.05, est_cost):
+                lines.append(
+                    f"⏸️ {s['name']} (ID {s['service_id']}, ${s['rate_per_1k']:.3f}/1K): Balans yetarli emas (${bal_usd:.2f}, kerak ~${est_cost:.3f})"
+                )
+                continue
+            if dry_run:
+                lines.append(f"🧪 [DRY] {s['name']} ID {s['service_id']} -> {q} ta (~${est_cost:.3f})")
+                continue
+            res = client.add(int(s["service_id"]), self.target_link, q)
+            if isinstance(res, dict) and "order" in res:
+                oid = str(res["order"])
+                with self._lock, self._connect() as conn:
+                    conn.execute(
+                        """
+                        INSERT INTO failover_orders
+                        (date_str, farm_id, farm_name, tier, service_id, order_id, quantity, is_premium, cost_usd, status, sent_ts, ripen_ts, expires_ts, sent_tashkent)
+                        VALUES (?, ?, ?, 'test_only', ?, ?, ?, 1, ?, 'Pending', ?, ?, ?, ?)
+                        """,
+                        (today, s["farm_id"], s["name"], int(s["service_id"]), oid, q, est_cost, now_ts, now_ts + 48 * 3600, now_ts + 30 * 86400, now_tashkent()),
+                    )
+                lines.append(f"✅ {s['name']} | ID {s['service_id']} | {q} ta (~${est_cost:.3f}) -> Order #{oid}")
+            else:
+                err = res.get("error", "API xato") if isinstance(res, dict) else "API xato"
+                lines.append(f"❌ {s['name']} | ID {s['service_id']} | Xato: {err}")
+
+        lines.append("ℹ️ Haqiqiy 30d Premium ekanini guruhdagi joinlardan tekshiring; tasdiqlansa 1-o'ringa ko'taramiz.")
+        return "\n".join(lines)
 
     def _put_farm_on_cooldown(self, conn: sqlite3.Connection, farm_id: str, minutes: int, reason: str) -> None:
         conn.execute(
@@ -765,6 +818,9 @@ class FailoverAutopilot16:
                 continue
 
             # ASOSIY 6 TA FERMA (<= $2.00/1K, 440K sig'im) doim faol.
+            # TEST_ONLY anomal arzon ID'lar hech qachon asosiy oqimga kirmaydi!
+            if s.get("test_only"):
+                continue
             # NITRO ZAXIRA ($2.01-$4.00/1K, emergency_only=True) faqat /unlock_backup (allow_expensive_backup=1) bilan ochiladi!
             if s.get("emergency_only") and not allow_exp_backup:
                 continue
@@ -1363,6 +1419,10 @@ class FailoverAutopilot16:
             with self._lock, self._connect() as conn:
                 conn.execute("UPDATE autopilot_state SET allow_expensive_backup = 0 WHERE id = 1")
             return "🔒 NITRO ZAXIRA fermalar ($2.01–$4.00/1K) qulflandi — faqat 6 ta ASOSIY (<= $2.00/1K, 440K) ishlaydi."
+        if cmd == "/test_cheap":
+            parts = text.strip().split()
+            qty_arg = int(parts[1]) if (len(parts) > 1 and parts[1].isdigit()) else 100
+            return self.run_cheap_micro_test(requested_qty=qty_arg, dry_run=dry_run)
         if cmd == "/comp":
             return self.comp_spy.handle_command(text)
         return None
