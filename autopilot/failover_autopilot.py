@@ -221,6 +221,20 @@ class FailoverAutopilot16:
                     checked_at TEXT NOT NULL DEFAULT ''
                 );
 
+                CREATE TABLE IF NOT EXISTS farm_registry (
+                    farm_id TEXT PRIMARY KEY,
+                    parent_farm TEXT NOT NULL DEFAULT '',
+                    farm_name TEXT NOT NULL DEFAULT '',
+                    tier TEXT NOT NULL DEFAULT '',
+                    service_id INTEGER NOT NULL DEFAULT 0,
+                    rate_per_1k REAL NOT NULL DEFAULT 0.0,
+                    max_cap INTEGER NOT NULL DEFAULT 0,
+                    role TEXT NOT NULL DEFAULT 'PRIMARY',
+                    mode TEXT NOT NULL DEFAULT 'PRIMARY',
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    updated_at TEXT NOT NULL DEFAULT ''
+                );
+
                 CREATE TABLE IF NOT EXISTS failover_orders (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     date_str TEXT NOT NULL,
@@ -280,12 +294,44 @@ class FailoverAutopilot16:
             if "replacement_queued" not in fo_cols:
                 conn.execute("ALTER TABLE failover_orders ADD COLUMN replacement_queued INTEGER NOT NULL DEFAULT 0")
 
+    def sync_farm_registry(self, slots: List[Dict[str, Any]]) -> None:
+        """farms_active.json dagi ASOSIY (PRIMARY) va qulflangan NITRO ZAXIRA kanallarini autopilot.db ga saqlaydi."""
+        if not slots:
+            return
+        now_str = now_tashkent()
+        with self._lock, self._connect() as conn:
+            conn.execute("DELETE FROM farm_registry")
+            for s in slots:
+                is_nitro = bool(s.get("emergency_only"))
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO farm_registry
+                    (farm_id, parent_farm, farm_name, tier, service_id, rate_per_1k, max_cap, role, mode, enabled, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        str(s.get("farm_id", "")),
+                        str(s.get("parent_farm", "")),
+                        str(s.get("name", "")),
+                        str(s.get("tier", "")),
+                        int(s.get("service_id", 0)),
+                        float(s.get("rate_per_1k", 0.0)),
+                        int(s.get("max_cap_per_link", 0)),
+                        str(s.get("role", "PRIMARY")),
+                        "NITRO_LOCKED" if is_nitro else "PRIMARY",
+                        0 if is_nitro else (1 if s.get("enabled", True) else 0),
+                        now_str,
+                    ),
+                )
+
     def _load_slots(self) -> List[Dict[str, Any]]:
         if not self.farms_json_path.exists():
             return []
         try:
             data = json.loads(self.farms_json_path.read_text(encoding="utf-8"))
-            return [s for s in data if s.get("enabled", True)]
+            slots = [s for s in data if s.get("enabled", True)]
+            self.sync_farm_registry(slots)
+            return slots
         except Exception:
             return []
 
@@ -718,8 +764,11 @@ class FailoverAutopilot16:
             if tier in MEMBER_TIERS and not s.get("refill"):
                 continue
 
-            # 20-FERMA PREMIUM-FIRST QOIDA: Barcha 20 ta fermadan <= $2.00/1K (30d) / <= $0.35/1K (365d) Refill navbatda.
-            # > $2.00/1K qimmat zaxira fermalar faqat foydalanuvchi ruxsati (allow_expensive_backup=1) bilan ochiladi!
+            # ASOSIY 6 TA FERMA (<= $2.00/1K, 440K sig'im) doim faol.
+            # NITRO ZAXIRA ($2.01-$4.00/1K, emergency_only=True) faqat /unlock_backup (allow_expensive_backup=1) bilan ochiladi!
+            if s.get("emergency_only") and not allow_exp_backup:
+                continue
+
             primary_ceil = self.PRIMARY_PRICE_CEILING.get(tier, 2.00)
             if rate > primary_ceil and not allow_exp_backup:
                 continue
@@ -1268,7 +1317,7 @@ class FailoverAutopilot16:
         return "\n".join([
             f"📊 JONLI AVTOPILOT HOLATI — ZERO-WASTE ({now_tashkent()})",
             f"• Holat: {paused_txt} | Maqsad: {int(st.get('target_prem_total', 500_000)):,} Prem + {int(st.get('target_base_total', 200_000)):,} Baza",
-            f"• Qulf: FAQAT 5 ta PRIMARY (Refill-ONLY: 30d <= $1.45, 365d <= $0.35; >$1.60 qulflangan)",
+            f"• Qulf: 6 ta ASOSIY (Refill-ONLY: 30d <= $2.00/1K, 440K sig'im | NITRO $2.01–$4.00 qulflangan)",
             f"• TOP-1 Qulf: {rank1_line} | Qalqon: {shield_line}",
             f"• {self.get_global_search_timer_line()}",
             f"• 📉 Oxirgi soat chiqib ketdi: {leave_stats['left_total']:,} ta (Premium: {leave_stats['left_premium']:,} ta)",
@@ -1309,11 +1358,11 @@ class FailoverAutopilot16:
         if cmd == "/unlock_backup":
             with self._lock, self._connect() as conn:
                 conn.execute("UPDATE autopilot_state SET allow_expensive_backup = 1 WHERE id = 1")
-            return "🔓 Qimmat zaxira fermalar ($1.60+/1K) sizning ruxsatingiz bilan ochildi. Qayta qulflash: /lock_backup"
+            return "🔓 NITRO ZAXIRA fermalar ($2.01–$4.00/1K, 1.27M sig'im) ochildi. Qayta qulflash: /lock_backup"
         if cmd == "/lock_backup":
             with self._lock, self._connect() as conn:
                 conn.execute("UPDATE autopilot_state SET allow_expensive_backup = 0 WHERE id = 1")
-            return "🔒 Qimmat zaxira fermalar ($1.60+/1K) qulflandi — faqat 5 ta PRIMARY Refill ferma ishlaydi."
+            return "🔒 NITRO ZAXIRA fermalar ($2.01–$4.00/1K) qulflandi — faqat 6 ta ASOSIY (<= $2.00/1K, 440K) ishlaydi."
         if cmd == "/comp":
             return self.comp_spy.handle_command(text)
         return None
