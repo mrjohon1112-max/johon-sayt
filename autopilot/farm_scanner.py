@@ -82,6 +82,7 @@ PINNED_NITRO_30D: Dict[str, List[int]] = {
     "smmdevil": [2228],
     "motherpannel": [8535],
     "snmspeedpanel": [1590],
+    "globalsmm": [1502],
 }
 
 # Faqat 100-500 talik MICRO-TEST uchun ajratilgan anomal arzon ID'lar (ASOSIY OQIMGA KIRMAYDI!)
