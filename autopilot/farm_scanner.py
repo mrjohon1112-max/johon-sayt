@@ -71,6 +71,7 @@ PINNED_PRIMARY_30D: Dict[str, List[int]] = {
 # ZAXIRA / NITRO REJIM (HOZIRCHA QULFLANGAN — faqat /unlock_backup bilan 200K+/500K-900K uchun ochiladi)
 # (domain substring -> [explicit service_ids] yoki [] bo'lsa <= $4.00 eng arzon 30d Refill olinadi)
 PINNED_NITRO_30D: Dict[str, List[int]] = {
+    "smmserver": [3470],
     "smmtgpro": [],
     "smmslate": [1560],
     "prosmm": [],
