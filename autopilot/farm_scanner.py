@@ -49,30 +49,64 @@ def load_configured_farms() -> List[Dict[str, str]]:
 
 RAW_16_FARMS = load_configured_farms()
 
-# ZERO-WASTE 1-QO'L (PRIMARY) 5 TA ASOSIY FERMA:
-# Faqat shu 5 ta ferma PRIMARY hisoblanadi; PRM4U FAILOVER_1 dan to'g'ridan-to'g'ri PRIMARY ga ko'tarilgan.
-PRIMARY_5_FARM_KEYS = ("lordofpanels", "1xpanel", "prm4u", "n1panel", "prosmm")
+# ASOSIY 6 TA FERMA (<= $2.00/1K, jami 440K sig'im, YOQILGAN):
+# 1. LordOfPanels (ID 3938, $1.055, Max 100K)
+# 2. 1xPanel (ID 566 $1.40 Max 20K + ID 750 $1.79 Max 150K)
+# 3. SnmSpeedPanel (ID 2096, $1.40, Max 30K)
+# 4. MrSmm (ID 2654, $1.573, Max 20K)
+# 5. NiceSmmPanel (ID 224 / 22161, $1.61, Max 20K)
+# 6. N1Panel (ID 3662, $1.87, Max 100K)
+PRIMARY_5_FARM_KEYS = ("lordofpanels", "1xpanel", "snmspeedpanel", "mrsmm", "nicesmmpanel", "n1panel")
+
+# Aniq pin qilingan ASOSIY 30d Premium ID'lar (domain substring -> [service_ids])
+PINNED_PRIMARY_30D: Dict[str, List[int]] = {
+    "thelordofthepanels": [3938],
+    "1xpanel": [566, 750],
+    "snmspeedpanel": [2096],
+    "mrsmm": [2654],
+    "nicesmmpanel": [224, 22161],
+    "n1panel": [3662],
+}
+
+# ZAXIRA / NITRO REJIM (HOZIRCHA QULFLANGAN — faqat /unlock_backup bilan 200K+/500K-900K uchun ochiladi)
+# (domain substring -> [explicit service_ids] yoki [] bo'lsa <= $4.00 eng arzon 30d Refill olinadi)
+PINNED_NITRO_30D: Dict[str, List[int]] = {
+    "smmtgpro": [],
+    "smmslate": [1560],
+    "prosmm": [],
+    "morethanpanel": [],
+    "spiderpanel": [],
+    "smmengineer": [24962],
+    "headsmm": [6810],
+    "smmdevil": [2228],
+    "motherpannel": [8535],
+    "snmspeedpanel": [1590],
+}
+
+# Micro-testgacha QAT'IY BLOKLANGAN anomal/tekshirilmagan ID'lar (hozircha YOQILMAYDI!)
+BLOCKED_SERVICE_IDS: Dict[str, set] = {
+    "headsmm": {6796, 6798, 6809},
+    "smmdevil": {744},
+    "motherpannel": {8417},
+    "nicesmmpanel": {24149, 20700},
+}
+
+
+def _farm_domain_key(farm_name: str, api_url: str = "") -> str:
+    return f"{farm_name} {api_url}".lower().replace(" ", "").replace("-", "").replace("_", "")
 
 
 def is_primary_5_farm(farm_name: str, api_url: str = "") -> bool:
-    blob = f"{farm_name} {api_url}".lower().replace(" ", "").replace("-", "").replace("_", "")
-    if "thelordofthepanels" in blob or "lordofpanels" in blob:
-        return True
-    if "1xpanel" in blob:
-        return True
-    if "prm4u" in blob:
-        return True
-    if "n1panel" in blob:
-        return True
-    if "prosmm" in blob:
-        return True
+    blob = _farm_domain_key(farm_name, api_url)
+    for k in ("thelordofthepanels", "lordofpanels", "1xpanel", "snmspeedpanel", "mrsmm", "nicesmmpanel", "n1panel"):
+        if k in blob:
+            return True
     return False
 
 
-# 20-FERMA PREMIUM-FIRST NARX QULFI (1K uchun USD):
-# - Barcha 20 ta ulangan fermadan FAQAT Refill kafolatli 30d Premium (<= $2.00/1K) bitta arzonidan-qimmatiga navbatga qo'shiladi!
-# - 365d Non-Drop Baza <= $0.35/1K (FAQAT Refill kafolatli, minimal ulush)
-# - > $2.00/1K qimmat zaxira fermalar avtomatik pul sarflamaydi (faqat /unlock_backup bilan ochiladi)
+# 28-FERMA PREMIUM-FIRST NARX QULFI (1K uchun USD):
+# - ASOSIY (PRIMARY): faqat <= $2.00/1K Refill 30d Premium (6 ta asosiy ferma, 440K sig'im)
+# - NITRO ZAXIRA (LOCKED_BACKUP): $2.01 - $4.00/1K — avtomatik YOQILMAYDI, faqat /unlock_backup bilan ochiladi!
 PRIMARY_CEILING_1K = {
     "45d": 2.00,
     "30d": 2.00,
@@ -84,8 +118,8 @@ PRIMARY_CEILING_1K = {
 }
 
 MAX_RATES_1K = {
-    "45d": 2.00,
-    "30d": 2.00,
+    "45d": 4.00,
+    "30d": 4.00,
     "20d": 2.00,
     "15d": 1.45,
     "base_365d": 0.35,
@@ -251,18 +285,35 @@ def scan_single_farm(farm: Dict[str, str]) -> Dict[str, Any]:
         }
 
     best_by_tier: Dict[str, Dict[str, Any]] = {}
+    pinned_slots: List[Dict[str, Any]] = []
     blocked_expensive = 0
     blocked_small_group = 0
     blocked_geo = 0
+
+    domain_blob = _farm_domain_key(farm["name"], farm["url"])
+    blocked_ids: set = set()
+    for dk, ids in BLOCKED_SERVICE_IDS.items():
+        if dk in domain_blob:
+            blocked_ids.update(ids)
+
+    pinned_primary_ids: List[int] = []
+    for dk, ids in PINNED_PRIMARY_30D.items():
+        if dk in domain_blob:
+            pinned_primary_ids.extend(ids)
+
+    pinned_nitro_ids: List[int] = []
+    is_nitro_farm = False
+    for dk, ids in PINNED_NITRO_30D.items():
+        if dk in domain_blob:
+            is_nitro_farm = True
+            pinned_nitro_ids.extend(ids)
+
+    is_p5 = is_primary_5_farm(farm["name"], farm["url"])
 
     for item in srv_res:
         srv_name = str(item.get("name", ""))
         srv_cat = str(item.get("category", ""))
         srv_desc = str(item.get("desc", "") or item.get("description", ""))
-        cat = classify_service(srv_name)
-        if not cat:
-            continue
-        tier, dur_days = cat
         try:
             raw_rate = float(item.get("rate", 999.0))
             rate = round(to_usd(raw_rate, currency), 4)
@@ -272,7 +323,87 @@ def scan_single_farm(farm: Dict[str, str]) -> Dict[str, Any]:
         except Exception:
             continue
 
-        # 1. Qat'iy narx qulfi ($1.45/1K, 15d uchun $1.10/1K)
+        # 0. Micro-testgacha qat'iy bloklangan ID'lar (masalan headsmm 6796, smmdevil 744)
+        if sid in blocked_ids:
+            blocked_expensive += 1
+            continue
+
+        # 0b. Aniq pin qilingan ASOSIY 30d Premium ID'lar (<= $2.00/1K, YOQILGAN)
+        if sid in pinned_primary_ids and rate <= PRIMARY_CEILING_1K["30d"]:
+            cancel_ok = bool(item.get("cancel")) or str(item.get("cancel", "")).lower() in ("true", "1", "yes")
+            eff_max = min(max_cap, 500_000)
+            fid_suffix = f"_{sid}" if len(pinned_primary_ids) > 1 else ""
+            pinned_slots.append({
+                "farm_id": f"{farm['id']}_30d{fid_suffix}",
+                "parent_farm": farm["id"],
+                "name": f"{farm['name']} [30d #{sid}]",
+                "api_url": farm["url"],
+                "api_key": farm["key"],
+                "service_id": sid,
+                "service_name": srv_name,
+                "tier": "30d",
+                "duration_days": 30,
+                "min_qty": min_qty,
+                "max_cap_per_link": eff_max,
+                "raw_max_cap": max_cap,
+                "rate_per_1k": rate,
+                "is_primary_5": True,
+                "emergency_only": False,
+                "refill": True,
+                "cancel": cancel_ok,
+                "large_group_ok": max_cap >= 20_000,
+                "geo_cis": True,
+                "balance_usd": balance_usd,
+                "currency": currency,
+                "enabled": True,
+            })
+            continue
+
+        # 0c. Aniq pin qilingan ZAXIRA / NITRO 30d Premium ID'lar ($2.01-$4.00/1K, QULFLANGAN)
+        if sid in pinned_nitro_ids and rate <= MAX_RATES_1K["30d"]:
+            cancel_ok = bool(item.get("cancel")) or str(item.get("cancel", "")).lower() in ("true", "1", "yes")
+            eff_max = min(max_cap, 500_000)
+            pinned_slots.append({
+                "farm_id": f"{farm['id']}_30d_nitro_{sid}",
+                "parent_farm": farm["id"],
+                "name": f"{farm['name']} [NITRO 30d #{sid}]",
+                "api_url": farm["url"],
+                "api_key": farm["key"],
+                "service_id": sid,
+                "service_name": srv_name,
+                "tier": "30d",
+                "duration_days": 30,
+                "min_qty": min_qty,
+                "max_cap_per_link": eff_max,
+                "raw_max_cap": max_cap,
+                "rate_per_1k": rate,
+                "is_primary_5": False,
+                "emergency_only": True,
+                "refill": True,
+                "cancel": cancel_ok,
+                "large_group_ok": max_cap >= 20_000,
+                "geo_cis": True,
+                "balance_usd": balance_usd,
+                "currency": currency,
+                "enabled": True,
+            })
+            continue
+
+        cat = classify_service(srv_name)
+        if not cat:
+            continue
+        tier, dur_days = cat
+
+        # Agar ushbu ferma uchun aniq 30d pin berilgan bo'lsa, boshqa 30d larni qo'shmaymiz
+        if tier == "30d" and (pinned_primary_ids or pinned_nitro_ids):
+            continue
+
+        # Anomal arzon (< $0.50/1K) 30d/45d Premium xizmatlarni avtomatik bloklash
+        if tier in ("30d", "45d") and rate < 0.50:
+            blocked_expensive += 1
+            continue
+
+        # 1. Qat'iy narx qulfi
         if rate > MAX_RATES_1K[tier]:
             blocked_expensive += 1
             continue
@@ -298,13 +429,15 @@ def scan_single_farm(farm: Dict[str, str]) -> Dict[str, Any]:
 
         cancel_ok = bool(item.get("cancel")) or str(item.get("cancel", "")).lower() in ("true", "1", "yes")
         eff_max = min(max_cap, 500_000)
-        is_p5 = is_primary_5_farm(farm["name"], farm["url"])
-        is_emergency = rate > PRIMARY_CEILING_1K.get(tier, 2.00)
+        is_emergency = (rate > PRIMARY_CEILING_1K.get(tier, 2.00)) or (tier == "30d" and not is_p5)
+        if tier == "30d" and is_emergency and not is_nitro_farm:
+            blocked_expensive += 1
+            continue
 
         candidate = {
             "farm_id": f"{farm['id']}_{tier}",
             "parent_farm": farm["id"],
-            "name": f"{farm['name']} [{tier}]",
+            "name": f"{farm['name']} [{'NITRO ' if is_emergency else ''}{tier}]",
             "api_url": farm["url"],
             "api_key": farm["key"],
             "service_id": sid,
@@ -315,7 +448,7 @@ def scan_single_farm(farm: Dict[str, str]) -> Dict[str, Any]:
             "max_cap_per_link": eff_max,
             "raw_max_cap": max_cap,
             "rate_per_1k": rate,
-            "is_primary_5": is_p5,
+            "is_primary_5": is_p5 and not is_emergency,
             "emergency_only": is_emergency,
             "refill": refill_ok,
             "cancel": cancel_ok,
@@ -330,19 +463,19 @@ def scan_single_farm(farm: Dict[str, str]) -> Dict[str, Any]:
         if prev is None:
             best_by_tier[tier] = candidate
         else:
-            # Ustuvorlik: avval <= $1.65/1K (not emergency), keyin refill: true + 100K+ + eng arzon narx
             cand_rank = (1 if is_emergency else 0, 0 if refill_ok else 1, 0 if eff_max >= 100_000 else 1, rate)
             prev_rank = (1 if prev.get("emergency_only") else 0, 0 if prev.get("refill") else 1, 0 if int(prev.get("max_cap_per_link", 0)) >= 100_000 else 1, float(prev["rate_per_1k"]))
             if cand_rank < prev_rank:
                 best_by_tier[tier] = candidate
 
+    matched_list = pinned_slots + list(best_by_tier.values())
     return {
         "farm": farm,
         "ok": True,
         "balance": balance,
         "balance_usd": balance_usd,
         "currency": currency,
-        "matched": list(best_by_tier.values()),
+        "matched": matched_list,
         "blocked_expensive": blocked_expensive,
         "blocked_small_group": blocked_small_group,
         "blocked_geo": blocked_geo,
@@ -427,18 +560,31 @@ def scan_all_16_farms(output_json: Optional[str] = None) -> str:
                 f"   • [{m['tier']}] ID {m['service_id']} — ${m['rate_per_1k']:.3f}/1K | Max: {m['max_cap_per_link']:,} | {ref_tag}"
             )
 
-    prem30_queue = [s for s in all_slots if s.get("tier") == "30d" and s.get("refill")]
-    report_lines.append("\n🏆 30D PREMIUM REFILL NAVBATI (<= $2.00/1K, ARZONIDAN BOSHLAB):")
-    if prem30_queue:
-        for i, s in enumerate(prem30_queue, 1):
+    prem30_primary = [s for s in all_slots if s.get("tier") == "30d" and s.get("refill") and not s.get("emergency_only")]
+    prem30_nitro = [s for s in all_slots if s.get("tier") == "30d" and s.get("refill") and s.get("emergency_only")]
+    primary_cap = sum(int(s.get("max_cap_per_link", 0)) for s in prem30_primary)
+    nitro_cap = sum(int(s.get("max_cap_per_link", 0)) for s in prem30_nitro)
+
+    report_lines.append(f"\n🏆 ASOSIY 30D PREMIUM REFILL NAVBATI (YOQILGAN, <= $2.00/1K | Jami sig'im: {primary_cap:,}):")
+    if prem30_primary:
+        for i, s in enumerate(prem30_primary, 1):
             report_lines.append(
                 f"   {i}. {s['name']} | ID {s['service_id']} | ${s['rate_per_1k']:.3f}/1K | Max: {s['max_cap_per_link']:,} | Balans: ${float(s.get('balance_usd', 0.0)):.2f} | ♻️Refill"
             )
     else:
         report_lines.append("   • Mos 30d Premium Refill (<= $2.00/1K) topilmadi")
 
+    report_lines.append(f"\n🔒 ZAXIRA / NITRO REJIM (QULFLANGAN, $2.01–$4.00/1K | Sig'im: {nitro_cap:,} | /unlock_backup bilan ochiladi):")
+    if prem30_nitro:
+        for i, s in enumerate(prem30_nitro, 1):
+            report_lines.append(
+                f"   {i}. {s['name']} | ID {s['service_id']} | ${s['rate_per_1k']:.3f}/1K | Max: {s['max_cap_per_link']:,} | Balans: ${float(s.get('balance_usd', 0.0)):.2f} | 🔒QULFLANGAN"
+            )
+    else:
+        report_lines.append("   • Zaxira / Nitro xizmatlar topilmadi")
+
     report_lines.append(
-        f"\n💾 Jami {len(all_slots)} ta <= $2.00/1K Refill va katta guruhga mos kanal '{data['output_json']}' ga saqlandi."
+        f"\n💾 Jami {len(all_slots)} ta kanal (ASOSIY: {len(prem30_primary)} ta, NITRO QULFLANGAN: {len(prem30_nitro)} ta) '{data['output_json']}' ga saqlandi."
     )
     return "\n".join(report_lines)
 
