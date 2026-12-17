@@ -83,10 +83,14 @@ PINNED_NITRO_30D: Dict[str, List[int]] = {
     "snmspeedpanel": [1590],
 }
 
-# Micro-testgacha QAT'IY BLOKLANGAN anomal/tekshirilmagan ID'lar (hozircha YOQILMAYDI!)
+# Faqat 100-500 talik MICRO-TEST uchun ajratilgan anomal arzon ID'lar (ASOSIY OQIMGA KIRMAYDI!)
+PINNED_TEST_ONLY_30D: Dict[str, List[int]] = {
+    "headsmm": [6796, 6798, 6809],
+    "smmdevil": [744],
+}
+
+# Butunlay bloklangan ID'lar (na asosiy, na nitro, na test)
 BLOCKED_SERVICE_IDS: Dict[str, set] = {
-    "headsmm": {6796, 6798, 6809},
-    "smmdevil": {744},
     "motherpannel": {8417},
     "nicesmmpanel": {24149, 20700},
 }
@@ -308,6 +312,11 @@ def scan_single_farm(farm: Dict[str, str]) -> Dict[str, Any]:
             is_nitro_farm = True
             pinned_nitro_ids.extend(ids)
 
+    pinned_test_ids: List[int] = []
+    for dk, ids in PINNED_TEST_ONLY_30D.items():
+        if dk in domain_blob:
+            pinned_test_ids.extend(ids)
+
     is_p5 = is_primary_5_farm(farm["name"], farm["url"])
 
     for item in srv_res:
@@ -323,9 +332,41 @@ def scan_single_farm(farm: Dict[str, str]) -> Dict[str, Any]:
         except Exception:
             continue
 
-        # 0. Micro-testgacha qat'iy bloklangan ID'lar (masalan headsmm 6796, smmdevil 744)
+        # 0. Butunlay bloklangan ID'lar
         if sid in blocked_ids:
             blocked_expensive += 1
+            continue
+
+        # 0a. Faqat 100-500 talik MICRO-TEST rejimiga ajratilgan anomal arzon ID'lar (enabled=False, asosiy oqimga kirmaydi!)
+        if sid in pinned_test_ids:
+            cancel_ok = bool(item.get("cancel")) or str(item.get("cancel", "")).lower() in ("true", "1", "yes")
+            t_min = max(100, min(500, min_qty))
+            pinned_slots.append({
+                "farm_id": f"{farm['id']}_test_{sid}",
+                "parent_farm": farm["id"],
+                "name": f"{farm['name']} [TEST #{sid}]",
+                "api_url": farm["url"],
+                "api_key": farm["key"],
+                "service_id": sid,
+                "service_name": srv_name,
+                "tier": "test_only",
+                "duration_days": 30,
+                "min_qty": t_min,
+                "max_cap_per_link": 500,
+                "raw_max_cap": max_cap,
+                "rate_per_1k": rate,
+                "is_primary_5": False,
+                "emergency_only": True,
+                "test_only": True,
+                "role": "TEST_ONLY",
+                "refill": True,
+                "cancel": cancel_ok,
+                "large_group_ok": True,
+                "geo_cis": True,
+                "balance_usd": balance_usd,
+                "currency": currency,
+                "enabled": False,
+            })
             continue
 
         # 0b. Aniq pin qilingan ASOSIY 30d Premium ID'lar (<= $2.00/1K, YOQILGAN)
@@ -488,11 +529,12 @@ def assign_failover_roles(all_slots: List[Dict[str, Any]], primary_per_tier: int
         by_tier.setdefault(s["tier"], []).append(s)
 
     ordered: List[Dict[str, Any]] = []
-    for tier in ("30d", "45d", "20d", "15d", "base_365d", "search_click", "views"):
-        # Barcha 20 ta fermadan Refill + <= $2.00/1K bitta navbatda: ENG ARZONIDAN BOSHLAB!
+    for tier in ("30d", "45d", "20d", "15d", "base_365d", "search_click", "views", "test_only"):
+        # Barcha fermadan Refill + <= $2.00/1K bitta navbatda: ENG ARZONIDAN BOSHLAB!
         group = sorted(
             by_tier.get(tier, []),
             key=lambda x: (
+                1 if x.get("test_only") else 0,
                 1 if x.get("emergency_only") else 0,
                 0 if x.get("refill") else 1,
                 float(x["rate_per_1k"]),
@@ -502,7 +544,9 @@ def assign_failover_roles(all_slots: List[Dict[str, Any]], primary_per_tier: int
         em_idx = 0
         for idx, slot in enumerate(group):
             slot["priority"] = idx + 1
-            if not slot.get("emergency_only"):
+            if slot.get("test_only"):
+                slot["role"] = "TEST_ONLY"
+            elif not slot.get("emergency_only"):
                 slot["role"] = "PRIMARY" if idx < primary_per_tier else f"FAILOVER_{idx - primary_per_tier + 1}"
             else:
                 em_idx += 1
@@ -583,8 +627,18 @@ def scan_all_16_farms(output_json: Optional[str] = None) -> str:
     else:
         report_lines.append("   • Zaxira / Nitro xizmatlar topilmadi")
 
+    prem30_test = [s for s in all_slots if s.get("test_only")]
+    report_lines.append("\n🧪 TEST REJIMI (FAQAT 100–500 TA MICRO-TEST, ASOSIY OQIMDA O'CHIRILGAN | /test_cheap):")
+    if prem30_test:
+        for i, s in enumerate(prem30_test, 1):
+            report_lines.append(
+                f"   {i}. {s['name']} | ID {s['service_id']} | ${s['rate_per_1k']:.3f}/1K | Limit: {s['min_qty']}–{s['max_cap_per_link']} ta | Balans: ${float(s.get('balance_usd', 0.0)):.2f} | 🧪TEST_ONLY"
+            )
+    else:
+        report_lines.append("   • Test ID'lar topilmadi")
+
     report_lines.append(
-        f"\n💾 Jami {len(all_slots)} ta kanal (ASOSIY: {len(prem30_primary)} ta, NITRO QULFLANGAN: {len(prem30_nitro)} ta) '{data['output_json']}' ga saqlandi."
+        f"\n💾 Jami {len(all_slots)} ta kanal (ASOSIY: {len(prem30_primary)} ta, NITRO QULFLANGAN: {len(prem30_nitro)} ta, TEST_ONLY: {len(prem30_test)} ta) '{data['output_json']}' ga saqlandi."
     )
     return "\n".join(report_lines)
 
