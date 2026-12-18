@@ -1523,11 +1523,11 @@ class FailoverAutopilot16:
                         (s["farm_id"], self.MINI_POOL_NAME, now_ts),
                     ).fetchone()["q"])
                 cd = conn.execute(
-                    "SELECT cooldown_until_ts, reason FROM farm_cooldowns WHERE farm_id = ?",
+                    "SELECT cooldown_until_ts, fail_reason FROM farm_cooldowns WHERE farm_id = ?",
                     (s["farm_id"],),
                 ).fetchone()
                 if cd and float(cd["cooldown_until_ts"]) > now_ts:
-                    paused_channels.append(f"{plabel} #{sid} ({cd['reason']})")
+                    paused_channels.append(f"{plabel} #{sid} ({cd['fail_reason']})")
                 if plabel not in panel_balances:
                     if dkey in bal_lookup:
                         panel_balances[plabel] = bal_lookup[dkey]
