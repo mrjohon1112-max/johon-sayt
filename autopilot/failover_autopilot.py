@@ -869,12 +869,27 @@ class FailoverAutopilot16:
                 """,
                 (s["farm_id"], now_ts - 3600),
             ).fetchone()["c"])
+            recent_1h_orders = int(conn.execute(
+                """
+                SELECT COUNT(*) AS c FROM failover_orders
+                WHERE farm_id = ? AND sent_ts >= ? AND status NOT IN ('Canceled', 'Refunded')
+                """,
+                (s["farm_id"], now_ts - 3600),
+            ).fetchone()["c"])
             load_ratio = active_used / float(max_cap)
-            congested = 1 if (load_ratio >= 0.50 or pending_1h >= 4) else 0
+            # Anti-tiqilish: agar sekin fermada >=2 ta Pending/In progress yig'ilsa yoki yuklama >=45% bo'lsa,
+            # avtomatik boshqa tez fermalarga o'tadi!
+            congested = 1 if (load_ratio >= 0.45 or pending_1h >= 2) else 0
 
-            # 20-ferma rotatsiyasi: QAT'IY ARZONIDAN BOSHLAB (1. LordOfPanels, 2. 1xPanel, 3. N1Panel, ...)
-            # Balans tugasa yoki Max limitga yetsa, to'xtamasdan keyingi eng arzon Refill fermaga o'tadi!
-            sort_key = (congested, rate, round(load_ratio, 3))
+            # 4-FERMALI BALANSLANGAN O'RTA ROTATSIYA (o'rtacha narx <= $1.50/1K):
+            # - price_band=0: <= $1.50/1K (LordOfPanels $1.055, SmmCloud $1.200, 1xPanel #566 $1.400, IgProvider #2950 $1.418, SnmSpeedPanel #2096 $1.400)
+            #   Ichida recent_1h_orders + load_ratio bo'yicha teng aylanadi (hech bir fermaga ortiqcha yuk tushmaydi!).
+            # - price_band=1: $1.51 - $2.00/1K (faqat <= $1.50/1K band bo'lsa yoki balansi tugasa ishlaydi).
+            if tier == "30d":
+                price_band = 0 if rate <= 1.50 else 1
+                sort_key = (congested, price_band, recent_1h_orders, round(load_ratio, 3), rate)
+            else:
+                sort_key = (congested, 0, 0, round(load_ratio, 3), rate)
             enriched.append((sort_key, s, rem_cap))
 
         enriched.sort(key=lambda item: item[0])
