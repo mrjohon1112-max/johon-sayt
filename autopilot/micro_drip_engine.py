@@ -83,6 +83,8 @@ class MicroDripAntiSpamEngine:
                 conn.execute("ALTER TABLE premium_ripen_ledger ADD COLUMN farm_id TEXT NOT NULL DEFAULT ''")
             if "dropped_qty" not in cols:
                 conn.execute("ALTER TABLE premium_ripen_ledger ADD COLUMN dropped_qty INTEGER NOT NULL DEFAULT 0")
+            if "pool" not in cols:
+                conn.execute("ALTER TABLE premium_ripen_ledger ADD COLUMN pool TEXT NOT NULL DEFAULT 'MAIN'")
 
     def backfill_micro_test_premiums(self) -> int:
         """
@@ -322,14 +324,15 @@ class MicroDripAntiSpamEngine:
         duration_days: int,
         farm_id: str = "",
         sent_ts: Optional[float] = None,
+        pool: str = "MAIN",
     ) -> None:
         """Har bir yuborilgan Premium partiyani 48 soatlik pishish jadvaliga yozadi."""
         now_ts = float(sent_ts) if sent_ts is not None else time.time()
         with self._lock, self._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO premium_ripen_ledger (order_id, farm_id, farm_name, tier, qty, sent_ts, ripen_ts, expires_ts)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO premium_ripen_ledger (order_id, farm_id, farm_name, tier, qty, sent_ts, ripen_ts, expires_ts, pool)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     str(order_id),
@@ -340,6 +343,7 @@ class MicroDripAntiSpamEngine:
                     now_ts,
                     now_ts + 48 * 3600,
                     now_ts + max(1, int(duration_days)) * 86400,
+                    str(pool or "MAIN"),
                 ),
             )
 
@@ -427,6 +431,34 @@ class MicroDripAntiSpamEngine:
                 (now_ts, now_ts + 72 * 3600),
             ).fetchone()["s"])
         return {"ripe_48h_plus": ripe, "ripening_in_progress": ripening, "expiring_72h": exp_72h}
+
+    def get_pool_ripen_stats(self, pool: str) -> Dict[str, int]:
+        """Berilgan pool (masalan MINI_POOL_165K) bo'yicha 48h+ pishgan, 72h+ tasdiqlangan va 72h tugaydigan sonini qaytaradi."""
+        now_ts = time.time()
+        cutoff_72h = now_ts - 72 * 3600
+        with self._lock, self._connect() as conn:
+            ripe = int(conn.execute(
+                "SELECT COALESCE(SUM(MAX(0, qty - dropped_qty)), 0) AS s FROM premium_ripen_ledger WHERE pool = ? AND ripen_ts <= ? AND expires_ts > ?",
+                (pool, now_ts, now_ts),
+            ).fetchone()["s"])
+            confirmed_72h = int(conn.execute(
+                "SELECT COALESCE(SUM(MAX(0, qty - dropped_qty)), 0) AS s FROM premium_ripen_ledger WHERE pool = ? AND sent_ts <= ? AND expires_ts > ?",
+                (pool, cutoff_72h, now_ts),
+            ).fetchone()["s"])
+            ripening = int(conn.execute(
+                "SELECT COALESCE(SUM(MAX(0, qty - dropped_qty)), 0) AS s FROM premium_ripen_ledger WHERE pool = ? AND ripen_ts > ? AND expires_ts > ?",
+                (pool, now_ts, now_ts),
+            ).fetchone()["s"])
+            exp_72h = int(conn.execute(
+                "SELECT COALESCE(SUM(MAX(0, qty - dropped_qty)), 0) AS s FROM premium_ripen_ledger WHERE pool = ? AND expires_ts > ? AND expires_ts <= ?",
+                (pool, now_ts, now_ts + 72 * 3600),
+            ).fetchone()["s"])
+        return {
+            "ripe_48h_plus": ripe,
+            "confirmed_72h_plus": confirmed_72h,
+            "ripening_in_progress": ripening,
+            "expiring_72h": exp_72h,
+        }
 
     def get_active_farm_usage(self, farm_id: str, now_ts: Optional[float] = None) -> int:
         """

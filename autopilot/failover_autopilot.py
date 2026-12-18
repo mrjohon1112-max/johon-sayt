@@ -290,6 +290,8 @@ class FailoverAutopilot16:
                 conn.execute("ALTER TABLE failover_orders ADD COLUMN refill_requested_ts REAL NOT NULL DEFAULT 0.0")
             if "replacement_queued" not in fo_cols:
                 conn.execute("ALTER TABLE failover_orders ADD COLUMN replacement_queued INTEGER NOT NULL DEFAULT 0")
+            if "pool" not in fo_cols:
+                conn.execute("ALTER TABLE failover_orders ADD COLUMN pool TEXT NOT NULL DEFAULT 'MAIN'")
 
     def sync_farm_registry(self, slots: List[Dict[str, Any]]) -> None:
         """farms_active.json dagi ASOSIY (PRIMARY), NITRO ZAXIRA va TEST_ONLY kanallarni autopilot.db ga saqlaydi."""
@@ -650,6 +652,8 @@ class FailoverAutopilot16:
             "",
             "⏱️ Eng yaqin pishadigan partiyalar:",
             *batch_lines,
+            "",
+            self.format_mini_pool_165k_block(bal_info=None),
         ])
 
     def check_orders_retry_and_refill(self, dry_run: bool = False) -> List[str]:
@@ -741,6 +745,17 @@ class FailoverAutopilot16:
 
             # 3. ZERO-WASTE Auto-Refill (HTTP refill so'rovi DB lock tashqarisida!)
             order_drop_pct = (order_drop_cnt / max(1, int(r["quantity"]))) * 100.0
+            row_pool = str(r.get("pool") or "MAIN")
+            if row_pool == "MINI_POOL_165K" and order_drop_cnt >= 10 and order_drop_pct > 5.0:
+                with self._lock, self._connect() as conn:
+                    self._put_farm_on_cooldown(
+                        conn, r["farm_id"], 360,
+                        f"MINI_POOL_165K drop {order_drop_pct:.1f}% > 5% (vaqtincha pauza)",
+                    )
+                alerts.append(
+                    f"⚠️ MINI_POOL_165K DROP > 5%: {r['farm_name']} (ID {r['service_id']}) — "
+                    f"{order_drop_pct:.1f}% ({order_drop_cnt}/{r['quantity']}) -> rotatsiyadan 6 soatga pauza qilindi!"
+                )
             if s.get("refill") and not int(r["refill_requested"]) and (
                 "partial" in low_st
                 or (age_sec >= 12 * 3600 and "completed" in low_st and remains > 0)
@@ -774,7 +789,8 @@ class FailoverAutopilot16:
                     conn.execute("UPDATE failover_orders SET retried = 1 WHERE id = ?", (r["id"],))
                 cands = [x for x in slots if x["tier"] == r["tier"] and x["farm_id"] != r["farm_id"]]
                 lgs, fvs, sp, disp = self._dispatch_with_failover(
-                    None, cands, retry_qty, rem_budget, now_ts, t_str, today, int(r["is_premium"])
+                    None, cands, retry_qty, rem_budget, now_ts, t_str, today, int(r["is_premium"]),
+                    pool=row_pool,
                 )
                 rem_budget = max(0.0, rem_budget - sp)
                 if disp > 0:
@@ -786,7 +802,7 @@ class FailoverAutopilot16:
 
     def _dispatch_with_failover(
         self,
-        conn: sqlite3.Connection,
+        conn: Optional[sqlite3.Connection],
         candidates: List[Dict[str, Any]],
         needed_qty: int,
         remaining_budget: float,
@@ -794,6 +810,7 @@ class FailoverAutopilot16:
         t_str: str,
         today: str,
         is_prem: int,
+        pool: str = "MAIN",
     ) -> tuple[List[str], List[str], float, int]:
         """
         - QAT'IY NARX QULFI (Hard Price Ceiling): 45d/30d/20d <= $1.45/1K, 15d <= $1.10/1K.
@@ -934,15 +951,16 @@ class FailoverAutopilot16:
                         """
                         INSERT INTO failover_orders (
                             date_str, farm_id, farm_name, tier, service_id, order_id,
-                            quantity, is_premium, cost_usd, status, sent_ts, ripen_ts, expires_ts, sent_tashkent
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending', ?, ?, ?, ?)
+                            quantity, is_premium, cost_usd, status, sent_ts, ripen_ts, expires_ts, sent_tashkent, pool
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending', ?, ?, ?, ?, ?)
                         """,
-                        (today, slot["farm_id"], slot["name"], slot["tier"], int(slot["service_id"]), oid, qty, is_prem, est_cost, now_ts, ripen_ts, expires_ts, t_str),
+                        (today, slot["farm_id"], slot["name"], slot["tier"], int(slot["service_id"]), oid, qty, is_prem, est_cost, now_ts, ripen_ts, expires_ts, t_str, str(pool or "MAIN")),
                     )
                 if is_prem:
                     self.drip_engine.record_ripen_batch(
                         order_id=oid, farm_name=slot["name"], tier=slot["tier"],
                         qty=qty, duration_days=dur, farm_id=slot["farm_id"], sent_ts=now_ts,
+                        pool=str(pool or "MAIN"),
                     )
                 spent += est_cost
                 dispatched_total += qty
@@ -1411,6 +1429,186 @@ class FailoverAutopilot16:
             "",
             "💧 KEYINGI TOMCHILAR:",
             *drop_lines,
+            "",
+            self.format_mini_pool_165k_block(bal_info=bal),
+        ])
+
+    # ── MINI_POOL_165K (2026-12-21 dan parallel ishga tushadigan 8 kanal / 6 panel) ──
+    MINI_POOL_NAME = "MINI_POOL_165K"
+    MINI_POOL_TARGET_TOTAL = 165_000
+    MINI_POOL_START_DT = datetime(2026, 12, 21, 0, 0, tzinfo=TASHKENT_TZ)
+    # (domain_key, service_id, panel_label, quota, rate_hint, shared_with_main)
+    MINI_POOL_CHANNELS = [
+        ("nicesmmpanel", 224, "NiceSmmPanel", 20_000, 1.610, False),
+        ("nicesmmpanel", 22161, "NiceSmmPanel", 20_000, 1.610, False),
+        ("caspersmm", 24513, "CasperSmm", 20_000, 1.680, False),
+        ("caspersmm", 24366, "CasperSmm", 15_000, 1.680, False),
+        ("snmspeedpanel", 2096, "SnmSpeedPanel", 30_000, 1.400, False),
+        ("1xpanel", 566, "1xPanel", 20_000, 1.400, True),
+        ("mrsmm", 2654, "MrSmm", 20_000, 1.573, False),
+        ("smmcloud", 9225, "SmmCloud", 20_000, 1.764, False),
+    ]
+
+    def _match_mini_pool_slots(self, slots: List[Dict[str, Any]]) -> List[tuple[Dict[str, Any], tuple[Any, ...]]]:
+        matched: List[tuple[Dict[str, Any], tuple[Any, ...]]] = []
+        for cfg in self.MINI_POOL_CHANNELS:
+            dkey, sid = cfg[0], int(cfg[1])
+            for s in slots:
+                blob = f"{s.get('name', '')} {s.get('api_url', '')}".lower()
+                if dkey in blob and int(s.get("service_id", 0)) == sid:
+                    matched.append((s, cfg))
+                    break
+        return matched
+
+    def get_mini_pool_165k_stats(self, bal_info: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        now_ts = time.time()
+        now_dt = datetime.now(TASHKENT_TZ)
+        is_active = now_dt >= self.MINI_POOL_START_DT
+        slots = self._load_slots()
+        matched = self._match_mini_pool_slots(slots)
+
+        with self._lock, self._connect() as conn:
+            tot_row = conn.execute(
+                """
+                SELECT COALESCE(SUM(quantity), 0) AS sent, COALESCE(SUM(cost_usd), 0.0) AS cost
+                FROM failover_orders
+                WHERE pool = ? AND status NOT IN ('Canceled', 'Refunded')
+                """,
+                (self.MINI_POOL_NAME,),
+            ).fetchone()
+            sent_pool = int(tot_row["sent"]) if tot_row else 0
+            cost_pool = float(tot_row["cost"]) if tot_row else 0.0
+
+            # Shared channel (1xPanel #566) MAIN usage so we never double-count its 20K link cap
+            shared_main_used = 0
+            paused_channels: List[str] = []
+            panel_balances: Dict[str, Optional[float]] = {}
+
+            bal_lookup: Dict[str, float] = {}
+            if bal_info:
+                for r in bal_info.get("results", []):
+                    if r.get("ok") and r.get("usd") is not None:
+                        blob = f"{r.get('name', '')} {r.get('url', '')}".lower()
+                        for dkey in ("nicesmmpanel", "caspersmm", "snmspeedpanel", "1xpanel", "mrsmm", "smmcloud"):
+                            if dkey in blob:
+                                bal_lookup[dkey] = float(r["usd"])
+
+            for s, cfg in matched:
+                dkey, sid, plabel, quota, rate_hint, shared = cfg
+                if shared:
+                    shared_main_used += int(conn.execute(
+                        """
+                        SELECT COALESCE(SUM(quantity), 0) AS q
+                        FROM failover_orders
+                        WHERE farm_id = ? AND pool != ? AND expires_ts > ? AND status NOT IN ('Canceled', 'Refunded')
+                        """,
+                        (s["farm_id"], self.MINI_POOL_NAME, now_ts),
+                    ).fetchone()["q"])
+                cd = conn.execute(
+                    "SELECT cooldown_until_ts, reason FROM farm_cooldowns WHERE farm_id = ?",
+                    (s["farm_id"],),
+                ).fetchone()
+                if cd and float(cd["cooldown_until_ts"]) > now_ts:
+                    paused_channels.append(f"{plabel} #{sid} ({cd['reason']})")
+                if plabel not in panel_balances:
+                    if dkey in bal_lookup:
+                        panel_balances[plabel] = bal_lookup[dkey]
+                    else:
+                        pkey = str(s.get("parent_farm") or s["farm_id"].split("_")[0])
+                        brow = conn.execute(
+                            "SELECT last_balance_usd FROM balance_alert_log WHERE farm_key = ?",
+                            (pkey,),
+                        ).fetchone()
+                        panel_balances[plabel] = (
+                            float(brow["last_balance_usd"]) if brow is not None
+                            else (float(s["balance_usd"]) if s.get("balance_usd") is not None else None)
+                        )
+
+        ripen = self.drip_engine.get_pool_ripen_stats(self.MINI_POOL_NAME)
+        effective_target = max(0, self.MINI_POOL_TARGET_TOTAL - min(20_000, shared_main_used))
+        remaining = max(0, effective_target - sent_pool)
+        avg_rate = (cost_pool / (sent_pool / 1000.0)) if sent_pool > 0 else 1.58
+
+        return {
+            "is_active": is_active,
+            "start_str": "2026-12-21 00:00 (Toshkent)",
+            "sent": sent_pool,
+            "remaining": remaining,
+            "target": self.MINI_POOL_TARGET_TOTAL,
+            "shared_main_used": shared_main_used,
+            "cost_usd": cost_pool,
+            "avg_rate_1k": avg_rate,
+            "ripe_48h_plus": ripen["ripe_48h_plus"],
+            "confirmed_72h_plus": ripen["confirmed_72h_plus"],
+            "ripening_in_progress": ripen["ripening_in_progress"],
+            "expiring_72h": ripen["expiring_72h"],
+            "panel_balances": panel_balances,
+            "paused_channels": paused_channels,
+        }
+
+    def format_mini_pool_165k_block(self, bal_info: Optional[Dict[str, Any]] = None) -> str:
+        st = self.get_mini_pool_165k_stats(bal_info=bal_info)
+        status_txt = "🟢 FAOL (parallel 48h/72h konveyer)" if st["is_active"] else f"⏳ KUTMOQDA (start: {st['start_str']})"
+        bal_parts = [
+            f"{p}: ${v:.2f}" if v is not None else f"{p}: N/A"
+            for p, v in st["panel_balances"].items()
+        ]
+        shared_note = f" | 1xPanel #566 asosiy kvota: {st['shared_main_used']:,}" if st["shared_main_used"] > 0 else ""
+        lines = [
+            f"🧩 MINI_POOL_165K (8 kanal / 6 panel -> 665K maqsad) — {status_txt}",
+            f"• Yuborildi: {st['sent']:,} / {st['target']:,} | Qoldi: {st['remaining']:,}{shared_note}",
+            f"• 48h+ pishgan: {st['ripe_48h_plus']:,} | 72h+ tasdiqlangan: {st['confirmed_72h_plus']:,} | ⏳ Pishmoqda: {st['ripening_in_progress']:,}",
+            f"• O'rtacha narx: ${st['avg_rate_1k']:.3f}/1K (sarf: ${st['cost_usd']:.2f})",
+            f"• Panel balanslari: {', '.join(bal_parts) if bal_parts else 'skanerlanmoqda'}",
+        ]
+        if st["paused_channels"]:
+            lines.append(f"• ⚠️ Pauzada: {', '.join(st['paused_channels'][:4])}")
+        return "\n".join(lines)
+
+    def process_mini_pool_165k_tick(self, dry_run: bool = False, chunk_qty: int = 500) -> Optional[str]:
+        """
+        2026-12-21 00:00 (Toshkent) dan boshlab MINI_POOL_165K (8 kanal / 6 panel) bo'yicha
+        parallel micro-drip yuboradi. $0.00 balansli kanallar avtomatik skip qilinadi;
+        1xPanel #566 uchun asosiy rotatsiya bilan umumiy 20,000 limit ikki marta hisoblanmaydi.
+        """
+        if dry_run:
+            return None
+        if datetime.now(TASHKENT_TZ) < self.MINI_POOL_START_DT:
+            return None
+        with self._lock, self._connect() as conn:
+            st = dict(conn.execute("SELECT paused FROM autopilot_state WHERE id = 1").fetchone())
+            if bool(st.get("paused", 0)):
+                return None
+            pool_sent = int(conn.execute(
+                "SELECT COALESCE(SUM(quantity), 0) AS s FROM failover_orders WHERE pool = ? AND status NOT IN ('Canceled', 'Refunded')",
+                (self.MINI_POOL_NAME,),
+            ).fetchone()["s"])
+        if pool_sent >= self.MINI_POOL_TARGET_TOTAL:
+            return None
+
+        slots = self._load_slots()
+        matched = self._match_mini_pool_slots(slots)
+        if not matched:
+            return None
+
+        now_ts = time.time()
+        t_str = now_tashkent()
+        today = today_str()
+        candidates = [s for s, _ in matched]
+        qty_to_send = min(int(chunk_qty), self.MINI_POOL_TARGET_TOTAL - pool_sent)
+        if qty_to_send < 50:
+            return None
+
+        lgs, fvs, sp, disp = self._dispatch_with_failover(
+            None, candidates, qty_to_send, 20.0, now_ts, t_str, today, 1,
+            pool=self.MINI_POOL_NAME,
+        )
+        if not lgs:
+            return None
+        return "\n".join([
+            f"🧩 MINI_POOL_165K TOMCHI ({t_str})",
+            *lgs,
+            f"• Sarf: ${sp:.3f} | Pool jami: {pool_sent + disp:,} / {self.MINI_POOL_TARGET_TOTAL:,}",
         ])
 
     def handle_command(self, text: str, dry_run: bool = False) -> Optional[str]:
@@ -1458,6 +1656,7 @@ class FailoverAutopilot16:
         last_hour_key = ""
         last_retry_ts = 0.0
         last_bal_ts = 0.0
+        last_mini_pool_ts = 0.0
         while True:
             now_ts = time.time()
             h_key = current_hour_key_tashkent()
@@ -1470,6 +1669,12 @@ class FailoverAutopilot16:
                 drop_msg = self.process_due_drops(dry_run=False)
                 if drop_msg:
                     self.tg.send(drop_msg)
+
+                if (now_ts - last_mini_pool_ts) >= 720:
+                    mp_msg = self.process_mini_pool_165k_tick(dry_run=False, chunk_qty=500)
+                    if mp_msg:
+                        self.tg.send(mp_msg)
+                    last_mini_pool_ts = now_ts
 
                 if (now_ts - last_retry_ts) >= 300:
                     retry_alerts = self.check_orders_retry_and_refill(dry_run=False)
