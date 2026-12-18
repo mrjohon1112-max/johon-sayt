@@ -1172,12 +1172,18 @@ class FailoverAutopilot16:
         # Kunlik byudjetning 90%+ qismi faqat 30d Premium (Refill) uchun qulflanadi (365d baza + views <= 10%)
         max_non_prem_daily = eff_budget * 0.10
         rem_non_prem_budget = max(0.0, max_non_prem_daily - spent_non_prem_today)
+        flow_st = self.get_safe_daily_member_flow_status()
+        rem_safe_members = int(flow_st["remaining_safe"])
 
         for drop in due:
             tg_name = drop["tier_group"]
             qty = int(drop["qty"])
             if qty <= 0 or (rem_budget - spent) <= 0.05:
                 continue
+            if tg_name in ("prem", "base_365d"):
+                if rem_safe_members < 10:
+                    continue
+                qty = min(qty, rem_safe_members)
             if tg_name == "prem":
                 # Asosiy fokus: faqat 30d (va <=$2.00 bo'lsa 45d) Refill Premium
                 cands = [s for s in slots if s["tier"] in ("30d", "45d") and s.get("refill")]
@@ -1198,12 +1204,14 @@ class FailoverAutopilot16:
 
             if drop_budget <= 0.02:
                 continue
-            lgs, fvs, sp, _ = self._dispatch_with_failover(
+            lgs, fvs, sp, disp_qty = self._dispatch_with_failover(
                 None, cands, qty, drop_budget, now_ts, t_str, today, is_p
             )
             all_logs.extend(lgs)
             all_failovers.extend(fvs)
             spent += sp
+            if tg_name in ("prem", "base_365d") and disp_qty > 0:
+                rem_safe_members = max(0, rem_safe_members - disp_qty)
             if is_p == 0:
                 rem_non_prem_budget = max(0.0, rem_non_prem_budget - sp)
 
@@ -1401,6 +1409,12 @@ class FailoverAutopilot16:
 
         p5_bal_str = self.get_primary_5_balances_str(bal)
         eff_budget, budget_label = self.get_effective_daily_budget(int(st.get("target_prem_total", 500_000)))
+        flow_st = self.get_safe_daily_member_flow_status()
+        flow_status_tag = (
+            f"🟢 Zaxira: {flow_st['remaining_safe']:,} ta qoldi"
+            if flow_st["remaining_safe"] > 0
+            else "⏸️ LIMITGA YETDI (kutish rejimi)"
+        )
         drop_lines = [f"• +{u['in_minutes']:04.1f} daq -> {u['tier_group']}: {u['qty']:,} ta" for u in upcoming] or ["• Navbat bo'sh"]
         leave_stats = self.get_hourly_leave_and_drop_stats(3600)
         high_drop_lines = [
@@ -1417,6 +1431,10 @@ class FailoverAutopilot16:
             f"• 📉 Oxirgi soat chiqib ketdi: {leave_stats['left_total']:,} ta (Premium: {leave_stats['left_premium']:,} ta)",
             *high_drop_lines,
             f"• Byudjet [{budget_label}]: ${spent_today:.2f} / ${eff_budget:.2f} | Raqib: {comp_boost:.2f}x ({comp_who})",
+            "",
+            f"🚦 XAVFSIZ KUNLIK OQIM ({flow_st['band_label']} | A'zolar: {flow_st['members']:,}):",
+            f"• Bugun: {flow_st['sent_total_today']:,} / {flow_st['safe_daily_cap']:,} ta (Ramp-1: {flow_st['sent_main_today']:,} + MINI_POOL: {flow_st['sent_mini_today']:,})",
+            f"• Holat: {flow_status_tag}",
             "",
             "🧬 PREMIUM PISHISH (/48h batafsil):",
             f"• ✅ Pishgan (48h+): {ripen['ripe_48h_plus']:,} | ⏳ Pishmoqda: {ripen['ripening_in_progress']:,} | ♻️ 72h: {ripen['expiring_72h']:,}",
@@ -1565,11 +1583,72 @@ class FailoverAutopilot16:
             lines.append(f"• ⚠️ Pauzada: {', '.join(st['paused_channels'][:4])}")
         return "\n".join(lines)
 
-    def process_mini_pool_165k_tick(self, dry_run: bool = False, chunk_qty: int = 500) -> Optional[str]:
+    # ── XAVFSIZ KUNLIK OQIM NAZORATI (Ramp-1 + MINI_POOL_165K birgalikda) ──
+    @staticmethod
+    def compute_safe_daily_member_cap(members: int) -> tuple[int, str]:
+        """
+        Guruhning joriy a'zolar soniga qarab kunlik xavfsiz o'sish chegarasi:
+        - <45K / 45K–70K a'zo: 25,000 – 35,000 / kun
+        - 70K–150K a'zo: 40,000 – 55,000 / kun
+        - 150K+ a'zo: 60,000 – 80,000 / kun
+        """
+        m = max(0, int(members))
+        if m < 45_000:
+            return 25_000, "<45K -> 25K/kun"
+        if m < 70_000:
+            ratio = (m - 45_000) / 25_000.0
+            cap = int(round((25_000 + ratio * 10_000) / 500.0) * 500)
+            return max(25_000, min(35_000, cap)), "45K–70K -> 25K–35K/kun"
+        if m < 150_000:
+            ratio = (m - 70_000) / 80_000.0
+            cap = int(round((40_000 + ratio * 15_000) / 500.0) * 500)
+            return max(40_000, min(55_000, cap)), "70K–150K -> 40K–55K/kun"
+        ratio = min(1.0, (m - 150_000) / 150_000.0)
+        cap = int(round((60_000 + ratio * 20_000) / 500.0) * 500)
+        return max(60_000, min(80_000, cap)), "150K+ -> 60K–80K/kun"
+
+    def get_safe_daily_member_flow_status(self) -> Dict[str, Any]:
+        today = today_str()
+        member_tiers = tuple(MEMBER_TIERS)
+        placeholders = ",".join("?" for _ in member_tiers)
+        with self._lock, self._connect() as conn:
+            st_row = conn.execute("SELECT last_member_count FROM autopilot_state WHERE id = 1").fetchone()
+            members = int(st_row["last_member_count"]) if (st_row and st_row["last_member_count"]) else 0
+            sent_main = int(conn.execute(
+                f"""
+                SELECT COALESCE(SUM(quantity), 0) AS s FROM failover_orders
+                WHERE date_str = ? AND tier IN ({placeholders}) AND COALESCE(pool, 'MAIN') != ?
+                  AND status NOT IN ('Canceled', 'Refunded')
+                """,
+                (today, *member_tiers, self.MINI_POOL_NAME),
+            ).fetchone()["s"])
+            sent_mini = int(conn.execute(
+                f"""
+                SELECT COALESCE(SUM(quantity), 0) AS s FROM failover_orders
+                WHERE date_str = ? AND tier IN ({placeholders}) AND pool = ?
+                  AND status NOT IN ('Canceled', 'Refunded')
+                """,
+                (today, *member_tiers, self.MINI_POOL_NAME),
+            ).fetchone()["s"])
+
+        safe_cap, band_label = self.compute_safe_daily_member_cap(members)
+        sent_total = sent_main + sent_mini
+        remaining_safe = max(0, safe_cap - sent_total)
+        return {
+            "members": members,
+            "safe_daily_cap": safe_cap,
+            "band_label": band_label,
+            "sent_main_today": sent_main,
+            "sent_mini_today": sent_mini,
+            "sent_total_today": sent_total,
+            "remaining_safe": remaining_safe,
+        }
+
+    def process_mini_pool_165k_tick(self, dry_run: bool = False, chunk_qty: Optional[int] = None) -> Optional[str]:
         """
         2026-12-21 00:00 (Toshkent) dan boshlab MINI_POOL_165K (8 kanal / 6 panel) bo'yicha
-        parallel micro-drip yuboradi. $0.00 balansli kanallar avtomatik skip qilinadi;
-        1xPanel #566 uchun asosiy rotatsiya bilan umumiy 20,000 limit ikki marta hisoblanmaydi.
+        xavfsiz parallel micro-drip (har 12 daqiqada 200-250 ta, ~24K-30K/kun) yuboradi.
+        Ramp-1 + MINI_POOL_165K kunlik umumiy limiti to'lsa, avtomatik kutish rejimiga o'tadi.
         """
         if dry_run:
             return None
@@ -1586,6 +1665,11 @@ class FailoverAutopilot16:
         if pool_sent >= self.MINI_POOL_TARGET_TOTAL:
             return None
 
+        flow_st = self.get_safe_daily_member_flow_status()
+        rem_safe = int(flow_st["remaining_safe"])
+        if rem_safe < 50:
+            return None
+
         slots = self._load_slots()
         matched = self._match_mini_pool_slots(slots)
         if not matched:
@@ -1595,7 +1679,8 @@ class FailoverAutopilot16:
         t_str = now_tashkent()
         today = today_str()
         candidates = [s for s, _ in matched]
-        qty_to_send = min(int(chunk_qty), self.MINI_POOL_TARGET_TOTAL - pool_sent)
+        target_chunk = int(chunk_qty) if chunk_qty is not None else random.randint(200, 250)
+        qty_to_send = min(target_chunk, self.MINI_POOL_TARGET_TOTAL - pool_sent, rem_safe)
         if qty_to_send < 50:
             return None
 
@@ -1608,7 +1693,7 @@ class FailoverAutopilot16:
         return "\n".join([
             f"🧩 MINI_POOL_165K TOMCHI ({t_str})",
             *lgs,
-            f"• Sarf: ${sp:.3f} | Pool jami: {pool_sent + disp:,} / {self.MINI_POOL_TARGET_TOTAL:,}",
+            f"• Sarf: ${sp:.3f} | Pool jami: {pool_sent + disp:,} / {self.MINI_POOL_TARGET_TOTAL:,} | Kunlik xavfsiz qoldiq: {max(0, rem_safe - disp):,}",
         ])
 
     def handle_command(self, text: str, dry_run: bool = False) -> Optional[str]:
@@ -1671,7 +1756,7 @@ class FailoverAutopilot16:
                     self.tg.send(drop_msg)
 
                 if (now_ts - last_mini_pool_ts) >= 720:
-                    mp_msg = self.process_mini_pool_165k_tick(dry_run=False, chunk_qty=500)
+                    mp_msg = self.process_mini_pool_165k_tick(dry_run=False)
                     if mp_msg:
                         self.tg.send(mp_msg)
                     last_mini_pool_ts = now_ts
