@@ -1612,8 +1612,8 @@ class FailoverAutopilot16:
         member_tiers = tuple(MEMBER_TIERS)
         placeholders = ",".join("?" for _ in member_tiers)
         with self._lock, self._connect() as conn:
-            st_row = conn.execute("SELECT last_member_count FROM autopilot_state WHERE id = 1").fetchone()
-            members = int(st_row["last_member_count"]) if (st_row and st_row["last_member_count"]) else 0
+            st_row = conn.execute("SELECT last_members FROM autopilot_state WHERE id = 1").fetchone()
+            members = int(st_row["last_members"]) if (st_row and st_row["last_members"]) else 0
             sent_main = int(conn.execute(
                 f"""
                 SELECT COALESCE(SUM(quantity), 0) AS s FROM failover_orders
