@@ -97,7 +97,6 @@ PINNED_NITRO_30D: Dict[str, List[int]] = {
 PINNED_TEST_ONLY_30D: Dict[str, List[int]] = {
     "headsmm": [6796, 6798, 6809],
     "smmdevil": [744],
-    "snakerspanel": [7472, 7440, 7441, 7477, 7442],
 }
 
 # Butunlay bloklangan ID'lar (na asosiy, na nitro, na test)
@@ -452,7 +451,7 @@ def scan_single_farm(farm: Dict[str, str]) -> Dict[str, Any]:
             continue
 
         # smmdevil.com balansi FAQAT ID 744 (Premium) ga sarflansin — views/base_365d/boshqa tierlarni bloklaymiz!
-        if "smmdevil" in domain_blob or "snakerspanel" in domain_blob:
+        if "smmdevil" in domain_blob:
             blocked_expensive += 1
             continue
 
