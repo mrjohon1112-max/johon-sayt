@@ -9,6 +9,7 @@ from pathlib import Path
 from anti_raid_cleaner import AntiRaidCleaner
 from deep_audit import run_and_send_deep_audit
 from farm_scanner import default_farms_json_path, scan_all_16_farms
+from smmdevil_744_drip import start_smmdevil_744_drip
 from failover_autopilot import (
     FailoverAutopilot16,
     SmmFailoverClient,
@@ -293,6 +294,7 @@ def main() -> None:
             except Exception as exc:
                 print(f"[anti_raid] tick xato: {exc}", flush=True)
     threading.Thread(target=_cleaner_ticker, daemon=True).start()
+    start_smmdevil_744_drip(db_path=db_path, target_link=target_link, tg=tg, chunk_qty=750)
     bot.run_forever()
 
 
