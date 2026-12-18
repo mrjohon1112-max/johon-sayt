@@ -56,7 +56,7 @@ RAW_16_FARMS = load_configured_farms()
 # 4. MrSmm (ID 2654, $1.573, Max 20K)
 # 5. NiceSmmPanel (ID 224 / 22161, $1.61, Max 20K)
 # 6. N1Panel (ID 3662, $1.87, Max 100K)
-PRIMARY_5_FARM_KEYS = ("lordofpanels", "1xpanel", "snmspeedpanel", "mrsmm", "nicesmmpanel", "n1panel", "smmcloud", "caspersmm")
+PRIMARY_5_FARM_KEYS = ("lordofpanels", "1xpanel", "snmspeedpanel", "mrsmm", "nicesmmpanel", "n1panel", "smmcloud", "caspersmm", "igprovider")
 
 # Aniq pin qilingan ASOSIY 30d Premium ID'lar (domain substring -> [service_ids])
 PINNED_PRIMARY_30D: Dict[str, List[int]] = {
@@ -64,6 +64,7 @@ PINNED_PRIMARY_30D: Dict[str, List[int]] = {
     "smmcloud": [8809, 9225],
     "1xpanel": [566, 750],
     "snmspeedpanel": [2096],
+    "igprovider": [2950, 5125],
     "mrsmm": [2654],
     "nicesmmpanel": [224, 22161],
     "caspersmm": [24366, 24513],
@@ -76,9 +77,11 @@ PINNED_NITRO_30D: Dict[str, List[int]] = {
     "bayievi": [4003],
     "smmserver": [3470],
     "smmtgpro": [],
+    "igprovider": [5128],
     "smmslate": [1560],
     "prosmm": [],
     "morethanpanel": [],
+    "smmpanelone": [10755, 22055],
     "spiderpanel": [],
     "smmengineer": [24962],
     "headsmm": [6810],
@@ -109,7 +112,7 @@ def _farm_domain_key(farm_name: str, api_url: str = "") -> str:
 
 def is_primary_5_farm(farm_name: str, api_url: str = "") -> bool:
     blob = _farm_domain_key(farm_name, api_url)
-    for k in ("thelordofthepanels", "lordofpanels", "1xpanel", "snmspeedpanel", "mrsmm", "nicesmmpanel", "n1panel", "smmcloud", "caspersmm"):
+    for k in ("thelordofthepanels", "lordofpanels", "1xpanel", "snmspeedpanel", "mrsmm", "nicesmmpanel", "n1panel", "smmcloud", "caspersmm", "igprovider"):
         if k in blob:
             return True
     return False
