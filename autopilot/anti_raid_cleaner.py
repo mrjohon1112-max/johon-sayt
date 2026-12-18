@@ -4,6 +4,7 @@ import sqlite3
 import threading
 import time
 from collections import deque
+from db_utils import DB_WRITE_LOCK, connect_sqlite
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Deque, Dict, List, Optional, Set
@@ -52,7 +53,7 @@ class AntiRaidCleaner:
         self.tg = tg
         self.drip_engine = drip_engine or MicroDripAntiSpamEngine(self.db_path)
         self.shield = shield or ShieldRadar()
-        self._lock = threading.RLock()
+        self._lock = DB_WRITE_LOCK
         self._recent_joins: Deque[float] = deque()
         self.raid_until_ts: float = 0.0
         self.banned_count: int = 0
@@ -65,11 +66,7 @@ class AntiRaidCleaner:
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, timeout=30.0, check_same_thread=False)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout=30000")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        return conn
+        return connect_sqlite(self.db_path)
 
     def _init_db(self) -> None:
         with self._lock, self._connect() as conn:

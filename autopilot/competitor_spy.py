@@ -1,5 +1,6 @@
 import sqlite3
 import time
+from db_utils import DB_WRITE_LOCK, connect_sqlite
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -30,17 +31,14 @@ class CompetitorSpy:
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = DB_WRITE_LOCK
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, timeout=30.0, check_same_thread=False)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout=30000")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        return conn
+        return connect_sqlite(self.db_path)
 
     def _init_db(self) -> None:
-        with self._connect() as conn:
+        with self._lock, self._connect() as conn:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute(
                 """
@@ -63,7 +61,7 @@ class CompetitorSpy:
         now_ts = time.time()
         now_s = _now_str()
 
-        with self._connect() as conn:
+        with self._lock, self._connect() as conn:
             old = conn.execute("SELECT * FROM competitors WHERE tag = ?", (tag_clean,)).fetchone()
             prev_user = old["username"] if old else ""
             prev_growth = int(old["daily_growth"]) if old else 0
@@ -99,14 +97,14 @@ class CompetitorSpy:
         }
 
     def list_all(self) -> List[Dict[str, Any]]:
-        with self._connect() as conn:
+        with self._lock, self._connect() as conn:
             rows = conn.execute("SELECT * FROM competitors ORDER BY members DESC").fetchall()
             return [dict(r) for r in rows]
 
     def get_competitor_boost(self) -> tuple[float, str]:
         """Oxirgi 48 soat ichida raqib tezligi oshgan bo'lsa 1.35x qaytaradi."""
         cutoff = time.time() - 48 * 3600
-        with self._connect() as conn:
+        with self._lock, self._connect() as conn:
             rows = conn.execute(
                 "SELECT * FROM competitors WHERE updated_ts >= ? ORDER BY daily_growth DESC",
                 (cutoff,),

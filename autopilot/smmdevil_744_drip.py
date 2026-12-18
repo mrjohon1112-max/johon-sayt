@@ -3,6 +3,7 @@ import os
 import sqlite3
 import threading
 import time
+from db_utils import DB_WRITE_LOCK, connect_sqlite
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -56,17 +57,14 @@ class SmmDevil744DripRunner:
         self.tg = tg
         self.chunk_qty = max(500, min(1000, int(chunk_qty)))
         self.api_url, self.api_key = _find_smmdevil_creds()
+        self._lock = DB_WRITE_LOCK
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, timeout=30.0, check_same_thread=False)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout=30000")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        return conn
+        return connect_sqlite(self.db_path)
 
     def _init_db(self) -> None:
-        with self._connect() as conn:
+        with self._lock, self._connect() as conn:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS smmdevil_744_chunks (
@@ -108,7 +106,7 @@ class SmmDevil744DripRunner:
 
     def _poll_active_chunks(self) -> bool:
         """Faol porsiyalar statusini yangilaydi. Agar hali faol porsiya bo'lsa True qaytaradi."""
-        with self._connect() as conn:
+        with self._lock, self._connect() as conn:
             active = conn.execute(
                 "SELECT * FROM smmdevil_744_chunks WHERE status IN ('Pending', 'In progress', 'Processing') ORDER BY id ASC"
             ).fetchall()
@@ -136,7 +134,7 @@ class SmmDevil744DripRunner:
             is_terminal = new_status.lower() in ("completed", "partial", "canceled", "cancelled", "refunded")
             comp_ts = time.time() if (is_terminal and float(row["completed_ts"] or 0) == 0.0) else float(row["completed_ts"] or 0.0)
 
-            with self._connect() as conn:
+            with self._lock, self._connect() as conn:
                 conn.execute(
                     """
                     UPDATE smmdevil_744_chunks
@@ -168,7 +166,7 @@ class SmmDevil744DripRunner:
     def _check_24h_summary(self) -> None:
         """24 soat o'tgan yakunlangan porsiyalar bo'yicha 24h nazorat hisoboti yuboradi."""
         cutoff = time.time() - 24 * 3600
-        with self._connect() as conn:
+        with self._lock, self._connect() as conn:
             due = conn.execute(
                 """
                 SELECT * FROM smmdevil_744_chunks
@@ -219,7 +217,7 @@ class SmmDevil744DripRunner:
         # Nechta ID 744 sotib olish mumkin (0.5% zaxira bilan)
         max_affordable = int((bal * 0.995) / SMMDEVIL_RATE_PER_1K * 1000)
         if max_affordable < 100:
-            with self._connect() as conn:
+            with self._lock, self._connect() as conn:
                 row = conn.execute("SELECT done_notified FROM smmdevil_744_meta WHERE id = 1").fetchone()
                 if row and int(row["done_notified"]) == 0:
                     tot = conn.execute(
@@ -258,7 +256,7 @@ class SmmDevil744DripRunner:
             est_cost = round((qty / 1000.0) * SMMDEVIL_RATE_PER_1K, 4)
             now_ts = time.time()
             now_str = _now_tashkent()
-            with self._connect() as conn:
+            with self._lock, self._connect() as conn:
                 cur = conn.execute(
                     """
                     INSERT INTO smmdevil_744_chunks

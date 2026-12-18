@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from competitor_spy import CompetitorSpy
+from db_utils import DB_WRITE_LOCK, connect_sqlite
 from farm_scanner import (
     MAX_RATES_1K,
     MEMBER_TIERS,
@@ -168,15 +169,11 @@ class FailoverAutopilot16:
         self.comp_spy = CompetitorSpy(self.db_path)
         self.drip_engine = MicroDripAntiSpamEngine(self.db_path)
         self.drip_engine.backfill_micro_test_premiums()
-        self._lock = threading.RLock()
+        self._lock = DB_WRITE_LOCK
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, timeout=30.0, check_same_thread=False)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout=30000")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        return conn
+        return connect_sqlite(self.db_path)
 
     def _init_db(self) -> None:
         with self._lock, self._connect() as conn:
@@ -672,42 +669,50 @@ class FailoverAutopilot16:
         alerts: List[str] = []
 
         with self._lock, self._connect() as conn:
-            rows = conn.execute(
+            rows = [dict(r) for r in conn.execute(
                 """
                 SELECT * FROM failover_orders
                 WHERE (status NOT IN ('Completed', 'Canceled', 'Refunded') OR (is_premium = 1 AND refill_requested = 0 AND sent_ts >= ?))
                 ORDER BY id DESC LIMIT 30
                 """,
                 (now_ts - 24 * 3600,),
-            ).fetchall()
+            ).fetchall()]
 
             spent_today = float(conn.execute(
                 "SELECT COALESCE(SUM(cost_usd), 0.0) AS s FROM failover_orders WHERE date_str = ?",
                 (today,),
             ).fetchone()["s"])
-            eff_budget, _ = self.get_effective_daily_budget()
-            rem_budget = max(0.0, eff_budget - spent_today)
 
-            for r in rows:
-                s = slot_map.get(r["farm_id"])
-                if not s:
-                    continue
-                client = SmmFailoverClient(s["api_url"], s["api_key"])
-                res = client.status(r["order_id"])
-                if "status" not in res:
-                    continue
+        eff_budget, _ = self.get_effective_daily_budget()
+        rem_budget = max(0.0, eff_budget - spent_today)
 
-                new_st = str(res["status"])
-                remains = int(float(res.get("remains") or 0))
-                age_sec = now_ts - float(r["sent_ts"])
-                low_st = new_st.lower()
+        for r in rows:
+            s = slot_map.get(r["farm_id"])
+            if not s:
+                continue
+            client = SmmFailoverClient(s["api_url"], s["api_key"])
+            # HTTP so'rov SQLite tranzaksiya va lock TASHQARISIDA bajariladi!
+            res = client.status(r["order_id"])
+            if "status" not in res:
+                continue
+
+            new_st = str(res["status"])
+            remains = int(float(res.get("remains") or 0))
+            age_sec = now_ts - float(r["sent_ts"])
+            low_st = new_st.lower()
+
+            retry_qty = 0
+            is_failed_st = any(k in low_st for k in ("cancel", "partial", "fail", "error"))
+            is_stalled_pending = ("pending" in low_st) and (age_sec >= self.PENDING_STALL_TIMEOUT_SEC)
+
+            # 1-2. Qisqa DB yozish (status + blacklist/cooldown), cancel API lock tashqarisida
+            do_cancel_api = is_stalled_pending and not int(r["retried"]) and bool(s.get("cancel"))
+            if do_cancel_api:
+                client.cancel(r["order_id"])
+
+            with self._lock, self._connect() as conn:
                 conn.execute("UPDATE failover_orders SET status = ? WHERE id = ?", (new_st, r["id"]))
 
-                retry_qty = 0
-                is_failed_st = any(k in low_st for k in ("cancel", "partial", "fail", "error"))
-                is_stalled_pending = ("pending" in low_st) and (age_sec >= self.PENDING_STALL_TIMEOUT_SEC)
-
-                # 1. Large-Group Canary Check: Canceled/Partial -> BLACKLIST_LARGE_GROUP + Retry
                 if is_failed_st and not int(r["retried"]):
                     if age_sec >= self.CANARY_CHECK_MIN_AGE_SEC or "cancel" in low_st or "partial" in low_st:
                         self._blacklist_large_group(
@@ -718,16 +723,12 @@ class FailoverAutopilot16:
                     self._put_farm_on_cooldown(conn, r["farm_id"], 180, f"Buyurtma #{r['order_id']} -> {new_st}")
                     retry_qty = remains if ("partial" in low_st and remains > 0) else int(r["quantity"])
 
-                # 2. 20 daqiqada boshlanmagan Pending -> cancel API + qayta urish
                 elif is_stalled_pending and not int(r["retried"]):
-                    if s.get("cancel"):
-                        client.cancel(r["order_id"])
                     self._put_farm_on_cooldown(conn, r["farm_id"], 120, f"20 daq Pending #{r['order_id']}")
                     conn.execute("UPDATE failover_orders SET status = 'Canceled' WHERE id = ?", (r["id"],))
                     retry_qty = int(r["quantity"])
                     alerts.append(f"⏱️ {r['farm_name']} #{r['order_id']} 20 daq Pendingda qoldi -> bekor qilindi va zaxiradan qayta urilmoqda!")
 
-                # 3. ZERO-WASTE Auto-Refill: drop aniqlanganda AVVAL bepul panel Refill yuboriladi!
                 order_drop_cnt = 0
                 has_ml = conn.execute(
                     "SELECT name FROM sqlite_master WHERE type='table' AND name='member_leaves'"
@@ -737,44 +738,49 @@ class FailoverAutopilot16:
                         "SELECT COUNT(*) AS c FROM member_leaves WHERE attributed_order_id = ? OR (attributed_farm_id = ? AND left_ts >= ?)",
                         (str(r["order_id"]), str(r["farm_id"]), float(r["sent_ts"])),
                     ).fetchone()["c"])
-                order_drop_pct = (order_drop_cnt / max(1, int(r["quantity"]))) * 100.0
-                if s.get("refill") and not int(r["refill_requested"]) and (
-                    "partial" in low_st
-                    or (age_sec >= 12 * 3600 and "completed" in low_st and remains > 0)
-                    or (order_drop_cnt > 0 and age_sec >= 1800)
-                ):
-                    ref_res = client.refill(r["order_id"])
+
+            # 3. ZERO-WASTE Auto-Refill (HTTP refill so'rovi DB lock tashqarisida!)
+            order_drop_pct = (order_drop_cnt / max(1, int(r["quantity"]))) * 100.0
+            if s.get("refill") and not int(r["refill_requested"]) and (
+                "partial" in low_st
+                or (age_sec >= 12 * 3600 and "completed" in low_st and remains > 0)
+                or (order_drop_cnt > 0 and age_sec >= 1800)
+            ):
+                ref_res = client.refill(r["order_id"])
+                with self._lock, self._connect() as conn:
                     conn.execute(
                         "UPDATE failover_orders SET refill_requested = 1, refill_requested_ts = ? WHERE id = ?",
                         (now_ts, r["id"]),
                     )
-                    if "refill" in ref_res:
-                        alerts.append(f"♻️ Bepul Refill yuborildi ({order_drop_cnt} drop / {order_drop_pct:.1f}%): {r['farm_name']} #{r['order_id']} -> Refill #{ref_res['refill']}")
+                if "refill" in ref_res:
+                    alerts.append(f"♻️ Bepul Refill yuborildi ({order_drop_cnt} drop / {order_drop_pct:.1f}%): {r['farm_name']} #{r['order_id']} -> Refill #{ref_res['refill']}")
 
-                # 3b. ZERO-WASTE Almashtirish: FAQAT Refill 24 soatda bermasa YOKI 30d tugashiga <= 72h qolsa yangi tomchi!
-                ref_ts = float(r["refill_requested_ts"] or 0.0) if "refill_requested_ts" in r.keys() else 0.0
-                rep_q = int(r["replacement_queued"] or 0) if "replacement_queued" in r.keys() else 0
-                refill_timed_out_24h = bool(int(r["refill_requested"])) and ref_ts > 0 and (now_ts - ref_ts) >= 24 * 3600
-                near_expiry_72h = (float(r["expires_ts"]) - now_ts) <= 72 * 3600
-                if (not rep_q) and order_drop_cnt >= 10 and (refill_timed_out_24h or near_expiry_72h):
-                    tg_rep = "prem" if int(r["is_premium"]) else "base_365d"
-                    self.drip_engine.enqueue_drop_replacement(tg_rep, order_drop_cnt)
+            # 3b. ZERO-WASTE Almashtirish (open DB tranzaksiya yo'q paytda!)
+            ref_ts = float(r.get("refill_requested_ts") or 0.0)
+            rep_q = int(r.get("replacement_queued") or 0)
+            refill_timed_out_24h = bool(int(r["refill_requested"])) and ref_ts > 0 and (now_ts - ref_ts) >= 24 * 3600
+            near_expiry_72h = (float(r["expires_ts"]) - now_ts) <= 72 * 3600
+            if (not rep_q) and order_drop_cnt >= 10 and (refill_timed_out_24h or near_expiry_72h):
+                tg_rep = "prem" if int(r["is_premium"]) else "base_365d"
+                self.drip_engine.enqueue_drop_replacement(tg_rep, order_drop_cnt)
+                with self._lock, self._connect() as conn:
                     conn.execute("UPDATE failover_orders SET replacement_queued = 1 WHERE id = ?", (r["id"],))
-                    why = "Refill 24h bermadi" if refill_timed_out_24h else "30d muddati <=72h"
-                    alerts.append(f"🔄 Zero-Waste almashtirish ({why}): {r['farm_name']} #{r['order_id']} uchun +{order_drop_cnt} ta tomchi navbatga qo'shildi.")
+                why = "Refill 24h bermadi" if refill_timed_out_24h else "30d muddati <=72h"
+                alerts.append(f"🔄 Zero-Waste almashtirish ({why}): {r['farm_name']} #{r['order_id']} uchun +{order_drop_cnt} ta tomchi navbatga qo'shildi.")
 
-                # 4. Darhol zaxiradagi keyingi arzon (<= $1.45/1K) fermadan qayta urish
-                if retry_qty >= 10 and rem_budget > 0.05:
+            # 4. Darhol zaxiradagi keyingi arzon fermadan qayta urish
+            if retry_qty >= 10 and rem_budget > 0.05:
+                with self._lock, self._connect() as conn:
                     conn.execute("UPDATE failover_orders SET retried = 1 WHERE id = ?", (r["id"],))
-                    cands = [x for x in slots if x["tier"] == r["tier"] and x["farm_id"] != r["farm_id"]]
-                    lgs, fvs, sp, disp = self._dispatch_with_failover(
-                        conn, cands, retry_qty, rem_budget, now_ts, t_str, today, int(r["is_premium"])
-                    )
-                    rem_budget = max(0.0, rem_budget - sp)
-                    if disp > 0:
-                        alerts.append(f"🔁 Auto-Retry muvaffaqiyatli ({disp:,} ta qayta urildi):")
-                        alerts.extend(lgs)
-                    alerts.extend(fvs)
+                cands = [x for x in slots if x["tier"] == r["tier"] and x["farm_id"] != r["farm_id"]]
+                lgs, fvs, sp, disp = self._dispatch_with_failover(
+                    None, cands, retry_qty, rem_budget, now_ts, t_str, today, int(r["is_premium"])
+                )
+                rem_budget = max(0.0, rem_budget - sp)
+                if disp > 0:
+                    alerts.append(f"🔁 Auto-Retry muvaffaqiyatli ({disp:,} ta qayta urildi):")
+                    alerts.extend(lgs)
+                alerts.extend(fvs)
 
         return alerts
 
@@ -801,96 +807,94 @@ class FailoverAutopilot16:
         spent = 0.0
         dispatched_total = 0
 
-        bl = {r["farm_id"] for r in conn.execute("SELECT farm_id FROM large_group_blacklist").fetchall()}
-        st_bk = conn.execute("SELECT allow_expensive_backup FROM autopilot_state WHERE id = 1").fetchone()
-        allow_exp_backup = bool(int(st_bk["allow_expensive_backup"])) if st_bk else False
+        enriched: List[tuple[tuple[int, int, int, float, float], Dict[str, Any], int]] = []
+        with self._lock, self._connect() as c_read:
+            bl = {r["farm_id"] for r in c_read.execute("SELECT farm_id FROM large_group_blacklist").fetchall()}
+            st_bk = c_read.execute("SELECT allow_expensive_backup FROM autopilot_state WHERE id = 1").fetchone()
+            allow_exp_backup = bool(int(st_bk["allow_expensive_backup"])) if st_bk else False
 
-        enriched: List[tuple[tuple[int, int, float, float], Dict[str, Any], int]] = []
-        for s in candidates:
-            if s["farm_id"] in bl:
-                continue
+            for s in candidates:
+                if s["farm_id"] in bl:
+                    continue
 
-            tier = s.get("tier", "")
-            rate = float(s["rate_per_1k"])
+                tier = s.get("tier", "")
+                rate = float(s["rate_per_1k"])
 
-            # ZERO-WASTE QOIDA 1: A'zo tariflarida No Refill (kafolatsiz) xizmatlarga HECH QACHON buyurtma berilmasin!
-            if tier in MEMBER_TIERS and not s.get("refill"):
-                continue
+                # ZERO-WASTE QOIDA 1: A'zo tariflarida No Refill (kafolatsiz) xizmatlarga HECH QACHON buyurtma berilmasin!
+                if tier in MEMBER_TIERS and not s.get("refill"):
+                    continue
 
-            # ASOSIY 6 TA FERMA (<= $2.00/1K, 440K sig'im) doim faol.
-            # TEST_ONLY anomal arzon ID'lar hech qachon asosiy oqimga kirmaydi!
-            if s.get("test_only"):
-                continue
-            # NITRO ZAXIRA ($2.01-$4.00/1K, emergency_only=True) faqat /unlock_backup (allow_expensive_backup=1) bilan ochiladi!
-            if s.get("emergency_only") and not allow_exp_backup:
-                continue
+                # ASOSIY 6 TA FERMA (<= $2.00/1K, 440K sig'im) doim faol.
+                # TEST_ONLY anomal arzon ID'lar hech qachon asosiy oqimga kirmaydi!
+                if s.get("test_only"):
+                    continue
+                # NITRO ZAXIRA ($2.01-$4.00/1K, emergency_only=True) faqat /unlock_backup (allow_expensive_backup=1) bilan ochiladi!
+                if s.get("emergency_only") and not allow_exp_backup:
+                    continue
 
-            primary_ceil = self.PRIMARY_PRICE_CEILING.get(tier, 2.00)
-            if rate > primary_ceil and not allow_exp_backup:
-                continue
+                primary_ceil = self.PRIMARY_PRICE_CEILING.get(tier, 2.00)
+                if rate > primary_ceil and not allow_exp_backup:
+                    continue
 
-            ceiling = self.HARD_PRICE_CEILING.get(tier, 2.00)
-            if rate > ceiling and not allow_exp_backup:
-                continue
+                ceiling = self.HARD_PRICE_CEILING.get(tier, 2.00)
+                if rate > ceiling and not allow_exp_backup:
+                    continue
 
-            # QAT'IY MDH/O'ZBEKISTON GEO-FILTRI (search_click va views uchun)
-            if tier in ("search_click", "views") and not is_cis_geo_allowed(str(s.get("service_name", ""))):
-                continue
+                # QAT'IY MDH/O'ZBEKISTON GEO-FILTRI (search_click va views uchun)
+                if tier in ("search_click", "views") and not is_cis_geo_allowed(str(s.get("service_name", ""))):
+                    continue
 
-            cd = conn.execute("SELECT cooldown_until_ts FROM farm_cooldowns WHERE farm_id = ?", (s["farm_id"],)).fetchone()
-            if cd and float(cd["cooldown_until_ts"]) > now_ts:
-                continue
+                cd = c_read.execute("SELECT cooldown_until_ts FROM farm_cooldowns WHERE farm_id = ?", (s["farm_id"],)).fetchone()
+                if cd and float(cd["cooldown_until_ts"]) > now_ts:
+                    continue
 
-            # Balansi < $0.05 ($0.00) bo'lgan PRIMARY fermalarni (ProSmm, N1Panel, PRM4U va b.)
-            # 'Not enough funds' chiqarmasdan, balans to'ldirilguncha vaqtincha o'tkazib yuborish
-            parent_key = str(s.get("parent_farm") or s["farm_id"].split("_")[0])
-            bal_row = conn.execute(
-                "SELECT last_balance_usd FROM balance_alert_log WHERE farm_key = ?",
-                (parent_key,),
-            ).fetchone()
-            known_bal: Optional[float] = (
-                float(bal_row["last_balance_usd"])
-                if bal_row is not None
-                else (float(s["balance_usd"]) if s.get("balance_usd") is not None else None)
-            )
-            if known_bal is not None and known_bal < self.ACTIVE_FARM_MIN_BAL_USD:
-                continue
+                # Balansi < $0.05 ($0.00) bo'lgan PRIMARY fermalarni (ProSmm, N1Panel, PRM4U va b.)
+                # 'Not enough funds' chiqarmasdan, balans to'ldirilguncha vaqtincha o'tkazib yuborish
+                parent_key = str(s.get("parent_farm") or s["farm_id"].split("_")[0])
+                bal_row = c_read.execute(
+                    "SELECT last_balance_usd FROM balance_alert_log WHERE farm_key = ?",
+                    (parent_key,),
+                ).fetchone()
+                known_bal: Optional[float] = (
+                    float(bal_row["last_balance_usd"])
+                    if bal_row is not None
+                    else (float(s["balance_usd"]) if s.get("balance_usd") is not None else None)
+                )
+                if known_bal is not None and known_bal < self.ACTIVE_FARM_MIN_BAL_USD:
+                    continue
 
-            max_cap = max(1, int(s.get("max_cap_per_link", 0)))
-            active_used = self.get_active_farm_usage(conn, s["farm_id"], now_ts)
-            rem_cap = max(0, max_cap - active_used)
-            if rem_cap < int(s.get("min_qty", 10)):
-                continue
+                max_cap = max(1, int(s.get("max_cap_per_link", 0)))
+                active_used = self.get_active_farm_usage(c_read, s["farm_id"], now_ts)
+                rem_cap = max(0, max_cap - active_used)
+                if rem_cap < int(s.get("min_qty", 10)):
+                    continue
 
-            pending_1h = int(conn.execute(
-                """
-                SELECT COUNT(*) AS c FROM failover_orders
-                WHERE farm_id = ? AND sent_ts >= ? AND status IN ('Pending', 'In progress', 'Processing')
-                """,
-                (s["farm_id"], now_ts - 3600),
-            ).fetchone()["c"])
-            recent_1h_orders = int(conn.execute(
-                """
-                SELECT COUNT(*) AS c FROM failover_orders
-                WHERE farm_id = ? AND sent_ts >= ? AND status NOT IN ('Canceled', 'Refunded')
-                """,
-                (s["farm_id"], now_ts - 3600),
-            ).fetchone()["c"])
-            load_ratio = active_used / float(max_cap)
-            # Anti-tiqilish: agar sekin fermada >=2 ta Pending/In progress yig'ilsa yoki yuklama >=45% bo'lsa,
-            # avtomatik boshqa tez fermalarga o'tadi!
-            congested = 1 if (load_ratio >= 0.45 or pending_1h >= 2) else 0
+                pending_1h = int(c_read.execute(
+                    """
+                    SELECT COUNT(*) AS c FROM failover_orders
+                    WHERE farm_id = ? AND sent_ts >= ? AND status IN ('Pending', 'In progress', 'Processing')
+                    """,
+                    (s["farm_id"], now_ts - 3600),
+                ).fetchone()["c"])
+                recent_1h_orders = int(c_read.execute(
+                    """
+                    SELECT COUNT(*) AS c FROM failover_orders
+                    WHERE farm_id = ? AND sent_ts >= ? AND status NOT IN ('Canceled', 'Refunded')
+                    """,
+                    (s["farm_id"], now_ts - 3600),
+                ).fetchone()["c"])
+                load_ratio = active_used / float(max_cap)
+                # Anti-tiqilish: agar sekin fermada >=2 ta Pending/In progress yig'ilsa yoki yuklama >=45% bo'lsa,
+                # avtomatik boshqa tez fermalarga o'tadi!
+                congested = 1 if (load_ratio >= 0.45 or pending_1h >= 2) else 0
 
-            # 4-FERMALI BALANSLANGAN O'RTA ROTATSIYA (o'rtacha narx <= $1.50/1K):
-            # - price_band=0: <= $1.50/1K (LordOfPanels $1.055, SmmCloud $1.200, 1xPanel #566 $1.400, IgProvider #2950 $1.418, SnmSpeedPanel #2096 $1.400)
-            #   Ichida recent_1h_orders + load_ratio bo'yicha teng aylanadi (hech bir fermaga ortiqcha yuk tushmaydi!).
-            # - price_band=1: $1.51 - $2.00/1K (faqat <= $1.50/1K band bo'lsa yoki balansi tugasa ishlaydi).
-            if tier == "30d":
-                price_band = 0 if rate <= 1.50 else 1
-                sort_key = (congested, price_band, recent_1h_orders, round(load_ratio, 3), rate)
-            else:
-                sort_key = (congested, 0, 0, round(load_ratio, 3), rate)
-            enriched.append((sort_key, s, rem_cap))
+                # 4-FERMALI BALANSLANGAN O'RTA ROTATSIYA (o'rtacha narx <= $1.50/1K):
+                if tier == "30d":
+                    price_band = 0 if rate <= 1.50 else 1
+                    sort_key = (congested, price_band, recent_1h_orders, round(load_ratio, 3), rate)
+                else:
+                    sort_key = (congested, 0, 0, round(load_ratio, 3), rate)
+                enriched.append((sort_key, s, rem_cap))
 
         enriched.sort(key=lambda item: item[0])
         ready: List[tuple[Dict[str, Any], int]] = [(s, rem_cap) for _, s, rem_cap in enriched]
@@ -916,7 +920,7 @@ class FailoverAutopilot16:
             if qty < int(slot.get("min_qty", 10)):
                 continue
 
-            conn.commit()
+            # HTTP buyurtma SQLite lock va tranzaksiya TASHQARISIDA!
             client = SmmFailoverClient(slot["api_url"], slot["api_key"])
             res = client.add(int(slot["service_id"]), self.target_link, qty)
 
@@ -925,16 +929,16 @@ class FailoverAutopilot16:
                 ripen_ts = now_ts + (48 * 3600 if is_prem else 0)
                 dur = int(slot.get("duration_days", 30)) if is_prem else 365
                 expires_ts = now_ts + max(1, dur) * 86400
-                conn.execute(
-                    """
-                    INSERT INTO failover_orders (
-                        date_str, farm_id, farm_name, tier, service_id, order_id,
-                        quantity, is_premium, cost_usd, status, sent_ts, ripen_ts, expires_ts, sent_tashkent
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending', ?, ?, ?, ?)
-                    """,
-                    (today, slot["farm_id"], slot["name"], slot["tier"], int(slot["service_id"]), oid, qty, is_prem, est_cost, now_ts, ripen_ts, expires_ts, t_str),
-                )
-                conn.commit()
+                with self._lock, self._connect() as c_write:
+                    c_write.execute(
+                        """
+                        INSERT INTO failover_orders (
+                            date_str, farm_id, farm_name, tier, service_id, order_id,
+                            quantity, is_premium, cost_usd, status, sent_ts, ripen_ts, expires_ts, sent_tashkent
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending', ?, ?, ?, ?)
+                        """,
+                        (today, slot["farm_id"], slot["name"], slot["tier"], int(slot["service_id"]), oid, qty, is_prem, est_cost, now_ts, ripen_ts, expires_ts, t_str),
+                    )
                 if is_prem:
                     self.drip_engine.record_ripen_batch(
                         order_id=oid, farm_name=slot["name"], tier=slot["tier"],
@@ -947,18 +951,18 @@ class FailoverAutopilot16:
                 logs.append(f"• ✅ [{tag}] {slot['name']} (ID {slot['service_id']}): {qty} ta -> #{oid} (${est_cost:.3f})")
             else:
                 err = str(res.get("error", "API xatosi"))
-                if "not enough funds" in err.lower() or "insufficient" in err.lower():
-                    p_key = str(slot.get("parent_farm") or slot["farm_id"].split("_")[0])
-                    conn.execute(
-                        """
-                        INSERT INTO balance_alert_log (farm_key, farm_name, last_balance_usd, last_alert_ts, checked_at)
-                        VALUES (?, ?, 0.0, 0.0, ?)
-                        ON CONFLICT(farm_key) DO UPDATE SET last_balance_usd = 0.0, checked_at = excluded.checked_at
-                        """,
-                        (p_key, slot["name"], t_str),
-                    )
-                self._put_farm_on_cooldown(conn, slot["farm_id"], 120, err)
-                conn.commit()
+                with self._lock, self._connect() as c_write:
+                    if "not enough funds" in err.lower() or "insufficient" in err.lower():
+                        p_key = str(slot.get("parent_farm") or slot["farm_id"].split("_")[0])
+                        c_write.execute(
+                            """
+                            INSERT INTO balance_alert_log (farm_key, farm_name, last_balance_usd, last_alert_ts, checked_at)
+                            VALUES (?, ?, 0.0, 0.0, ?)
+                            ON CONFLICT(farm_key) DO UPDATE SET last_balance_usd = 0.0, checked_at = excluded.checked_at
+                            """,
+                            (p_key, slot["name"], t_str),
+                        )
+                    self._put_farm_on_cooldown(c_write, slot["farm_id"], 120, err)
                 failover_notes.append(f"⚡ {slot['name']} to'xtadi ({err}) -> Keyingi arzon zaxira fermaga o'tkazildi!")
 
         return logs, failover_notes, spent, dispatched_total
@@ -1144,45 +1148,46 @@ class FailoverAutopilot16:
                 "SELECT COALESCE(SUM(cost_usd), 0.0) AS s FROM failover_orders WHERE date_str = ? AND is_premium = 0",
                 (today,),
             ).fetchone()["s"])
-            eff_budget, _ = self.get_effective_daily_budget()
-            rem_budget = max(0.0, eff_budget - spent_today)
-            # Kunlik byudjetning 90%+ qismi faqat 30d Premium (Refill) uchun qulflanadi (365d baza + views <= 10%)
-            max_non_prem_daily = eff_budget * 0.10
-            rem_non_prem_budget = max(0.0, max_non_prem_daily - spent_non_prem_today)
 
-            for drop in due:
-                tg_name = drop["tier_group"]
-                qty = int(drop["qty"])
-                if qty <= 0 or (rem_budget - spent) <= 0.05:
-                    continue
-                if tg_name == "prem":
-                    # Asosiy fokus: faqat 30d (va <=$2.00 bo'lsa 45d) Refill Premium
-                    cands = [s for s in slots if s["tier"] in ("30d", "45d") and s.get("refill")]
-                    is_p = 1
-                    drop_budget = rem_budget - spent
-                elif tg_name == "base_365d":
-                    cands = [s for s in slots if s["tier"] == "base_365d" and s.get("refill")]
-                    is_p = 0
-                    drop_budget = min(rem_budget - spent, rem_non_prem_budget)
-                elif tg_name == "search_click":
-                    cands = [s for s in slots if s["tier"] == "search_click"]
-                    is_p = 0
-                    drop_budget = min(rem_budget - spent, rem_non_prem_budget)
-                else:
-                    cands = [s for s in slots if s["tier"] == "views"]
-                    is_p = 0
-                    drop_budget = min(rem_budget - spent, rem_non_prem_budget)
+        eff_budget, _ = self.get_effective_daily_budget()
+        rem_budget = max(0.0, eff_budget - spent_today)
+        # Kunlik byudjetning 90%+ qismi faqat 30d Premium (Refill) uchun qulflanadi (365d baza + views <= 10%)
+        max_non_prem_daily = eff_budget * 0.10
+        rem_non_prem_budget = max(0.0, max_non_prem_daily - spent_non_prem_today)
 
-                if drop_budget <= 0.02:
-                    continue
-                lgs, fvs, sp, _ = self._dispatch_with_failover(
-                    conn, cands, qty, drop_budget, now_ts, t_str, today, is_p
-                )
-                all_logs.extend(lgs)
-                all_failovers.extend(fvs)
-                spent += sp
-                if is_p == 0:
-                    rem_non_prem_budget = max(0.0, rem_non_prem_budget - sp)
+        for drop in due:
+            tg_name = drop["tier_group"]
+            qty = int(drop["qty"])
+            if qty <= 0 or (rem_budget - spent) <= 0.05:
+                continue
+            if tg_name == "prem":
+                # Asosiy fokus: faqat 30d (va <=$2.00 bo'lsa 45d) Refill Premium
+                cands = [s for s in slots if s["tier"] in ("30d", "45d") and s.get("refill")]
+                is_p = 1
+                drop_budget = rem_budget - spent
+            elif tg_name == "base_365d":
+                cands = [s for s in slots if s["tier"] == "base_365d" and s.get("refill")]
+                is_p = 0
+                drop_budget = min(rem_budget - spent, rem_non_prem_budget)
+            elif tg_name == "search_click":
+                cands = [s for s in slots if s["tier"] == "search_click"]
+                is_p = 0
+                drop_budget = min(rem_budget - spent, rem_non_prem_budget)
+            else:
+                cands = [s for s in slots if s["tier"] == "views"]
+                is_p = 0
+                drop_budget = min(rem_budget - spent, rem_non_prem_budget)
+
+            if drop_budget <= 0.02:
+                continue
+            lgs, fvs, sp, _ = self._dispatch_with_failover(
+                None, cands, qty, drop_budget, now_ts, t_str, today, is_p
+            )
+            all_logs.extend(lgs)
+            all_failovers.extend(fvs)
+            spent += sp
+            if is_p == 0:
+                rem_non_prem_budget = max(0.0, rem_non_prem_budget - sp)
 
         if not all_logs and not all_failovers:
             return None
