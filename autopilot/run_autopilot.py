@@ -281,7 +281,7 @@ def main() -> None:
     bot.purge_fake_premium_and_blacklist()
     bot.audit_real_telegram_premium_joins()
     bot.audit_and_block_fake_premium_waves(
-        lookback_sec=9000, min_age_sec=300, min_joins=15, min_prem_pct=70.0, send_alerts=True, verbose=True
+        lookback_sec=1800, min_age_sec=600, min_joins=15, min_prem_pct=70.0, send_alerts=True, verbose=False
     )
 
     if not target_link:

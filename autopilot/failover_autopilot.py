@@ -2867,6 +2867,24 @@ class FailoverAutopilot16:
             if not has_uj:
                 return blocked_events
 
+            # Eski soxta to'lqinlar (LordOfPanels #3938, IgProvider #5125) bilan ustma-ust tushgan
+            # toza kanallarni (1xPanel #750/#949/#767, SmmCloud #9225) noto'g'ri blokdan tozalash
+            conn.execute(
+                """
+                DELETE FROM large_group_blacklist
+                WHERE reason LIKE 'YULDUZCHA_QULFI_AUTO_BLOCK:%'
+                  AND service_id IN (750, 949, 767, 9225)
+                """
+            )
+            # IgProvider #5125 ni qora ro'yxatda qat'iy qoldirish (31.9%–54.3% real Premium!)
+            self._blacklist_large_group(
+                conn,
+                "farm43_30d_5125",
+                5125,
+                "43. IgProvider [30d #5125]",
+                "CONFIRMED_FAKE_WAVE: 12:39-12:48 oynasida 31.9%-54.3% real Premium (<70%)",
+            )
+
             all_recent_orders = conn.execute(
                 """
                 SELECT id, farm_id, farm_name, service_id, tier, quantity, sent_ts, status

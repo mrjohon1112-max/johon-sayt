@@ -65,7 +65,7 @@ PRIMARY_5_FARM_KEYS = ("lordofpanels", "1xpanel", "snmspeedpanel", "mrsmm", "nic
 # - SmmCloud ID 8809 (Telegram Members [China] — nomida Premium yo'q!) bloklandi
 # - SmmDevil ID 744 ($0.427) KARANTIN / TEST_ONLY zaxirasida qoladi (ASOSIY ga qo'shilmaydi)
 PINNED_PRIMARY_30D: Dict[str, List[int]] = {
-    "igprovider": [2950, 5125, 5126],
+    "igprovider": [2950, 5126],
     "1xpanel": [566, 949, 767, 750, 787, 814, 239],
     "snmspeedpanel": [2096, 1845, 1824],
     "smmcloud": [9225],
@@ -110,6 +110,7 @@ PINNED_TEST_ONLY_30D: Dict[str, List[int]] = {
 BLOCKED_SERVICE_IDS: Dict[str, set] = {
     "thelordofthepanels": {3938},
     "lordofpanels": {3938},
+    "igprovider": {5125},
     "n1panel": {3662},
     "smmcloud": {8809},
     "bayievi": {4003},
