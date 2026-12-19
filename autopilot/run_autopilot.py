@@ -8,7 +8,7 @@ from pathlib import Path
 
 from anti_raid_cleaner import AntiRaidCleaner
 from deep_audit import run_and_send_deep_audit
-from farm_scanner import default_farms_json_path, scan_all_16_farms
+from farm_scanner import default_farms_json_path, scan_all_16_farms, scan_all_real_premium_under_2usd
 from smmdevil_744_drip import start_smmdevil_744_drip
 from failover_autopilot import (
     FailoverAutopilot16,
@@ -280,6 +280,7 @@ def main() -> None:
 
     bot.purge_fake_premium_and_blacklist()
     bot.audit_real_telegram_premium_joins()
+    scan_all_real_premium_under_2usd(max_rate_usd=2.00)
 
     if not target_link:
         print("[autopilot] TARGET_LINK hali sozlanmagan.", flush=True)

@@ -244,8 +244,21 @@ def to_usd(amount: float, currency: str) -> float:
     if cur == "RUB":
         rub_per_usd = float(os.environ.get("RUB_PER_USD", "90.0"))
         return amount / max(1.0, rub_per_usd)
+    if cur == "INR":
+        inr_per_usd = float(os.environ.get("INR_PER_USD", "85.0"))
+        return amount / max(1.0, inr_per_usd)
+    if cur == "TRY":
+        return amount / 35.0
+    if cur == "BRL":
+        return amount / 5.8
+    if cur == "UAH":
+        return amount / 41.5
+    if cur == "KZT":
+        return amount / 500.0
     if cur == "EUR":
         return amount * 1.08
+    if cur == "GBP":
+        return amount * 1.27
     return amount
 
 
@@ -269,7 +282,7 @@ def has_refill_support(item: Dict[str, Any], srv_name: str) -> bool:
 # "[Premium Quality]" / "Premium Quality" / "High Quality" kabi oddiy a'zo marketing so'zlarini
 # haqiqiy Telegram Premium (yulduzchali) dan qat'iy ajratadi!
 FAKE_PREMIUM_QUALITY_RE = re.compile(
-    r"(\[\s*premium\s+quality\s*\]|premium\s+quality|high\s+quality|best\s+quality|super\s+quality|ultra\s+quality|hq\s+quality)",
+    r"(\[\s*premium\s+quality\s*\]|premium\s+quality|high\s+quality|real\s+quality|best\s+quality|super\s+quality|ultra\s+quality|hq\s+quality)",
     re.IGNORECASE,
 )
 
@@ -769,6 +782,136 @@ def scan_all_16_farms(output_json: Optional[str] = None) -> str:
         f"\n💾 Jami {len(all_slots)} ta kanal (ASOSIY: {len(prem30_primary)} ta, NITRO QULFLANGAN: {len(prem30_nitro)} ta, TEST_ONLY: {len(prem30_test)} ta) '{data['output_json']}' ga saqlandi."
     )
     return "\n".join(report_lines)
+
+
+def _parse_premium_duration_days(name: str) -> Optional[int]:
+    low = str(name or "").lower()
+    m = re.search(r"(\d{1,3})\s*(?:-\s*\d{1,3}\s*)?(?:d|day|days|д|дн|день|дней|kun)\b", low)
+    if m:
+        val = int(m.group(1))
+        if 1 <= val <= 365:
+            return val
+    if "lifetime" in low or "365" in low:
+        return 365
+    if "1 month" in low or "monthly" in low or "1 месяц" in low:
+        return 30
+    if "2 week" in low or "14" in low:
+        return 14
+    if "1 week" in low or "weekly" in low:
+        return 7
+    return None
+
+
+def scan_all_real_premium_under_2usd(max_rate_usd: float = 2.00) -> str:
+    """
+    Barcha ulangan FARM_* panellarni jonli API orqali skanerlab,
+    narxi <= $2.00/1K (barcha valyutalar USD ga o'girilgan) bo'lgan
+    100% HAQIQIY Telegram Premium (yulduzchali) a'zo xizmatlarini
+    BARCHA sig'imlarda (1K, 5K, 10K, 20K, 50K, 100K+) chiqaradi.
+    """
+    farms = [f for f in load_configured_farms() if f["key"] and not f["key"].startswith("API_KEY_")]
+
+    def _scan_one(farm: Dict[str, str]) -> List[Dict[str, Any]]:
+        bal_res = api_post(farm["url"], farm["key"], {"action": "balance"}, timeout=15.0)
+        if not isinstance(bal_res, dict) or "balance" not in bal_res:
+            return []
+        raw_bal = float(bal_res.get("balance", 0.0) or 0.0)
+        cur = str(bal_res.get("currency", "USD") or "USD").upper()
+        bal_usd = round(to_usd(raw_bal, cur), 2)
+
+        srv_res = api_post(farm["url"], farm["key"], {"action": "services"}, timeout=20.0)
+        if not isinstance(srv_res, list):
+            return []
+
+        domain_blob = _farm_domain_key(farm["name"], farm["url"])
+        blocked_ids: set = set()
+        for dk, ids in BLOCKED_SERVICE_IDS.items():
+            if dk in domain_blob:
+                blocked_ids.update(ids)
+
+        found: List[Dict[str, Any]] = []
+        for item in srv_res:
+            srv_name = str(item.get("name", ""))
+            srv_cat = str(item.get("category", ""))
+            low = srv_name.lower()
+            if "telegram" not in low and "tg" not in low and "телеграм" not in low:
+                continue
+            if any(k in low for k in NON_MEMBER_KEYWORDS):
+                continue
+            if "search" in low and ("click" in low or "view" in low):
+                continue
+            if not any(k in low for k in MEMBER_KEYWORDS):
+                continue
+            if not is_real_telegram_premium_service(srv_name, srv_cat):
+                continue
+            try:
+                sid = int(item.get("service"))
+                if sid in blocked_ids:
+                    continue
+                raw_rate = float(item.get("rate", 999.0))
+                rate_usd = round(to_usd(raw_rate, cur), 4)
+                max_cap = int(float(item.get("max", 0)))
+            except Exception:
+                continue
+            if rate_usd <= 0.0 or rate_usd > max_rate_usd:
+                continue
+            dur = _parse_premium_duration_days(srv_name)
+            refill_ok = has_refill_support(item, srv_name)
+            found.append({
+                "panel": farm["name"],
+                "sid": sid,
+                "name": srv_name.replace("\n", " ").strip(),
+                "rate": rate_usd,
+                "max_cap": max_cap,
+                "dur": dur,
+                "refill": refill_ok,
+                "bal_usd": bal_usd,
+                "cur": cur,
+            })
+        return found
+
+    all_rows: List[Dict[str, Any]] = []
+    if farms:
+        with ThreadPoolExecutor(max_workers=min(12, len(farms))) as ex:
+            futs = [ex.submit(_scan_one, f) for f in farms]
+            for fut in as_completed(futs):
+                try:
+                    all_rows.extend(fut.result())
+                except Exception:
+                    pass
+
+    all_rows.sort(key=lambda x: (x["rate"], -x["max_cap"], x["panel"], x["sid"]))
+    rows_30plus = [r for r in all_rows if (r["dur"] is not None and r["dur"] >= 30)]
+    rows_other = [r for r in all_rows if not (r["dur"] is not None and r["dur"] >= 30)]
+
+    cap_30plus = sum(int(r["max_cap"]) for r in rows_30plus)
+    cap_other = sum(int(r["max_cap"]) for r in rows_other)
+    cap_total = cap_30plus + cap_other
+
+    print(f"[PREM2_SCAN_START] panels={len(farms)} | 30d+={len(rows_30plus)} (cap={cap_30plus:,}) | other={len(rows_other)} (cap={cap_other:,}) | total={len(all_rows)} (cap={cap_total:,})", flush=True)
+    for r in rows_30plus:
+        d_txt = f"{r['dur']}d" if r["dur"] else "?"
+        rf_txt = "Refill" if r["refill"] else "NoRefill"
+        print(
+            f"[PREM2_30PLUS] {r['panel']} | ID={r['sid']} | ${r['rate']:.3f} | Max={r['max_cap']:,} | {d_txt}/{rf_txt} | Bal=${r['bal_usd']:.2f} ({r['cur']}) | {r['name']}",
+            flush=True,
+        )
+    for r in rows_other:
+        d_txt = f"{r['dur']}d" if r["dur"] else "N/A"
+        rf_txt = "Refill" if r["refill"] else "NoRefill"
+        print(
+            f"[PREM2_OTHER] {r['panel']} | ID={r['sid']} | ${r['rate']:.3f} | Max={r['max_cap']:,} | {d_txt}/{rf_txt} | Bal=${r['bal_usd']:.2f} ({r['cur']}) | {r['name']}",
+            flush=True,
+        )
+    print(f"[PREM2_SCAN_END] total={len(all_rows)} | cap_30plus={cap_30plus:,} | cap_other={cap_other:,} | cap_total={cap_total:,}", flush=True)
+
+    lines = [
+        f"🔍 TO'LIQ REAL PREMIUM SKANER (<= ${max_rate_usd:.2f}/1K | {len(farms)} ta panel):",
+        f"• 30d+ haqiqiy Premium: {len(rows_30plus)} ta xizmat | Jami sig'im: {cap_30plus:,}",
+        f"• Qisqa / boshqa muddatli: {len(rows_other)} ta xizmat | Jami sig'im: {cap_other:,}",
+        f"• JAMI <= ${max_rate_usd:.2f}/1K baza sig'imi: {cap_total:,} ({len(all_rows)} ta xizmat)",
+    ]
+    return "\n".join(lines)
 
 
 if __name__ == "__main__":

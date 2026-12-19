@@ -25,6 +25,7 @@ from farm_scanner import (
     is_primary_5_farm,
     is_real_telegram_premium_service,
     load_configured_farms,
+    scan_all_real_premium_under_2usd,
     to_usd,
 )
 from micro_drip_engine import MicroDripAntiSpamEngine
@@ -2878,6 +2879,8 @@ class FailoverAutopilot16:
             parts = text.strip().split()
             qty_arg = int(parts[1]) if (len(parts) > 1 and parts[1].isdigit()) else 100
             return self.run_cheap_micro_test(requested_qty=qty_arg, dry_run=dry_run)
+        if cmd == "/scan_prem2":
+            return scan_all_real_premium_under_2usd(max_rate_usd=2.00)
         if cmd == "/comp":
             return self.comp_spy.handle_command(text)
         return None
