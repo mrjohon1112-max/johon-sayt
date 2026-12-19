@@ -926,5 +926,150 @@ def scan_all_real_premium_under_2usd(max_rate_usd: float = 2.00) -> str:
     return "\n".join(lines)
 
 
+def audit_all_panels_live_30d_4usd() -> None:
+    """
+    Barcha ulangan panellarga (1..100) to'g'ridan-to'g'ri jonli action=balance va action=services
+    so'rovi yuborib:
+    1) SmmTgPro #568 va SMMProvider #12467/#12806 jonli holatini tekshiradi ([AUDIT_CHECK])
+    2) API kaliti yo'q / Invalid / ulanmayotgan panellarni chiqaradi ([AUDIT_BROKEN])
+    3) IgProvider siz barcha ishlayotgan panellardan nomi aniq 30d+ va Refill bor,
+       <= $4.00/1K haqiqiy Telegram Premium xizmatlarni chiqaradi ([AUDIT_CLEAN30])
+    """
+    farms = load_configured_farms()
+    check_targets = {"smmtg": {568}, "smmprovider": {12467, 12806, 12838}}
+    broken_list: List[str] = []
+    check_list: List[str] = []
+    clean30: List[Dict[str, Any]] = []
+
+    def _site_url(api_url: str) -> str:
+        m = re.match(r"(https?://[^/]+)", str(api_url or "").strip())
+        return m.group(1) if m else str(api_url or "")
+
+    def _has_strict_30d_plus(name: str) -> bool:
+        low = name.lower()
+        # Reject short ranges like 5-10d, 7-14d, 7-30d, 14-30d where min < 30
+        for m in re.finditer(r"(\d{1,3})\s*[-–]\s*(\d{1,3})\s*(?:d|day|days|д|дн)\b", low):
+            lo = int(m.group(1))
+            if lo < 30:
+                return False
+        if re.search(r"(?:30|35|40|45|60|90|120|180|365)\s*[-]?\s*(?:d|day|days|д|дн)\b", low):
+            return True
+        if re.search(r"\br(?:30|35|40|45|60|90|120)\b", low):
+            return True
+        return False
+
+    def _has_refill(s: Dict[str, Any], name: str) -> bool:
+        low = name.lower()
+        if "no refill" in low or "norefill" in low or "non refill" in low or "no guarantee" in low:
+            return False
+        if bool(s.get("refill")):
+            return True
+        return bool(re.search(r"(\brefill\b|\br(?:30|35|40|45|60|90|120)\b|\bguarantee\b|non[- ]?drop|no[- ]?drop)", low))
+
+    def _audit_one(farm: Dict[str, str]) -> tuple[List[str], List[str], List[Dict[str, Any]]]:
+        b_out: List[str] = []
+        c_out: List[str] = []
+        rows: List[Dict[str, Any]] = []
+        name = farm["name"]
+        url = farm["url"]
+        key = farm["key"]
+        site = _site_url(url)
+        blob = f"{name} {url}".lower()
+
+        if not key or key.startswith("API_KEY_"):
+            b_out.append(f"[AUDIT_BROKEN] {name} | {site} | Sabab: API key kiritilmagan")
+            return b_out, c_out, rows
+
+        try:
+            bal_res = post_form(url, {"key": key, "action": "balance"}, timeout=20)
+            if isinstance(bal_res, dict) and "error" in bal_res:
+                b_out.append(f"[AUDIT_BROKEN] {name} | {site} | Sabab: {bal_res.get('error')}")
+                return b_out, c_out, rows
+            cur = str(bal_res.get("currency") or "USD").upper()
+            bal_usd = to_usd(float(bal_res.get("balance") or 0), cur)
+        except Exception as exc:
+            b_out.append(f"[AUDIT_BROKEN] {name} | {site} | Sabab: {type(exc).__name__}: {str(exc)[:80]}")
+            return b_out, c_out, rows
+
+        try:
+            svcs = post_form(url, {"key": key, "action": "services"}, timeout=25)
+            if not isinstance(svcs, list):
+                b_out.append(f"[AUDIT_BROKEN] {name} | {site} | Sabab: services javobi noto'g'ri ({str(svcs)[:60]})")
+                return b_out, c_out, rows
+        except Exception as exc:
+            b_out.append(f"[AUDIT_BROKEN] {name} | {site} | Sabab: services {type(exc).__name__}: {str(exc)[:80]}")
+            return b_out, c_out, rows
+
+        for tk, sids in check_targets.items():
+            if tk in blob:
+                found_ids = set()
+                for s in svcs:
+                    try:
+                        sid = int(s.get("service"))
+                    except Exception:
+                        continue
+                    if sid in sids:
+                        found_ids.add(sid)
+                        r_usd = to_usd(float(s.get("rate") or 0), cur)
+                        c_out.append(
+                            f"[AUDIT_CHECK] {name} | {site} | Bal=${bal_usd:.2f} | ID={sid} | ${r_usd:.3f} | "
+                            f"Max={int(float(s.get('max') or 0)):,} | Refill={bool(s.get('refill'))} | {str(s.get('name') or '').strip()}"
+                        )
+                for miss in sorted(sids - found_ids):
+                    c_out.append(f"[AUDIT_CHECK] {name} | {site} | Bal=${bal_usd:.2f} | ID={miss} | TOPILMADI (API da yo'q)")
+
+        if "igprovider" in blob:
+            return b_out, c_out, rows
+
+        for s in svcs:
+            sname = str(s.get("name") or "").strip()
+            scat = str(s.get("category") or "").strip()
+            if not is_real_telegram_premium_service(sname, scat):
+                continue
+            if re.search(r"(\d+%\s*premium|premium\s*\d+%|non[- ]?premium|fake\s*members|bot\s*start|free\s*telegram)", sname, re.I):
+                continue
+            if not _has_strict_30d_plus(sname):
+                continue
+            if not _has_refill(s, sname):
+                continue
+            try:
+                rate_usd = to_usd(float(s.get("rate") or 0), cur)
+                sid = int(s.get("service"))
+                max_cap = int(float(s.get("max") or 0))
+            except Exception:
+                continue
+            if rate_usd <= 0.05 or rate_usd > 4.00 or max_cap < 1000:
+                continue
+            rows.append({
+                "panel": name,
+                "site": site,
+                "sid": sid,
+                "name": sname,
+                "rate": rate_usd,
+                "max_cap": max_cap,
+                "bal_usd": bal_usd,
+            })
+        return b_out, c_out, rows
+
+    with ThreadPoolExecutor(max_workers=12) as ex:
+        for b_out, c_out, rows in ex.map(_audit_one, farms):
+            broken_list.extend(b_out)
+            check_list.extend(c_out)
+            clean30.extend(rows)
+
+    clean30.sort(key=lambda x: (-x["max_cap"], x["rate"], x["panel"]))
+    print(f"[AUDIT_LIVE_START] total_farms={len(farms)} | broken={len(broken_list)} | clean30_refill={len(clean30)}", flush=True)
+    for ln in check_list:
+        print(ln, flush=True)
+    for ln in broken_list:
+        print(ln, flush=True)
+    for r in clean30[:60]:
+        print(
+            f"[AUDIT_CLEAN30] {r['panel']} | {r['site']} | ID={r['sid']} | ${r['rate']:.3f} | Max={r['max_cap']:,} | Bal=${r['bal_usd']:.2f} | {r['name']}",
+            flush=True,
+        )
+    print(f"[AUDIT_LIVE_END] clean30_shown={min(60, len(clean30))}/{len(clean30)}", flush=True)
+
+
 if __name__ == "__main__":
     print(scan_all_16_farms())
