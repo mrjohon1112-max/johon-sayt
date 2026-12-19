@@ -56,23 +56,22 @@ RAW_16_FARMS = load_configured_farms()
 # 4. MrSmm (ID 2654, $1.573, Max 20K)
 # 5. NiceSmmPanel (ID 224 / 22161, $1.61, Max 20K)
 # 6. N1Panel (ID 3662, $1.87, Max 100K)
-PRIMARY_5_FARM_KEYS = ("lordofpanels", "1xpanel", "snmspeedpanel", "mrsmm", "nicesmmpanel", "n1panel", "smmcloud", "caspersmm", "igprovider", "smmpanelking")
+PRIMARY_5_FARM_KEYS = ("lordofpanels", "1xpanel", "snmspeedpanel", "mrsmm", "nicesmmpanel", "n1panel", "smmcloud", "caspersmm", "igprovider", "growfollows", "smmpanelking")
 
-# Aniq pin qilingan ASOSIY 30d+ haqiqiy Premium ID'lar (<= $2.00/1K, domain substring -> [service_ids])
+# Aniq pin qilingan ASOSIY 30d+ haqiqiy Premium ID'lar (< $1.80/1K + GrowFollows #2941)
 # DIQQAT:
-# - LordOfPanels ID 3938 ([Premium Quality] = oddiy a'zo!) bloklandi
-# - N1Panel ID 3662 (20% PREMIUM + 80% REGULAR = 80% oddiy aralash!) bloklandi
-# - SmmCloud ID 8809 (Telegram Members [China] — nomida Premium yo'q!) bloklandi
-# - SmmDevil ID 744 ($0.427) KARANTIN / TEST_ONLY zaxirasida qoladi (ASOSIY ga qo'shilmaydi)
+# - LordOfPanels ID 3938, N1Panel ID 3662, SmmCloud ID 8809, IgProvider ID 5125 bloklandi
+# - SmmDevil ID 744 ($0.427) KARANTIN / TEST_ONLY zaxirasida qoladi
+# - >= $1.80 mayda (<50K) xizmatlar (1xPanel #787/#814/#239, SnmSpeedPanel #1845/#1824, SMMPanelKing #7751) olib tashlandi
 PINNED_PRIMARY_30D: Dict[str, List[int]] = {
-    "igprovider": [2950, 5126],
-    "1xpanel": [566, 949, 767, 750, 787, 814, 239],
-    "snmspeedpanel": [2096, 1845, 1824],
+    "growfollows": [2941],
+    "igprovider": [2950],
+    "1xpanel": [566, 949, 767, 750],
+    "snmspeedpanel": [2096],
     "smmcloud": [9225],
     "mrsmm": [2654],
     "nicesmmpanel": [224, 22161],
     "caspersmm": [24366, 24513],
-    "smmpanelking": [7751],
 }
 
 # ZAXIRA / NITRO REJIM (HOZIRCHA QULFLANGAN — faqat /unlock_backup bilan 200K+/500K-900K uchun ochiladi)
@@ -81,7 +80,8 @@ PINNED_NITRO_30D: Dict[str, List[int]] = {
     "bayievi": [4003],
     "smmserver": [3470],
     "smmtgpro": [],
-    "igprovider": [5128],
+    "igprovider": [5126, 5128],
+    "growfollows": [2942, 2943],
     "smmslate": [1560],
     "prosmm": [],
     "morethanpanel": [],
