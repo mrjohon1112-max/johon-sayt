@@ -2178,10 +2178,9 @@ class FailoverAutopilot16:
 
     def get_safe_daily_member_flow_status(self) -> Dict[str, Any]:
         today = today_str()
-        member_tiers = tuple(MEMBER_TIERS)
-        placeholders = ",".join("?" for _ in member_tiers)
-        # Bloklangan soxta/aralash kanallar (#3938, #5125, #8809, #3662, #4003, #14121)
-        # hamda large_group_blacklist dagi buyurtmalar bugungi toza oqim hisoblagichidan chiqariladi
+        # FAQAT toza Premium zakazlar sanalsin (base_365d, LordOfPanels va bloklangan soxta ID'lar chiqariladi)
+        prem_tiers = ("45d", "30d", "20d", "15d")
+        placeholders = ",".join("?" for _ in prem_tiers)
         fake_sids = (3938, 5125, 8809, 3662, 4003, 14121)
         fake_ph = ",".join("?" for _ in fake_sids)
         with self._lock, self._connect() as conn:
@@ -2191,21 +2190,23 @@ class FailoverAutopilot16:
                 f"""
                 SELECT COALESCE(SUM(quantity), 0) AS s FROM failover_orders
                 WHERE date_str = ? AND tier IN ({placeholders}) AND COALESCE(pool, 'MAIN') != ?
-                  AND status NOT IN ('Canceled', 'Refunded')
+                  AND status NOT IN ('Canceled', 'Refunded', 'Failed', 'Error')
                   AND service_id NOT IN ({fake_ph})
+                  AND LOWER(COALESCE(farm_name, '')) NOT LIKE '%lordofpanels%'
                   AND farm_id NOT IN (SELECT farm_id FROM large_group_blacklist)
                 """,
-                (today, *member_tiers, self.MINI_POOL_NAME, *fake_sids),
+                (today, *prem_tiers, self.MINI_POOL_NAME, *fake_sids),
             ).fetchone()["s"])
             sent_mini = int(conn.execute(
                 f"""
                 SELECT COALESCE(SUM(quantity), 0) AS s FROM failover_orders
                 WHERE date_str = ? AND tier IN ({placeholders}) AND pool = ?
-                  AND status NOT IN ('Canceled', 'Refunded')
+                  AND status NOT IN ('Canceled', 'Refunded', 'Failed', 'Error')
                   AND service_id NOT IN ({fake_ph})
+                  AND LOWER(COALESCE(farm_name, '')) NOT LIKE '%lordofpanels%'
                   AND farm_id NOT IN (SELECT farm_id FROM large_group_blacklist)
                 """,
-                (today, *member_tiers, self.MINI_POOL_NAME, *fake_sids),
+                (today, *prem_tiers, self.MINI_POOL_NAME, *fake_sids),
             ).fetchone()["s"])
 
         safe_cap, band_label = self.compute_safe_daily_member_cap(members)
@@ -2844,6 +2845,12 @@ class FailoverAutopilot16:
                 f"[REAL_TG_PREMIUM_DAILY] {d['date']} | Pishgan(48h+)={d['prem_ripe']:,} | Pishmoqda(<48h)={d['prem_ripening']:,} | Oddiy={d['regular']:,}",
                 flush=True,
             )
+        fst = self.get_safe_daily_member_flow_status()
+        print(
+            f"[SAFE_FLOW_CLEAN] Bugun_Toza_Prem={fst['sent_total_today']:,} / {fst['safe_daily_cap']:,} "
+            f"(Ramp-1={fst['sent_main_today']:,} + MINI_POOL={fst['sent_mini_today']:,} | Qoldi={fst['remaining_safe']:,} | {fst['band_label']})",
+            flush=True,
+        )
         return out
 
     def audit_and_block_fake_premium_waves(
