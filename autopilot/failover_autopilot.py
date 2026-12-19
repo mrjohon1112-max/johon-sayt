@@ -351,6 +351,17 @@ class FailoverAutopilot16:
                     "INSERT INTO farm_cooldowns (farm_id, cooldown_until_ts, fail_reason) VALUES (?, 0.0, 'applied')",
                     (marker_id,),
                 )
+            # 4-ferma parallel rotatsiya: IgProvider (30d, views, base_365d) eski cooldownlarini tozalash
+            ig_marker = "_marker_4farm_igprovider_boost_v4"
+            if conn.execute("SELECT 1 FROM farm_cooldowns WHERE farm_id = ?", (ig_marker,)).fetchone() is None:
+                for s in slots:
+                    blob = f"{s.get('name', '')} {s.get('api_url', '')}".lower()
+                    if "igprovider" in blob and str(s.get("tier", "")) in ("30d", "views", "base_365d"):
+                        conn.execute("DELETE FROM farm_cooldowns WHERE farm_id = ?", (s["farm_id"],))
+                conn.execute(
+                    "INSERT INTO farm_cooldowns (farm_id, cooldown_until_ts, fail_reason) VALUES (?, 0.0, 'applied')",
+                    (ig_marker,),
+                )
 
     def _load_slots(self) -> List[Dict[str, Any]]:
         if not self.farms_json_path.exists():
@@ -1279,7 +1290,7 @@ class FailoverAutopilot16:
         now_dt = datetime.now(TASHKENT_TZ)
         full_ramp_start = datetime(2026, 12, 19, 18, 0, tzinfo=TASHKENT_TZ)
         if now_dt < full_ramp_start:
-            return 30.00, "Yumshoq Start 17–18 dek ($30/kun)"
+            return 40.00, "Yumshoq Start ($40/kun — 32K–35K/kun)"
         return 90.00, "5-Ferma Teng Taqsimot ($85–$90/kun)"
 
     def get_primary_5_balances_str(self, bal_info: Dict[str, Any]) -> str:
@@ -1632,11 +1643,11 @@ class FailoverAutopilot16:
         """
         m = max(0, int(members))
         if m < 45_000:
-            return 25_000, "<45K -> 25K/kun"
+            return 32_000, "<45K -> 32K/kun"
         if m < 70_000:
             ratio = (m - 45_000) / 25_000.0
-            cap = int(round((25_000 + ratio * 10_000) / 500.0) * 500)
-            return max(25_000, min(35_000, cap)), "45K–70K -> 25K–35K/kun"
+            cap = int(round((32_000 + ratio * 3_000) / 500.0) * 500)
+            return max(32_000, min(35_000, cap)), "45K–70K -> 32K–35K/kun"
         if m < 150_000:
             ratio = (m - 70_000) / 80_000.0
             cap = int(round((40_000 + ratio * 15_000) / 500.0) * 500)
