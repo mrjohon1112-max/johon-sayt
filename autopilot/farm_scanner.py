@@ -90,6 +90,7 @@ PINNED_NITRO_30D: Dict[str, List[int]] = {
     "smmprovider": [12838, 12806, 12467, 12839, 12840],
     "smmstone": [11614, 13178],
     "telegramsmm": [1571],
+    "telegramboost": [2387, 11846, 11978, 12035],
     "smmcloud": [10025],
     "motherpannel": [8535],
     "snmspeedpanel": [1590],
