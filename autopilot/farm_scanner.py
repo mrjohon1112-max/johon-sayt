@@ -562,6 +562,11 @@ def scan_single_farm(farm: Dict[str, str]) -> Dict[str, Any]:
         if tier == "30d" and (pinned_primary_ids or pinned_nitro_ids):
             continue
 
+        # LordOfPanels FAQAT base_365d va views uchun ishlasin — Premiumga umuman kirmasin!
+        if ("lordofpanels" in domain_blob or "thelordofthepanels" in domain_blob) and tier in ("45d", "30d", "20d", "15d"):
+            blocked_expensive += 1
+            continue
+
         # smmdevil.com balansi FAQAT ID 744 (Premium) ga sarflansin — views/base_365d/boshqa tierlarni bloklaymiz!
         if "smmdevil" in domain_blob:
             blocked_expensive += 1

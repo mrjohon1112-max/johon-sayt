@@ -30,13 +30,13 @@ class MicroDripAntiSpamEngine:
       hisoblaydi — 30d/45d muddati tugaganlar o'rniga arzon Primary fermalardan cheksiz aylana (infinite loop) ishlaydi.
     """
 
-    # PREMIUM-FIRST (90%+ byudjet 30d Premium Refill ga, 365d baza minimal ulushda)
+    # PREMIUM-FIRST 825K TURBO (90%+ byudjet 30d+ Premium Refill ga, 365d baza minimal ulushda)
     # (Kunlar oralig'i: soatlik_prem, soatlik_365d_baza, soatlik_click, soatlik_views)
     HOURLY_CURVE = [
-        (1,  3,  900,  50,  40,  250),   # 1-3 kun: Yumshoq start (90%+ 30d Premium)
-        (4,  7,  1650, 60,  80,  400),   # 4-7 kun: Barqaror ko'tarilish (90%+ 30d Premium)
-        (8,  11, 2150, 60,  100, 500),   # 8-11 kun: Asosiy zarba (90%+ 30d Premium)
-        (12, 14, 1500, 40,  100, 500),   # 12-14 kun: 500K ga yetkazish
+        (1,  3,  2200, 60,  80,  400),   # 1-3 kun: 50K–65K/kun xavfsiz oqimga mos start
+        (4,  7,  3000, 70,  100, 500),   # 4-7 kun: 75K–95K/kun o'sish
+        (8,  11, 3800, 70,  120, 600),   # 8-11 kun: 95K–115K/kun asosiy zarba
+        (12, 30, 4200, 60,  120, 600),   # 12+ kun: 825K sof Premiumga yetkazish
     ]
     # 500K ga yetgach avtomatik ushlab turish (30d o'rnini 72h oldin yopib borish)
     HOLD_500K_HOURLY = (700, 25, 80, 400)
@@ -157,8 +157,8 @@ class MicroDripAntiSpamEngine:
         """
         ripen = self.get_exact_ripen_stats()
         live_prem = ripen["ripe_48h_plus"] + ripen["ripening_in_progress"]
-        # Qat'iy sof Premium maqsadi: HOLD faqat live_prem >= 665,000 bo'lgandagina yopiladi (base_365d alohida!)
-        prem_goal = max(665_000, int(target_prem_total))
+        # Qat'iy sof Premium maqsadi: HOLD faqat live_prem >= 825,000 bo'lgandagina yopiladi (base_365d alohida!)
+        prem_goal = max(825_000, int(target_prem_total))
         prem_remaining = max(0, prem_goal - live_prem)
         in_hold_mode = (live_prem >= prem_goal) and (boost_hourly_extra <= 0)
 

@@ -1354,10 +1354,10 @@ class FailoverAutopilot16:
                     continue
 
                 # QAT'IY HAQIQIY TELEGRAM PREMIUM HIMOYASI:
-                # LordOfPanels ID 3938 ([Premium Quality]) yoki soxta Premium xizmatlar HECH QACHON o'tmasin!
+                # LordOfPanels FAQAT base_365d va views uchun ishlasin — Premiumga umuman kirmasin!
                 if tier in ("45d", "30d", "20d", "15d"):
-                    sid_int = int(s.get("service_id", 0))
-                    if sid_int == 3938 and "lordofpanels" in f"{s.get('name', '')} {s.get('api_url', '')}".lower():
+                    f_blob = f"{s.get('name', '')} {s.get('api_url', '')}".lower()
+                    if "lordofpanels" in f_blob or "thelordofthepanels" in f_blob:
                         continue
                     if s.get("service_name") and not is_real_telegram_premium_service(str(s.get("service_name", ""))):
                         continue
@@ -1776,24 +1776,18 @@ class FailoverAutopilot16:
             f"🧬 Pishgan (48h+): {ripen['ripe_48h_plus']:,} | Pishmoqda: {ripen['ripening_in_progress']:,} | Sarf: ${spent:.3f}",
         ])
 
-    def get_effective_daily_budget(self, target_prem_total: int = 665_000) -> tuple[float, str]:
+    def get_effective_daily_budget(self, target_prem_total: int = 825_000) -> tuple[float, str]:
         """
-        ZERO-WASTE BYUDJET VA TEZLIK QULFI:
-        - HOLD rejimi ($18.67/kun) faqat sof Premium (live_prem) >= 665,000 ga yetgandagina yoqiladi (base_365d alohida).
-        - 19-dekabr 18:00 gacha -> Yumshoq Start ($40/kun — 32K–35K/kun).
-        - 19-dekabr 18:00 dan -> 5-ferma teng taqsimot ($85–$90/kun).
+        825K SOF PREMIUM BYUDJET VA TEZLIK QULFI:
+        - HOLD rejimi ($18.67/kun) faqat sof Premium (live_prem, user.is_premium==True) >= 825,000 ga yetgandagina yoqiladi.
+        - Yumshoq Start ($40/kun) tormozi olib tashlandi -> $160.00/kun (31-dekabrga 825K Turbo rejim).
         """
         ripen = self.drip_engine.get_exact_ripen_stats()
         live_prem = ripen["ripe_48h_plus"] + ripen["ripening_in_progress"]
-        prem_goal = max(665_000, int(target_prem_total))
+        prem_goal = max(825_000, int(target_prem_total))
         if live_prem >= prem_goal:
             return 18.67, f"HOLD ($18.67/kun — {prem_goal // 1000}K sof Premium saqlash)"
-
-        now_dt = datetime.now(TASHKENT_TZ)
-        full_ramp_start = datetime(2026, 12, 19, 18, 0, tzinfo=TASHKENT_TZ)
-        if now_dt < full_ramp_start:
-            return 40.00, "Yumshoq Start ($40/kun — 32K–35K/kun)"
-        return 90.00, "5-Ferma Teng Taqsimot ($85–$90/kun)"
+        return 160.00, "825K Turbo Rejim ($160/kun)"
 
     def get_primary_5_balances_str(self, bal_info: Dict[str, Any]) -> str:
         """5 ta asosiy PRIMARY ferma (LordOfPanels, 1xPanel, PRM4U, N1Panel, ProSmm) balanslarini aniq ko'rsatadi."""
@@ -1984,8 +1978,8 @@ class FailoverAutopilot16:
         eff_raqib_who = comp_who if comp_boost >= gs_boost else gs_reason
 
         live_prem_now = int(ripen["ripe_48h_plus"]) + int(ripen["ripening_in_progress"])
-        prem_goal_now = max(665_000, int(st.get("target_prem_total", 665_000)))
-        net_665k_rem = max(0, prem_goal_now - live_prem_now)
+        prem_goal_now = max(825_000, int(st.get("target_prem_total", 825_000)))
+        net_825k_rem = max(0, prem_goal_now - live_prem_now)
         real_v = self.drip_engine.get_real_verified_premium_stats()
         daily_lines = [
             f"• {d['date']}: ⭐ Pishgan(48h+): {d['prem_ripe']:,} | ⏳ Pishmoqda(<48h): {d['prem_ripening']:,} | 👤 Oddiy: {d['regular']:,}"
@@ -1994,7 +1988,7 @@ class FailoverAutopilot16:
 
         return "\n".join([
             f"📊 JONLI AVTOPILOT HOLATI — ZERO-WASTE ({now_tashkent()})",
-            f"• Holat: {paused_txt} | Real (Net) 665K Premium ⭐: {live_prem_now:,} / {prem_goal_now:,} (qoldi: {net_665k_rem:,}) | 365d Baza: alohida",
+            f"• Holat: {paused_txt} | Real (Net) 825K Premium ⭐: {live_prem_now:,} / {prem_goal_now:,} (qoldi: {net_825k_rem:,}) | 365d Baza: alohida",
             f"• Bosqich (Avto-NITRO): {nitro_line} (O'rta NITRO: $2.01–$2.80 | To'liq NITRO: $2.81–$4.00)",
             f"• TOP-1 Qulf: {rank1_line} | Qalqon: {shield_line}",
             f"• {self.get_global_search_timer_line()}",
@@ -2023,10 +2017,10 @@ class FailoverAutopilot16:
             self.format_mini_pool_165k_block(bal_info=bal),
         ])
 
-    # ── MINI_POOL_165K (2026-12-21 dan parallel ishga tushadigan 8 kanal / 6 panel) ──
+    # ── MINI_POOL_165K (HOZIROQ faol — 21-dekabr qulfi yechildi, 8 kanal / 6 panel) ──
     MINI_POOL_NAME = "MINI_POOL_165K"
     MINI_POOL_TARGET_TOTAL = 165_000
-    MINI_POOL_START_DT = datetime(2026, 12, 21, 0, 0, tzinfo=TASHKENT_TZ)
+    MINI_POOL_START_DT = datetime(2026, 12, 19, 0, 0, tzinfo=TASHKENT_TZ)
     # (domain_key, service_id, panel_label, quota, rate_hint, shared_with_main)
     MINI_POOL_CHANNELS = [
         ("nicesmmpanel", 224, "NiceSmmPanel", 20_000, 1.610, False),
@@ -2158,34 +2152,29 @@ class FailoverAutopilot16:
             lines.append(f"• ⚠️ Pauzada: {', '.join(st['paused_channels'][:4])}")
         return "\n".join(lines)
 
-    # ── XAVFSIZ KUNLIK OQIM NAZORATI (Ramp-1 + MINI_POOL_165K birgalikda) ──
+    # ── XAVFSIZ KUNLIK OQIM NAZORATI (Ramp-1 + MINI_POOL_165K birgalikda — 825K Turbo) ──
     @staticmethod
     def compute_safe_daily_member_cap(members: int) -> tuple[int, str]:
         """
-        Guruhning joriy a'zolar soniga qarab kunlik xavfsiz o'sish chegarasi:
-        - <45K / 45K–70K a'zo: 32,000 – 35,000 / kun
-        - 70K–100K a'zo: 40,000 – 48,000 / kun
-        - 100K–150K a'zo: 48,000 – 55,000 / kun
-        - 150K+ a'zo: 60,000 – 80,000 / kun
+        Guruhning joriy a'zolar soniga qarab kunlik xavfsiz o'sish chegarasi (31-dekabrgacha 825K):
+        - <60K / 60K–100K a'zo: 50,000 – 65,000 / kun
+        - 100K–200K a'zo: 75,000 – 95,000 / kun
+        - 200K+ a'zo: 95,000 – 115,000 / kun
         """
         m = max(0, int(members))
-        if m < 45_000:
-            return 32_000, "<45K -> 32K/kun"
-        if m < 70_000:
-            ratio = (m - 45_000) / 25_000.0
-            cap = int(round((32_000 + ratio * 3_000) / 500.0) * 500)
-            return max(32_000, min(35_000, cap)), "45K–70K -> 32K–35K/kun"
+        if m < 60_000:
+            return 50_000, "<60K -> 50K/kun"
         if m < 100_000:
-            ratio = (m - 70_000) / 30_000.0
-            cap = int(round((40_000 + ratio * 8_000) / 500.0) * 500)
-            return max(40_000, min(48_000, cap)), "70K–100K -> 40K–48K/kun"
-        if m < 150_000:
-            ratio = (m - 100_000) / 50_000.0
-            cap = int(round((48_000 + ratio * 7_000) / 500.0) * 500)
-            return max(48_000, min(55_000, cap)), "100K–150K -> 48K–55K/kun"
-        ratio = min(1.0, (m - 150_000) / 150_000.0)
-        cap = int(round((60_000 + ratio * 20_000) / 500.0) * 500)
-        return max(60_000, min(80_000, cap)), "150K+ -> 60K–80K/kun"
+            ratio = (m - 60_000) / 40_000.0
+            cap = int(round((50_000 + ratio * 15_000) / 500.0) * 500)
+            return max(50_000, min(65_000, cap)), "60K–100K -> 50K–65K/kun"
+        if m < 200_000:
+            ratio = (m - 100_000) / 100_000.0
+            cap = int(round((75_000 + ratio * 20_000) / 500.0) * 500)
+            return max(75_000, min(95_000, cap)), "100K–200K -> 75K–95K/kun"
+        ratio = min(1.0, (m - 200_000) / 200_000.0)
+        cap = int(round((95_000 + ratio * 20_000) / 500.0) * 500)
+        return max(95_000, min(115_000, cap)), "200K+ -> 95K–115K/kun"
 
     def get_safe_daily_member_flow_status(self) -> Dict[str, Any]:
         today = today_str()
