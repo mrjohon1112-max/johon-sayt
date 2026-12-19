@@ -157,20 +157,19 @@ class MicroDripAntiSpamEngine:
         """
         ripen = self.get_exact_ripen_stats()
         live_prem = ripen["ripe_48h_plus"] + ripen["ripening_in_progress"]
-        prem_remaining = max(0, int(target_prem_total) - live_prem)
-        # 665K maqsad faqat yuborilgan buyurtmaga emas, guruhdagi REAL (net) a'zolar soniga qarab yopiladi!
-        net_member_goal = max(665_000, int(target_prem_total))
-        real_members_reached = (int(current_members) >= net_member_goal) if int(current_members) > 0 else False
-        in_hold_mode = (prem_remaining <= 0) and real_members_reached and (boost_hourly_extra <= 0)
+        # Qat'iy sof Premium maqsadi: HOLD faqat live_prem >= 665,000 bo'lgandagina yopiladi (base_365d alohida!)
+        prem_goal = max(665_000, int(target_prem_total))
+        prem_remaining = max(0, prem_goal - live_prem)
+        in_hold_mode = (live_prem >= prem_goal) and (boost_hourly_extra <= 0)
 
         if monopoly_rank1_locked and in_hold_mode:
             h_prem, h_base, h_click, h_views = self.MONOPOLY_HOURLY
-            stage_label = f"HOLD_{target_prem_total // 1000}K_RANK1"
+            stage_label = f"HOLD_{prem_goal // 1000}K_RANK1"
         elif in_hold_mode:
-            # Maqsadga yetildi -> target_prem_total ni 30 kunlik siklda ushlab turish
-            hold_prem = max(700, round(target_prem_total / (30.0 * 24.0)))
+            # Maqsadga yetildi -> prem_goal (665K+ sof Premium) ni 30 kunlik siklda ushlab turish
+            hold_prem = max(700, round(prem_goal / (30.0 * 24.0)))
             h_prem, h_base, h_click, h_views = hold_prem, 100, 190, 1350
-            stage_label = f"HOLD_{target_prem_total // 1000}K"
+            stage_label = f"HOLD_{prem_goal // 1000}K"
         elif boost_hourly_extra > 0:
             # 2-bosqich (/plus300k yoki /plus400k) 7-9 kunlik kuchaytirish
             hold_prem = max(700, round(500_000 / (30.0 * 24.0)))

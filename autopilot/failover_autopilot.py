@@ -1755,21 +1755,18 @@ class FailoverAutopilot16:
             f"🧬 Pishgan (48h+): {ripen['ripe_48h_plus']:,} | Pishmoqda: {ripen['ripening_in_progress']:,} | Sarf: ${spent:.3f}",
         ])
 
-    def get_effective_daily_budget(self, target_prem_total: int = 500_000) -> tuple[float, str]:
+    def get_effective_daily_budget(self, target_prem_total: int = 665_000) -> tuple[float, str]:
         """
         ZERO-WASTE BYUDJET VA TEZLIK QULFI:
-        - HOLD rejimi ($18.67/kun) faqat 500K tirik/pishgan Premium VA guruhda real >= 665,000 (net) a'zo bo'lgach yoqiladi.
+        - HOLD rejimi ($18.67/kun) faqat sof Premium (live_prem) >= 665,000 ga yetgandagina yoqiladi (base_365d alohida).
         - 19-dekabr 18:00 gacha -> Yumshoq Start ($40/kun — 32K–35K/kun).
         - 19-dekabr 18:00 dan -> 5-ferma teng taqsimot ($85–$90/kun).
         """
         ripen = self.drip_engine.get_exact_ripen_stats()
         live_prem = ripen["ripe_48h_plus"] + ripen["ripening_in_progress"]
-        with self._lock, self._connect() as conn:
-            m_row = conn.execute("SELECT last_members FROM autopilot_state WHERE id = 1").fetchone()
-            real_members = int(m_row["last_members"]) if (m_row and m_row["last_members"]) else 0
-        net_goal = max(665_000, int(target_prem_total))
-        if live_prem >= max(100_000, int(target_prem_total)) and real_members >= net_goal:
-            return 18.67, f"HOLD ($18.67/kun — {net_goal // 1000}K real net saqlash)"
+        prem_goal = max(665_000, int(target_prem_total))
+        if live_prem >= prem_goal:
+            return 18.67, f"HOLD ($18.67/kun — {prem_goal // 1000}K sof Premium saqlash)"
 
         now_dt = datetime.now(TASHKENT_TZ)
         full_ramp_start = datetime(2026, 12, 19, 18, 0, tzinfo=TASHKENT_TZ)
@@ -1965,11 +1962,12 @@ class FailoverAutopilot16:
         eff_raqib_mult = max(comp_boost, gs_boost)
         eff_raqib_who = comp_who if comp_boost >= gs_boost else gs_reason
 
-        real_members_now = int(flow_st.get("members") or 0)
-        net_665k_rem = max(0, 665_000 - real_members_now)
+        live_prem_now = int(ripen["ripe_48h_plus"]) + int(ripen["ripening_in_progress"])
+        prem_goal_now = max(665_000, int(st.get("target_prem_total", 665_000)))
+        net_665k_rem = max(0, prem_goal_now - live_prem_now)
         return "\n".join([
             f"📊 JONLI AVTOPILOT HOLATI — ZERO-WASTE ({now_tashkent()})",
-            f"• Holat: {paused_txt} | Real (Net) 665K maqsad: {real_members_now:,} / 665,000 (qoldi: {net_665k_rem:,})",
+            f"• Holat: {paused_txt} | Real (Net) 665K Premium: {live_prem_now:,} / {prem_goal_now:,} (qoldi: {net_665k_rem:,}) | 365d Baza: alohida",
             f"• Bosqich (Avto-NITRO): {nitro_line} (O'rta NITRO: $2.01–$2.80 | To'liq NITRO: $2.81–$4.00)",
             f"• TOP-1 Qulf: {rank1_line} | Qalqon: {shield_line}",
             f"• {self.get_global_search_timer_line()}",
