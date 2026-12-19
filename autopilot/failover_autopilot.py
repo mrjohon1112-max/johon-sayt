@@ -1752,15 +1752,14 @@ class FailoverAutopilot16:
             if is_p == 0:
                 rem_non_prem_budget = max(0.0, rem_non_prem_budget - sp)
 
-        # Net-Growth Auto-Compensation: chiqib ketgan (minus) o'rnini xavfsiz limit va byudjet ichida + bilan qoplash
-        if rem_safe_members >= 10 and (rem_budget - spent) > 0.05:
+        # Net-Growth Auto-Compensation: chiqib ketgan (minus) o'rnini KUNLIK LIMITDAN OZOD (BYPASS) holda + bilan qoplash
+        if (rem_budget - spent) > 0.05:
             c_logs, c_fvs, c_sp, c_disp = self._fulfill_compensation_queue(
-                slots, rem_budget - spent, rem_safe_members, now_ts, t_str, today
+                slots, rem_budget - spent, 0, now_ts, t_str, today
             )
             all_logs.extend(c_logs)
             all_failovers.extend(c_fvs)
             spent += c_sp
-            rem_safe_members = max(0, rem_safe_members - c_disp)
 
         if not all_logs and not all_failovers:
             return None
@@ -2410,18 +2409,17 @@ class FailoverAutopilot16:
         for tg_name in ("prem", "base_365d"):
             group_rows = [r for r in pending_rows if r["tier_group"] == tg_name]
             need_total = sum(max(0, int(r["qty_needed"]) - int(r["qty_filled"])) for r in group_rows)
-            if need_total < 10 or rem_safe_members < 10 or (rem_budget - total_spent) <= 0.05:
+            if need_total < 10 or (rem_budget - total_spent) <= 0.05:
                 continue
 
-            qty_to_fill = min(need_total, rem_safe_members, 500)
+            # Qoplash (replacement) kunlik safe flow throttle dan to'liq ozod (bypass)
+            qty_to_fill = min(need_total, 500)
             if tg_name == "prem":
-                # Faqat eng toza faol 30d Premium panellar (LordOfPanels, SmmCloud, IgProvider — 1xPanel chetlab o'tiladi!)
+                # Barcha toza faol 30d/45d Refill Premium panellar (eng arzonidan boshlab)
                 cands = [
                     s for s in slots
                     if s["tier"] in ("30d", "45d")
                     and s.get("refill")
-                    and "1xpanel" not in f"{s.get('name', '')} {s.get('api_url', '')}".lower()
-                    and any(k in f"{s.get('name', '')} {s.get('api_url', '')}".lower() for k in ("lordofpanels", "smmcloud", "igprovider"))
                 ]
                 is_p = 1
             else:
@@ -2451,8 +2449,7 @@ class FailoverAutopilot16:
                             left_to_credit -= add
                 total_spent += sp
                 total_disp += disp
-                rem_safe_members = max(0, rem_safe_members - disp)
-                logs.append(f"♻️ Auto-Qoplash (+{disp:,} {tg_name}):")
+                logs.append(f"♻️ Auto-Qoplash (+{disp:,} {tg_name} | Bypass):")
                 logs.extend(lgs)
             failovers.extend(fvs)
 
