@@ -981,7 +981,7 @@ def audit_all_panels_live_30d_4usd() -> None:
             return b_out, c_out, rows
 
         try:
-            bal_res = post_form(url, {"key": key, "action": "balance"}, timeout=20)
+            bal_res = api_post(url, key, {"action": "balance"}, timeout=20.0)
             if isinstance(bal_res, dict) and "error" in bal_res:
                 b_out.append(f"[AUDIT_BROKEN] {name} | {site} | Sabab: {bal_res.get('error')}")
                 return b_out, c_out, rows
@@ -992,7 +992,7 @@ def audit_all_panels_live_30d_4usd() -> None:
             return b_out, c_out, rows
 
         try:
-            svcs = post_form(url, {"key": key, "action": "services"}, timeout=25)
+            svcs = api_post(url, key, {"action": "services"}, timeout=25.0)
             if not isinstance(svcs, list):
                 b_out.append(f"[AUDIT_BROKEN] {name} | {site} | Sabab: services javobi noto'g'ri ({str(svcs)[:60]})")
                 return b_out, c_out, rows
