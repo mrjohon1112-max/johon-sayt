@@ -280,7 +280,6 @@ def main() -> None:
 
     bot.purge_fake_premium_and_blacklist()
     bot.audit_real_telegram_premium_joins()
-    scan_all_real_premium_under_2usd(max_rate_usd=2.00)
 
     if not target_link:
         print("[autopilot] TARGET_LINK hali sozlanmagan.", flush=True)
@@ -298,7 +297,11 @@ def main() -> None:
             except Exception as exc:
                 print(f"[anti_raid] tick xato: {exc}", flush=True)
     threading.Thread(target=_cleaner_ticker, daemon=True).start()
-    start_smmdevil_744_drip(db_path=db_path, target_link=target_link, tg=tg, chunk_qty=750)
+    # SmmDevil #744 ($0.427) KARANTIN / PAUZA — faqat SMMDEVIL_744_DRIP_ENABLED=true bo'lganda yoqiladi
+    if os.environ.get("SMMDEVIL_744_DRIP_ENABLED", "false").strip().lower() in ("1", "true", "yes"):
+        start_smmdevil_744_drip(db_path=db_path, target_link=target_link, tg=tg, chunk_qty=750)
+    else:
+        print("[smmdevil_744] KARANTIN / PAUZA — avtomatik oqim to'xtatilgan (faqat qo'lda test uchun).", flush=True)
     bot.run_forever()
 
 

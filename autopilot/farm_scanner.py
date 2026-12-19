@@ -58,16 +58,17 @@ RAW_16_FARMS = load_configured_farms()
 # 6. N1Panel (ID 3662, $1.87, Max 100K)
 PRIMARY_5_FARM_KEYS = ("lordofpanels", "1xpanel", "snmspeedpanel", "mrsmm", "nicesmmpanel", "n1panel", "smmcloud", "caspersmm", "igprovider")
 
-# Aniq pin qilingan ASOSIY 30d Premium ID'lar (domain substring -> [service_ids])
+# Aniq pin qilingan ASOSIY 30d+ haqiqiy Premium ID'lar (<= $2.00/1K, domain substring -> [service_ids])
 # DIQQAT:
 # - LordOfPanels ID 3938 ([Premium Quality] = oddiy a'zo!) bloklandi
 # - N1Panel ID 3662 (20% PREMIUM + 80% REGULAR = 80% oddiy aralash!) bloklandi
 # - SmmCloud ID 8809 (Telegram Members [China] — nomida Premium yo'q!) bloklandi
+# - SmmDevil ID 744 ($0.427) KARANTIN / TEST_ONLY zaxirasida qoladi (ASOSIY ga qo'shilmaydi)
 PINNED_PRIMARY_30D: Dict[str, List[int]] = {
+    "igprovider": [2950, 5125, 5126],
+    "1xpanel": [566, 949, 767, 750, 787, 814, 239],
+    "snmspeedpanel": [2096, 1845, 1824],
     "smmcloud": [9225],
-    "1xpanel": [566, 750],
-    "snmspeedpanel": [2096],
-    "igprovider": [2950, 5125],
     "mrsmm": [2654],
     "nicesmmpanel": [224, 22161],
     "caspersmm": [24366, 24513],
@@ -111,6 +112,8 @@ BLOCKED_SERVICE_IDS: Dict[str, set] = {
     "lordofpanels": {3938},
     "n1panel": {3662},
     "smmcloud": {8809},
+    "bayievi": {4003},
+    "1xpanel": {14121},
     "motherpannel": {8417},
     "nicesmmpanel": {24149, 20700},
     "caspersmm": {24679, 24707, 24683, 24711, 24687, 24680},
