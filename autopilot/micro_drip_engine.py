@@ -416,23 +416,78 @@ class MicroDripAntiSpamEngine:
             )
             return True
 
-    def get_exact_ripen_stats(self) -> Dict[str, int]:
-        """Nechta Premium to'liq pishgan (48h+) va nechtasi hozir pishish jarayonida ekanini (drop ayirilgan) qaytaradi."""
+    def get_real_verified_premium_stats(self) -> Dict[str, Any]:
+        """
+        Telegram API chat_member orqali user_joins jadvaliga yozilgan HAQIQIY yulduzchali
+        (is_premium = 1, status = 'joined') a'zolarni 48h+ (Pishgan), <48h (Pishmoqda),
+        oddiy (yulduzchasiz) va kunma-kun (Toshkent sanasi) bo'yicha aniq hisoblaydi.
+        """
         now_ts = time.time()
+        ripe_cutoff = now_ts - 48 * 3600
+        daily_map: Dict[str, Dict[str, int]] = {}
+        ripe_real = 0
+        ripening_real = 0
+        regular_active = 0
+        left_prem = 0
+
         with self._lock, self._connect() as conn:
-            ripe = int(conn.execute(
-                "SELECT COALESCE(SUM(MAX(0, qty - dropped_qty)), 0) AS s FROM premium_ripen_ledger WHERE ripen_ts <= ? AND expires_ts > ?",
-                (now_ts, now_ts),
-            ).fetchone()["s"])
-            ripening = int(conn.execute(
-                "SELECT COALESCE(SUM(MAX(0, qty - dropped_qty)), 0) AS s FROM premium_ripen_ledger WHERE ripen_ts > ? AND expires_ts > ?",
-                (now_ts, now_ts),
-            ).fetchone()["s"])
+            has_uj = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='user_joins'"
+            ).fetchone()
+            if has_uj:
+                rows = conn.execute(
+                    "SELECT joined_ts, is_premium, status FROM user_joins"
+                ).fetchall()
+                for r in rows:
+                    st = str(r["status"] or "joined")
+                    is_p = int(r["is_premium"] or 0)
+                    jts = float(r["joined_ts"] or 0.0)
+                    if st != "joined":
+                        if is_p:
+                            left_prem += 1
+                        continue
+                    d_str = datetime.fromtimestamp(jts, tz=TASHKENT_TZ).strftime("%Y-%m-%d") if jts > 0 else "noma'lum"
+                    if d_str not in daily_map:
+                        daily_map[d_str] = {"prem_ripe": 0, "prem_ripening": 0, "regular": 0}
+                    if is_p:
+                        if jts <= ripe_cutoff:
+                            ripe_real += 1
+                            daily_map[d_str]["prem_ripe"] += 1
+                        else:
+                            ripening_real += 1
+                            daily_map[d_str]["prem_ripening"] += 1
+                    else:
+                        regular_active += 1
+                        daily_map[d_str]["regular"] += 1
+
+        daily_list = [
+            {"date": d, **daily_map[d]}
+            for d in sorted(daily_map.keys())
+        ]
+        return {
+            "ripe_48h_plus": ripe_real,
+            "ripening_in_progress": ripening_real,
+            "total_real_premium": ripe_real + ripening_real,
+            "regular_active": regular_active,
+            "left_premium": left_prem,
+            "daily_breakdown": daily_list,
+        }
+
+    def get_exact_ripen_stats(self) -> Dict[str, int]:
+        """Bundan buyon live_prem (Pishgan 48h+ / Pishmoqda <48h) FAQAT Telegram API orqali tasdiqlangan haqiqiy yulduzchali (is_premium=1, status='joined') a'zolardan hisoblanadi."""
+        now_ts = time.time()
+        real = self.get_real_verified_premium_stats()
+        with self._lock, self._connect() as conn:
             exp_72h = int(conn.execute(
                 "SELECT COALESCE(SUM(MAX(0, qty - dropped_qty)), 0) AS s FROM premium_ripen_ledger WHERE expires_ts > ? AND expires_ts <= ?",
                 (now_ts, now_ts + 72 * 3600),
             ).fetchone()["s"])
-        return {"ripe_48h_plus": ripe, "ripening_in_progress": ripening, "expiring_72h": exp_72h}
+        return {
+            "ripe_48h_plus": int(real["ripe_48h_plus"]),
+            "ripening_in_progress": int(real["ripening_in_progress"]),
+            "expiring_72h": exp_72h,
+            "regular_active": int(real["regular_active"]),
+        }
 
     def get_pool_ripen_stats(self, pool: str) -> Dict[str, int]:
         """Berilgan pool (masalan MINI_POOL_165K) bo'yicha 48h+ pishgan, 72h+ tasdiqlangan va 72h tugaydigan sonini qaytaradi."""

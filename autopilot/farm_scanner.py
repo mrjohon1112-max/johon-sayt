@@ -59,8 +59,8 @@ RAW_16_FARMS = load_configured_farms()
 PRIMARY_5_FARM_KEYS = ("lordofpanels", "1xpanel", "snmspeedpanel", "mrsmm", "nicesmmpanel", "n1panel", "smmcloud", "caspersmm", "igprovider")
 
 # Aniq pin qilingan ASOSIY 30d Premium ID'lar (domain substring -> [service_ids])
+# DIQQAT: LordOfPanels ID 3938 ([Premium Quality] = oddiy a'zo!) olib tashlandi va BLOCKED_SERVICE_IDS ga qo'shildi!
 PINNED_PRIMARY_30D: Dict[str, List[int]] = {
-    "thelordofthepanels": [3938],
     "smmcloud": [8809, 9225],
     "1xpanel": [566, 750],
     "snmspeedpanel": [2096],
@@ -105,6 +105,8 @@ PINNED_TEST_ONLY_30D: Dict[str, List[int]] = {
 
 # Butunlay bloklangan ID'lar (na asosiy, na nitro, na test)
 BLOCKED_SERVICE_IDS: Dict[str, set] = {
+    "thelordofthepanels": {3938},
+    "lordofpanels": {3938},
     "motherpannel": {8417},
     "nicesmmpanel": {24149, 20700},
     "caspersmm": {24679, 24707, 24683, 24711, 24687, 24680},
@@ -259,7 +261,57 @@ def has_refill_support(item: Dict[str, Any], srv_name: str) -> bool:
     return any(k in low for k in ("refill", "гарант", "non drop", "nondrop", "no drop", "без спис"))
 
 
-def classify_service(name: str) -> Optional[tuple[str, int]]:
+# QAT'IY HAQIQIY TELEGRAM PREMIUM FILTRI:
+# "[Premium Quality]" / "Premium Quality" / "High Quality" kabi oddiy a'zo marketing so'zlarini
+# haqiqiy Telegram Premium (yulduzchali) dan qat'iy ajratadi!
+FAKE_PREMIUM_QUALITY_RE = re.compile(
+    r"(\[\s*premium\s+quality\s*\]|premium\s+quality|high\s+quality|best\s+quality|super\s+quality|ultra\s+quality|hq\s+quality)",
+    re.IGNORECASE,
+)
+
+EXPLICIT_REAL_PREMIUM_RE = re.compile(
+    r"("
+    r"telegram\s+premium|tg\s+premium|"
+    r"premium\s+(members?|subscribers?|subs|users?|accounts?|followers?|joins?|channel\s+members?|group\s+members?)|"
+    r"(members?|subscribers?|subs|users?|accounts?)\s*[\[\(\|\-:/\s]*premium(?!\s+quality)|"
+    r"(30|45|60|90|15|14|20|7)\s*(d|day|days)\s+premium(?!\s+quality)|"
+    r"premium\s+(30|45|60|90|15|14|20|7)\s*(d|day|days)|"
+    r"телеграм\s+премиум|премиум\s+(подпис|участник|аккаунт|пользовател)|"
+    r"реальн\w*\s+премиум|tg\s+prem\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def is_real_telegram_premium_service(name: str, category: str = "") -> bool:
+    """
+    Haqiqiy Telegram Premium (yulduzchali) xizmat ekanini qat'iy tekshiradi.
+    'Premium Quality' / '[Premium Quality]' / 'High Quality' yozilgan oddiy a'zolarni
+    aniq 'Telegram Premium' / 'Premium Members' / 'Premium Subscribers' / '30 Days Premium'
+    bo'lmasa avtomatik rad etadi!
+    """
+    raw_name = str(name or "")
+    raw_cat = str(category or "")
+    # Avval marketing 'Premium Quality' iborasini olib tashlab tekshiramiz
+    cleaned_name = FAKE_PREMIUM_QUALITY_RE.sub(" ", raw_name)
+    cleaned_cat = FAKE_PREMIUM_QUALITY_RE.sub(" ", raw_cat)
+    cleaned_blob = f"{cleaned_name} {cleaned_cat}"
+
+    if FAKE_PREMIUM_QUALITY_RE.search(raw_name):
+        # Agar nomida 'Premium Quality' / 'High Quality' bo'lsa, faqat aniq real Premium iborasi bilan o'tadi
+        return bool(EXPLICIT_REAL_PREMIUM_RE.search(cleaned_blob))
+
+    if EXPLICIT_REAL_PREMIUM_RE.search(cleaned_blob):
+        return True
+
+    # Agar oddiy 'premium' / 'премиум' bo'lsa va 'quality' bilan bog'liq bo'lmasa:
+    low = cleaned_name.lower()
+    if ("premium" in low or "премиум" in low) and "quality" not in low:
+        return True
+    return False
+
+
+def classify_service(name: str, category: str = "") -> Optional[tuple[str, int]]:
     low = name.lower()
     if "telegram" not in low and "tg" not in low and "телеграм" not in low:
         return None
@@ -278,7 +330,7 @@ def classify_service(name: str) -> Optional[tuple[str, int]]:
     if not any(k in low for k in MEMBER_KEYWORDS):
         return None
 
-    if "premium" in low or "премиум" in low:
+    if is_real_telegram_premium_service(name, category):
         if "45" in low or "60" in low or "90" in low:
             return ("45d", 45)
         if "30" in low:
@@ -398,8 +450,19 @@ def scan_single_farm(farm: Dict[str, str]) -> Dict[str, Any]:
             })
             continue
 
-        # 0b. Aniq pin qilingan ASOSIY 30d Premium ID'lar (<= $2.00/1K, YOQILGAN)
+        # 0b. Aniq pin qilingan ASOSIY 30d Premium ID'lar (<= $2.00/1K, YOQILGAN) — QAT'IY REAL PREMIUM TEKSHIRUVI!
         if sid in pinned_primary_ids and rate <= PRIMARY_CEILING_1K["30d"]:
+            if not is_real_telegram_premium_service(srv_name, srv_cat):
+                print(
+                    f"[FAKE_PREMIUM_BLOCKED] {farm['name']} | ID {sid} | ${rate:.3f}/1K | Nomi: {srv_name} | Cat: {srv_cat}",
+                    flush=True,
+                )
+                blocked_expensive += 1
+                continue
+            print(
+                f"[REAL_PREMIUM_VERIFIED] {farm['name']} | ID {sid} | ${rate:.3f}/1K | Nomi: {srv_name}",
+                flush=True,
+            )
             cancel_ok = bool(item.get("cancel")) or str(item.get("cancel", "")).lower() in ("true", "1", "yes")
             eff_max = min(max_cap, 500_000)
             fid_suffix = f"_{sid}" if len(pinned_primary_ids) > 1 else ""
@@ -429,8 +492,15 @@ def scan_single_farm(farm: Dict[str, str]) -> Dict[str, Any]:
             })
             continue
 
-        # 0c. Aniq pin qilingan ZAXIRA / NITRO 30d Premium ID'lar ($2.01-$4.00/1K)
+        # 0c. Aniq pin qilingan ZAXIRA / NITRO 30d Premium ID'lar ($2.01-$4.00/1K) — QAT'IY REAL PREMIUM TEKSHIRUVI!
         if sid in pinned_nitro_ids and rate <= MAX_RATES_1K["30d"]:
+            if not is_real_telegram_premium_service(srv_name, srv_cat):
+                print(
+                    f"[FAKE_PREMIUM_BLOCKED_NITRO] {farm['name']} | ID {sid} | ${rate:.3f}/1K | Nomi: {srv_name} | Cat: {srv_cat}",
+                    flush=True,
+                )
+                blocked_expensive += 1
+                continue
             cancel_ok = bool(item.get("cancel")) or str(item.get("cancel", "")).lower() in ("true", "1", "yes")
             eff_max = min(max_cap, 500_000)
             n_tier = classify_nitro_tier(rate, emergency_only=True)
@@ -462,7 +532,7 @@ def scan_single_farm(farm: Dict[str, str]) -> Dict[str, Any]:
             })
             continue
 
-        cat = classify_service(srv_name)
+        cat = classify_service(srv_name, srv_cat)
         if not cat:
             continue
         tier, dur_days = cat

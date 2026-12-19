@@ -23,6 +23,7 @@ from farm_scanner import (
     classify_nitro_tier,
     is_cis_geo_allowed,
     is_primary_5_farm,
+    is_real_telegram_premium_service,
     load_configured_farms,
     to_usd,
 )
@@ -1119,11 +1120,21 @@ class FailoverAutopilot16:
             for b in next_batches
         ] or ["• Hozircha pishish jarayonida partiya yo'q (yangi buyurtmalar yuborilganda 48h taymer ishga tushadi)"]
 
+        real_v = self.drip_engine.get_real_verified_premium_stats()
+        daily_lines = [
+            f"• {d['date']}: ⭐ Pishgan(48h+): {d['prem_ripe']:,} | ⏳ Pishmoqda(<48h): {d['prem_ripening']:,} | 👤 Oddiy: {d['regular']:,}"
+            for d in real_v["daily_breakdown"][-10:]
+        ] or ["• Hali jonli kirishlar qayd etilmagan"]
+
         return "\n".join([
-            f"🧬 48 SOATLIK PISHISH KONVEYERI ({now_tashkent()})",
-            f"• ✅ Pishgan Premium (48h+): {ripen['ripe_48h_plus']:,} ta",
-            f"• ⏳ Pishayotgan Premium (<48h): {ripen['ripening_in_progress']:,} ta",
+            f"🧬 48 SOATLIK HAQIQIY PREMIUM KONVEYERI ({now_tashkent()})",
+            f"• ✅ Pishgan haqiqiy Premium ⭐ (48h+): {real_v['ripe_48h_plus']:,} ta",
+            f"• ⏳ Pishayotgan haqiqiy Premium ⭐ (<48h): {real_v['ripening_in_progress']:,} ta",
+            f"• ⭐ Jami haqiqiy Premium: {real_v['total_real_premium']:,} | 👤 Oddiy (yulduzchasiz): {real_v['regular_active']:,}",
             f"• ♻️ 72 soatda tugaydigan (oldindan o'rin yopish): {ripen['expiring_72h']:,} ta",
+            "",
+            "📅 KUNMA-KUN HAQIQIY YULDUZCHALI PREMIUM:",
+            *daily_lines,
             "",
             "⏱️ Eng yaqin pishadigan partiyalar:",
             *batch_lines,
@@ -1340,6 +1351,15 @@ class FailoverAutopilot16:
                 ceiling = self.HARD_PRICE_CEILING.get(tier, 2.00)
                 if rate > ceiling:
                     continue
+
+                # QAT'IY HAQIQIY TELEGRAM PREMIUM HIMOYASI:
+                # LordOfPanels ID 3938 ([Premium Quality]) yoki soxta Premium xizmatlar HECH QACHON o'tmasin!
+                if tier in ("45d", "30d", "20d", "15d"):
+                    sid_int = int(s.get("service_id", 0))
+                    if sid_int == 3938 and "lordofpanels" in f"{s.get('name', '')} {s.get('api_url', '')}".lower():
+                        continue
+                    if s.get("service_name") and not is_real_telegram_premium_service(str(s.get("service_name", ""))):
+                        continue
 
                 # QAT'IY MDH/O'ZBEKISTON GEO-FILTRI (search_click va views uchun)
                 if tier in ("search_click", "views") and not is_cis_geo_allowed(str(s.get("service_name", ""))):
@@ -1965,9 +1985,15 @@ class FailoverAutopilot16:
         live_prem_now = int(ripen["ripe_48h_plus"]) + int(ripen["ripening_in_progress"])
         prem_goal_now = max(665_000, int(st.get("target_prem_total", 665_000)))
         net_665k_rem = max(0, prem_goal_now - live_prem_now)
+        real_v = self.drip_engine.get_real_verified_premium_stats()
+        daily_lines = [
+            f"• {d['date']}: ⭐ Pishgan(48h+): {d['prem_ripe']:,} | ⏳ Pishmoqda(<48h): {d['prem_ripening']:,} | 👤 Oddiy: {d['regular']:,}"
+            for d in real_v["daily_breakdown"][-7:]
+        ] or ["• Hali jonli kirishlar qayd etilmagan"]
+
         return "\n".join([
             f"📊 JONLI AVTOPILOT HOLATI — ZERO-WASTE ({now_tashkent()})",
-            f"• Holat: {paused_txt} | Real (Net) 665K Premium: {live_prem_now:,} / {prem_goal_now:,} (qoldi: {net_665k_rem:,}) | 365d Baza: alohida",
+            f"• Holat: {paused_txt} | Real (Net) 665K Premium ⭐: {live_prem_now:,} / {prem_goal_now:,} (qoldi: {net_665k_rem:,}) | 365d Baza: alohida",
             f"• Bosqich (Avto-NITRO): {nitro_line} (O'rta NITRO: $2.01–$2.80 | To'liq NITRO: $2.81–$4.00)",
             f"• TOP-1 Qulf: {rank1_line} | Qalqon: {shield_line}",
             f"• {self.get_global_search_timer_line()}",
@@ -1980,8 +2006,9 @@ class FailoverAutopilot16:
             f"• Bugun: {flow_st['sent_total_today']:,} / {flow_st['safe_daily_cap']:,} ta (Ramp-1: {flow_st['sent_main_today']:,} + MINI_POOL: {flow_st['sent_mini_today']:,})",
             f"• Holat: {flow_status_tag}",
             "",
-            "🧬 PREMIUM PISHISH (/48h batafsil):",
-            f"• ✅ Pishgan (48h+): {ripen['ripe_48h_plus']:,} | ⏳ Pishmoqda: {ripen['ripening_in_progress']:,} | ♻️ 72h: {ripen['expiring_72h']:,}",
+            "⭐ HAQIQIY TELEGRAM PREMIUM (user.is_premium=True | /48h batafsil):",
+            f"• ✅ Pishgan (48h+): {real_v['ripe_48h_plus']:,} | ⏳ Pishmoqda (<48h): {real_v['ripening_in_progress']:,} | 👤 Oddiy: {real_v['regular_active']:,} | ♻️ 72h: {ripen['expiring_72h']:,}",
+            *daily_lines,
             "",
             f"📦 SIG'IM (5 ta PRIMARY Refill | Blacklist: {cap_info['blacklisted_count']} ta):",
             f"• Bo'sh umumiy: {cap_info['total_available_cap']:,} | Premium: {cap_info['prem_available_cap']:,}",
@@ -2632,6 +2659,194 @@ class FailoverAutopilot16:
                 alerts.extend(fvs)
 
         return alerts
+
+    def purge_fake_premium_and_blacklist(self) -> Dict[str, Any]:
+        """
+        1) LordOfPanels ID 3938 ([Premium Quality] = oddiy a'zo) ni qora ro'yxatga (large_group_blacklist) qo'shadi.
+        2) farms_active.json dagi barcha Premium kanallarni is_real_telegram_premium_service() dan o'tkazib,
+           soxta Premium topilsa qora ro'yxatga kiritadi.
+        3) premium_ripen_ledger dan ID 3938 (va boshqa aniqlangan soxta Premiumlar) orqali yuborilgan
+           barcha sonlarni ayirib tashlab, haqiqiy live_prem ni qayta hisoblaydi.
+        """
+        before = self.drip_engine.get_exact_ripen_stats()
+        before_live = int(before["ripe_48h_plus"]) + int(before["ripening_in_progress"])
+        slots = self._load_slots()
+        fake_farm_ids = {"f07_30d", "f07_30d_3938"}
+        fake_service_ids = {3938}
+        audited_fake: List[str] = []
+
+        for s in slots:
+            if s.get("tier") in ("45d", "30d", "20d", "15d") and not s.get("test_only"):
+                sname = str(s.get("service_name", ""))
+                sid = int(s.get("service_id", 0))
+                if (sid == 3938 and "lordofpanels" in f"{s.get('name', '')} {s.get('api_url', '')}".lower()) or (
+                    sname and not is_real_telegram_premium_service(sname)
+                ):
+                    fake_farm_ids.add(str(s["farm_id"]))
+                    fake_service_ids.add(sid)
+                    audited_fake.append(f"{s['name']} (ID {sid}): {sname}")
+
+        purged_rows = 0
+        purged_qty = 0
+        with self._lock, self._connect() as conn:
+            # 1. Blacklist LordOfPanels ID 3938 + any detected fake Premiums
+            self._blacklist_large_group(
+                conn, "f07_30d", 3938, "7. LordOfPanels [30d #3938]",
+                "FAKE_PREMIUM: [Premium Quality] oddiy a'zo — Premium ro'yxatidan chiqarildi",
+            )
+            self._blacklist_large_group(
+                conn, "f07_30d_3938", 3938, "7. LordOfPanels [30d #3938]",
+                "FAKE_PREMIUM: [Premium Quality] oddiy a'zo — Premium ro'yxatidan chiqarildi",
+            )
+
+            # 2. failover_orders dan fake service_id buyurtmalarini topish
+            ph = ",".join("?" for _ in fake_service_ids)
+            fake_oids = {
+                str(r["order_id"])
+                for r in conn.execute(
+                    f"SELECT order_id FROM failover_orders WHERE service_id IN ({ph}) AND is_premium = 1",
+                    tuple(fake_service_ids),
+                ).fetchall()
+            }
+            # Shuningdek LordOfPanels 30d buyurtmalarini ham qo'shamiz
+            for r in conn.execute(
+                "SELECT order_id FROM failover_orders WHERE LOWER(farm_name) LIKE '%lordofpanels%' AND tier = '30d'"
+            ).fetchall():
+                fake_oids.add(str(r["order_id"]))
+
+            # 3. premium_ripen_ledger dan barcha soxta Premium yozuvlarini tozalash
+            has_rl = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='premium_ripen_ledger'"
+            ).fetchone()
+            if has_rl:
+                if fake_oids:
+                    ph_o = ",".join("?" for _ in fake_oids)
+                    row_o = conn.execute(
+                        f"SELECT COUNT(*) AS c, COALESCE(SUM(MAX(0, qty - dropped_qty)), 0) AS q FROM premium_ripen_ledger WHERE order_id IN ({ph_o})",
+                        tuple(fake_oids),
+                    ).fetchone()
+                    purged_rows += int(row_o["c"])
+                    purged_qty += int(row_o["q"])
+                    conn.execute(f"DELETE FROM premium_ripen_ledger WHERE order_id IN ({ph_o})", tuple(fake_oids))
+
+                row_n = conn.execute(
+                    """
+                    SELECT COUNT(*) AS c, COALESCE(SUM(MAX(0, qty - dropped_qty)), 0) AS q
+                    FROM premium_ripen_ledger
+                    WHERE farm_id IN ('f07_30d', 'f07_30d_3938')
+                       OR LOWER(farm_name) LIKE '%3938%'
+                       OR (LOWER(farm_name) LIKE '%lordofpanels%' AND tier = '30d')
+                    """
+                ).fetchone()
+                if row_n and int(row_n["c"]) > 0:
+                    purged_rows += int(row_n["c"])
+                    purged_qty += int(row_n["q"])
+                    conn.execute(
+                        """
+                        DELETE FROM premium_ripen_ledger
+                        WHERE farm_id IN ('f07_30d', 'f07_30d_3938')
+                           OR LOWER(farm_name) LIKE '%3938%'
+                           OR (LOWER(farm_name) LIKE '%lordofpanels%' AND tier = '30d')
+                        """
+                    )
+
+            # failover_orders da ID 3938 ni is_premium = 0 qilib belgilab qo'yish (tarix buzilmasin, lekin Premium emas)
+            if fake_oids:
+                ph_o = ",".join("?" for _ in fake_oids)
+                conn.execute(f"UPDATE failover_orders SET is_premium = 0 WHERE order_id IN ({ph_o})", tuple(fake_oids))
+
+        after = self.drip_engine.get_exact_ripen_stats()
+        after_live = int(after["ripe_48h_plus"]) + int(after["ripening_in_progress"])
+        print(
+            f"[FAKE_PREMIUM_PURGE] Blacklisted=ID 3938 | Purged rows={purged_rows} | Purged qty={purged_qty:,} | "
+            f"live_prem: {before_live:,} -> {after_live:,} (48h+={after['ripe_48h_plus']:,}, ripening={after['ripening_in_progress']:,})",
+            flush=True,
+        )
+        return {
+            "purged_rows": purged_rows,
+            "purged_qty": purged_qty,
+            "before_live_prem": before_live,
+            "after_live_prem": after_live,
+            "audited_fake": audited_fake,
+        }
+
+    def audit_real_telegram_premium_joins(self) -> Dict[str, Any]:
+        """
+        Telegram API chat_member orqali user_joins jadvaliga yozilgan real kirishlardan
+        user.is_premium == True (yulduzchali) foizini umumiy va ferma bo'yicha hisoblaydi.
+        """
+        now_ts = time.time()
+        cutoff_24h = now_ts - 24 * 3600
+        out: Dict[str, Any] = {
+            "all_total": 0, "all_prem": 0, "all_pct": 0.0,
+            "h24_total": 0, "h24_prem": 0, "h24_pct": 0.0,
+            "by_farm": [],
+        }
+        with self._lock, self._connect() as conn:
+            has_uj = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='user_joins'"
+            ).fetchone()
+            if not has_uj:
+                print("[REAL_TG_PREMIUM_AUDIT] user_joins jadvali hali bo'sh.", flush=True)
+                return out
+            r_all = conn.execute(
+                "SELECT COUNT(*) AS tot, COALESCE(SUM(is_premium), 0) AS prem FROM user_joins"
+            ).fetchone()
+            r_24 = conn.execute(
+                "SELECT COUNT(*) AS tot, COALESCE(SUM(is_premium), 0) AS prem FROM user_joins WHERE joined_ts >= ?",
+                (cutoff_24h,),
+            ).fetchone()
+            all_t, all_p = int(r_all["tot"] or 0), int(r_all["prem"] or 0)
+            h24_t, h24_p = int(r_24["tot"] or 0), int(r_24["prem"] or 0)
+            out["all_total"] = all_t
+            out["all_prem"] = all_p
+            out["all_pct"] = round((all_p / float(all_t)) * 100.0, 2) if all_t > 0 else 0.0
+            out["h24_total"] = h24_t
+            out["h24_prem"] = h24_p
+            out["h24_pct"] = round((h24_p / float(h24_t)) * 100.0, 2) if h24_t > 0 else 0.0
+
+            farm_rows = conn.execute(
+                """
+                SELECT COALESCE(NULLIF(attributed_farm_name, ''), 'Noma''lum/Organik') AS fname,
+                       COUNT(*) AS tot,
+                       COALESCE(SUM(is_premium), 0) AS prem
+                FROM user_joins
+                GROUP BY fname
+                ORDER BY tot DESC
+                LIMIT 15
+                """
+            ).fetchall()
+            for fr in farm_rows:
+                ft, fp = int(fr["tot"] or 0), int(fr["prem"] or 0)
+                out["by_farm"].append({
+                    "farm": str(fr["fname"]),
+                    "total": ft,
+                    "prem": fp,
+                    "pct": round((fp / float(ft)) * 100.0, 1) if ft > 0 else 0.0,
+                })
+
+        print(
+            f"[REAL_TG_PREMIUM_AUDIT] Jami kirganlar={out['all_total']:,} | Real is_premium=True: {out['all_prem']:,} ({out['all_pct']:.2f}%) | "
+            f"Oxirgi 24h: {out['h24_prem']:,}/{out['h24_total']:,} ({out['h24_pct']:.2f}%)",
+            flush=True,
+        )
+        for bf in out["by_farm"]:
+            print(
+                f"[REAL_TG_PREMIUM_BY_FARM] {bf['farm']}: {bf['prem']:,}/{bf['total']:,} ({bf['pct']:.1f}% real Premium)",
+                flush=True,
+            )
+        real_v = self.drip_engine.get_real_verified_premium_stats()
+        print(
+            f"[REAL_TG_PREMIUM_ACTIVE] Pishgan(48h+)={real_v['ripe_48h_plus']:,} | Pishmoqda(<48h)={real_v['ripening_in_progress']:,} | "
+            f"Jami_Real_Prem={real_v['total_real_premium']:,} | Oddiy_Aktiv={real_v['regular_active']:,}",
+            flush=True,
+        )
+        for d in real_v["daily_breakdown"]:
+            print(
+                f"[REAL_TG_PREMIUM_DAILY] {d['date']} | Pishgan(48h+)={d['prem_ripe']:,} | Pishmoqda(<48h)={d['prem_ripening']:,} | Oddiy={d['regular']:,}",
+                flush=True,
+            )
+        return out
 
     def handle_command(self, text: str, dry_run: bool = False) -> Optional[str]:
         cmd = text.strip().split()[0].lower().split("@")[0] if text.strip() else ""

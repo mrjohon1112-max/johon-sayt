@@ -278,6 +278,9 @@ def main() -> None:
         print(report, flush=True)
         tg.send(report)
 
+    bot.purge_fake_premium_and_blacklist()
+    bot.audit_real_telegram_premium_joins()
+
     if not target_link:
         print("[autopilot] TARGET_LINK hali sozlanmagan.", flush=True)
         return
