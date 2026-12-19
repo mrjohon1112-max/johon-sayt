@@ -251,6 +251,16 @@ class FailoverAutopilot16:
                     retried INTEGER NOT NULL DEFAULT 0,
                     refill_requested INTEGER NOT NULL DEFAULT 0
                 );
+
+                CREATE TABLE IF NOT EXISTS compensation_queue (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    date_str TEXT NOT NULL,
+                    tier_group TEXT NOT NULL,
+                    qty_needed INTEGER NOT NULL,
+                    qty_filled INTEGER NOT NULL DEFAULT 0,
+                    source_window TEXT NOT NULL DEFAULT '',
+                    created_ts REAL NOT NULL
+                );
                 """
             )
             if conn.execute("SELECT id FROM autopilot_state WHERE id = 1").fetchone() is None:
@@ -277,6 +287,8 @@ class FailoverAutopilot16:
                 conn.execute("ALTER TABLE autopilot_state ADD COLUMN last_global_rotation TEXT NOT NULL DEFAULT '2026-12-16 18:44'")
             if "allow_expensive_backup" not in st_cols:
                 conn.execute("ALTER TABLE autopilot_state ADD COLUMN allow_expensive_backup INTEGER NOT NULL DEFAULT 0")
+            if "last_comp_check_ts" not in st_cols:
+                conn.execute("ALTER TABLE autopilot_state ADD COLUMN last_comp_check_ts REAL NOT NULL DEFAULT 0.0")
             conn.execute(
                 "UPDATE autopilot_state SET last_global_rotation = '2026-12-16 18:44' WHERE id = 1 AND (last_global_rotation IS NULL OR last_global_rotation = '')"
             )
@@ -1159,6 +1171,9 @@ class FailoverAutopilot16:
         eff_budget, budget_label = self.get_effective_daily_budget(int(st.get("target_prem_total", 500_000)))
         drop_lines = [f"• +{u['in_minutes']:04.1f} daq -> {u['tier_group']}: {u['qty']:,} ta" for u in upcoming[:6]] or ["• Navbat bo'sh"]
         leave_stats = self.get_hourly_leave_and_drop_stats(3600)
+        if not dry_run:
+            self.enqueue_hourly_drop_compensation()
+        comp_sum = self.get_today_compensation_summary()
         high_drop_lines = [
             f"⚠️ DROP >5% OGOHLANTIRISH: {f['farm_name']} — {f['drop_pct']:.1f}% ({f['dropped']}/{f['ordered']} ta chiqib ketdi)"
             for f in leave_stats["high_drop_farms"][:5]
@@ -1170,6 +1185,7 @@ class FailoverAutopilot16:
             f"👥 Guruh a'zolari: {members_now:,} (soatlik real o'sish: {delta:+d} ta)",
             f"🧬 Pishgan Premium (48h+): {ripen_stats['ripe_48h_plus']:,} | Pishayotgan (<48h): {ripen_stats['ripening_in_progress']:,} | 72h tugaydigan: {ripen_stats['expiring_72h']:,}",
             f"📉 Oxirgi soat chiqib ketdi: {leave_stats['left_total']:,} ta (Premium: {leave_stats['left_premium']:,} ta)",
+            f"♻️ Auto-Qoplash (bugun): -{comp_sum['minus_total']:,} -> +{comp_sum['plus_total']:,} (Prem: -{comp_sum['minus_prem']:,}/+{comp_sum['plus_prem']:,} | 365d: -{comp_sum['minus_base']:,}/+{comp_sum['plus_base']:,} | Navbatda: {comp_sum['pending_total']:,})",
             f"♻️ Bepul Refill yuborildi: {int(h_row['refills'])} ta | 📦 Oxirgi soat tomchi: {int(h_row['cnt'])} ta ({h_qty:,} ta) | 🔁 Qayta urilgan: {int(h_row['retried'])}",
             *high_drop_lines,
             self.get_global_search_timer_line(),
@@ -1187,7 +1203,8 @@ class FailoverAutopilot16:
                 return None
 
         due = self.drip_engine.pop_due_drops()
-        if not due:
+        has_pending_comp = self.get_today_compensation_summary()["pending_total"] >= 10
+        if not due and not has_pending_comp:
             return None
 
         if dry_run:
@@ -1263,6 +1280,16 @@ class FailoverAutopilot16:
                 rem_safe_members = max(0, rem_safe_members - disp_qty)
             if is_p == 0:
                 rem_non_prem_budget = max(0.0, rem_non_prem_budget - sp)
+
+        # Net-Growth Auto-Compensation: chiqib ketgan (minus) o'rnini xavfsiz limit va byudjet ichida + bilan qoplash
+        if rem_safe_members >= 10 and (rem_budget - spent) > 0.05:
+            c_logs, c_fvs, c_sp, c_disp = self._fulfill_compensation_queue(
+                slots, rem_budget - spent, rem_safe_members, now_ts, t_str, today
+            )
+            all_logs.extend(c_logs)
+            all_failovers.extend(c_fvs)
+            spent += c_sp
+            rem_safe_members = max(0, rem_safe_members - c_disp)
 
         if not all_logs and not all_failovers:
             return None
@@ -1459,6 +1486,7 @@ class FailoverAutopilot16:
         p5_bal_str = self.get_primary_5_balances_str(bal)
         eff_budget, budget_label = self.get_effective_daily_budget(int(st.get("target_prem_total", 500_000)))
         flow_st = self.get_safe_daily_member_flow_status()
+        comp_sum = self.get_today_compensation_summary()
         flow_status_tag = (
             f"🟢 Zaxira: {flow_st['remaining_safe']:,} ta qoldi"
             if flow_st["remaining_safe"] > 0
@@ -1473,11 +1501,12 @@ class FailoverAutopilot16:
 
         return "\n".join([
             f"📊 JONLI AVTOPILOT HOLATI — ZERO-WASTE ({now_tashkent()})",
-            f"• Holat: {paused_txt} | Maqsad: {int(st.get('target_prem_total', 500_000)):,} Prem + {int(st.get('target_base_total', 200_000)):,} Baza",
+            f"• Holat: {paused_txt} | Maqsad: {int(st.get('target_prem_total', 500_000)):,} Prem + {int(st.get('target_base_total', 200_000)):,} Baza (Sof 665K maqsad)",
             f"• Qulf: 6 ta ASOSIY (Refill-ONLY: 30d <= $2.00/1K, 440K sig'im | NITRO $2.01–$4.00 qulflangan)",
             f"• TOP-1 Qulf: {rank1_line} | Qalqon: {shield_line}",
             f"• {self.get_global_search_timer_line()}",
             f"• 📉 Oxirgi soat chiqib ketdi: {leave_stats['left_total']:,} ta (Premium: {leave_stats['left_premium']:,} ta)",
+            f"• ♻️ Bugungi Minus -> +Qoplash: -{comp_sum['minus_total']:,} -> +{comp_sum['plus_total']:,} (Prem: -{comp_sum['minus_prem']:,}/+{comp_sum['plus_prem']:,} | 365d: -{comp_sum['minus_base']:,}/+{comp_sum['plus_base']:,} | Navbatda: {comp_sum['pending_total']:,})",
             *high_drop_lines,
             f"• Byudjet [{budget_label}]: ${spent_today:.2f} / ${eff_budget:.2f} | Raqib: {comp_boost:.2f}x ({comp_who})",
             "",
@@ -1592,14 +1621,17 @@ class FailoverAutopilot16:
                         )
 
         ripen = self.drip_engine.get_pool_ripen_stats(self.MINI_POOL_NAME)
+        net_live_pool = int(ripen["ripe_48h_plus"]) + int(ripen["ripening_in_progress"])
         effective_target = max(0, self.MINI_POOL_TARGET_TOTAL - min(20_000, shared_main_used))
-        remaining = max(0, effective_target - sent_pool)
+        # Sof (net) qoldiq: minuslar qoplangandan keyingina 165K maqsad to'lgan hisoblanadi
+        remaining = max(0, effective_target - net_live_pool)
         avg_rate = (cost_pool / (sent_pool / 1000.0)) if sent_pool > 0 else 1.58
 
         return {
             "is_active": is_active,
             "start_str": "2026-12-21 00:00 (Toshkent)",
             "sent": sent_pool,
+            "net_live": net_live_pool,
             "remaining": remaining,
             "target": self.MINI_POOL_TARGET_TOTAL,
             "shared_main_used": shared_main_used,
@@ -1707,11 +1739,9 @@ class FailoverAutopilot16:
             st = dict(conn.execute("SELECT paused FROM autopilot_state WHERE id = 1").fetchone())
             if bool(st.get("paused", 0)):
                 return None
-            pool_sent = int(conn.execute(
-                "SELECT COALESCE(SUM(quantity), 0) AS s FROM failover_orders WHERE pool = ? AND status NOT IN ('Canceled', 'Refunded')",
-                (self.MINI_POOL_NAME,),
-            ).fetchone()["s"])
-        if pool_sent >= self.MINI_POOL_TARGET_TOTAL:
+        mp_ripen = self.drip_engine.get_pool_ripen_stats(self.MINI_POOL_NAME)
+        net_live_pool = int(mp_ripen["ripe_48h_plus"]) + int(mp_ripen["ripening_in_progress"])
+        if net_live_pool >= self.MINI_POOL_TARGET_TOTAL:
             return None
 
         flow_st = self.get_safe_daily_member_flow_status()
@@ -1729,7 +1759,7 @@ class FailoverAutopilot16:
         today = today_str()
         candidates = [s for s, _ in matched]
         target_chunk = int(chunk_qty) if chunk_qty is not None else random.randint(200, 250)
-        qty_to_send = min(target_chunk, self.MINI_POOL_TARGET_TOTAL - pool_sent, rem_safe)
+        qty_to_send = min(target_chunk, self.MINI_POOL_TARGET_TOTAL - net_live_pool, rem_safe)
         if qty_to_send < 50:
             return None
 
@@ -1742,8 +1772,179 @@ class FailoverAutopilot16:
         return "\n".join([
             f"🧩 MINI_POOL_165K TOMCHI ({t_str})",
             *lgs,
-            f"• Sarf: ${sp:.3f} | Pool jami: {pool_sent + disp:,} / {self.MINI_POOL_TARGET_TOTAL:,} | Kunlik xavfsiz qoldiq: {max(0, rem_safe - disp):,}",
+            f"• Sarf: ${sp:.3f} | Sof tirik: {net_live_pool + disp:,} / {self.MINI_POOL_TARGET_TOTAL:,} | Kunlik xavfsiz qoldiq: {max(0, rem_safe - disp):,}",
         ])
+
+    # ── NET-GROWTH AUTO-COMPENSATION (minus -> + qoplash) ──
+    def enqueue_hourly_drop_compensation(self) -> Dict[str, int]:
+        """
+        Oxirgi tekshiruvdan beri chiqib ketgan a'zolarni (dropped_premium va dropped_base)
+        hisoblab, compensation_queue ga qo'shadi (takroran hisoblamasdan).
+        """
+        now_ts = time.time()
+        today = today_str()
+        t_win = now_tashkent()
+        dropped_prem = 0
+        dropped_base = 0
+        with self._lock, self._connect() as conn:
+            has_ml = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='member_leaves'"
+            ).fetchone()
+            st_row = conn.execute("SELECT last_comp_check_ts FROM autopilot_state WHERE id = 1").fetchone()
+            last_ts = float(st_row["last_comp_check_ts"]) if (st_row and st_row["last_comp_check_ts"]) else 0.0
+            since_ts = last_ts if last_ts > 0 else (now_ts - 3600.0)
+            if has_ml:
+                row = conn.execute(
+                    """
+                    SELECT COUNT(*) AS tot, COALESCE(SUM(is_premium), 0) AS prem
+                    FROM member_leaves WHERE left_ts > ? AND left_ts <= ?
+                    """,
+                    (since_ts, now_ts),
+                ).fetchone()
+                tot_left = int(row["tot"]) if row else 0
+                dropped_prem = int(row["prem"]) if row else 0
+                dropped_base = max(0, tot_left - dropped_prem)
+            if dropped_prem > 0:
+                conn.execute(
+                    "INSERT INTO compensation_queue (date_str, tier_group, qty_needed, qty_filled, source_window, created_ts) VALUES (?, 'prem', ?, 0, ?, ?)",
+                    (today, dropped_prem, t_win, now_ts),
+                )
+            if dropped_base > 0:
+                conn.execute(
+                    "INSERT INTO compensation_queue (date_str, tier_group, qty_needed, qty_filled, source_window, created_ts) VALUES (?, 'base_365d', ?, 0, ?, ?)",
+                    (today, dropped_base, t_win, now_ts),
+                )
+            conn.execute("UPDATE autopilot_state SET last_comp_check_ts = ? WHERE id = 1", (now_ts,))
+        return {"dropped_premium": dropped_prem, "dropped_base": dropped_base}
+
+    def get_today_compensation_summary(self) -> Dict[str, int]:
+        today = today_str()
+        with self._lock, self._connect() as conn:
+            t_rows = conn.execute(
+                """
+                SELECT tier_group,
+                       COALESCE(SUM(qty_needed), 0) AS needed,
+                       COALESCE(SUM(qty_filled), 0) AS filled
+                FROM compensation_queue
+                WHERE date_str = ?
+                GROUP BY tier_group
+                """,
+                (today,),
+            ).fetchall()
+            p_rows = conn.execute(
+                """
+                SELECT tier_group,
+                       COALESCE(SUM(MAX(0, qty_needed - qty_filled)), 0) AS pend
+                FROM compensation_queue
+                WHERE qty_needed > qty_filled
+                GROUP BY tier_group
+                """
+            ).fetchall()
+        m_prem = p_prem = m_base = p_base = pend_prem = pend_base = 0
+        for r in t_rows:
+            if r["tier_group"] == "prem":
+                m_prem, p_prem = int(r["needed"]), int(r["filled"])
+            elif r["tier_group"] == "base_365d":
+                m_base, p_base = int(r["needed"]), int(r["filled"])
+        for r in p_rows:
+            if r["tier_group"] == "prem":
+                pend_prem = int(r["pend"])
+            elif r["tier_group"] == "base_365d":
+                pend_base = int(r["pend"])
+        return {
+            "minus_prem": m_prem,
+            "plus_prem": p_prem,
+            "minus_base": m_base,
+            "plus_base": p_base,
+            "minus_total": m_prem + m_base,
+            "plus_total": p_prem + p_base,
+            "pending_prem": pend_prem,
+            "pending_base": pend_base,
+            "pending_total": pend_prem + pend_base,
+        }
+
+    def _fulfill_compensation_queue(
+        self,
+        slots: List[Dict[str, Any]],
+        rem_budget: float,
+        rem_safe_members: int,
+        now_ts: float,
+        t_str: str,
+        today: str,
+    ) -> tuple[List[str], List[str], float, int]:
+        """
+        compensation_queue dagi to'lanmagan minuslarni xavfsiz limit va byudjet ichida + bilan qoplaydi:
+        - prem: FAQAT toza faol 30d Premium panellar (LordOfPanels, SmmCloud, IgProvider — 1xPanel EMAS!)
+        - base_365d: LordOfPanels (#1) / SmmCloud / IgProvider dagi base_365d
+        """
+        logs: List[str] = []
+        failovers: List[str] = []
+        total_spent = 0.0
+        total_disp = 0
+
+        with self._lock, self._connect() as conn:
+            pending_rows = [dict(r) for r in conn.execute(
+                """
+                SELECT id, tier_group, qty_needed, qty_filled
+                FROM compensation_queue
+                WHERE qty_needed > qty_filled
+                ORDER BY id ASC LIMIT 20
+                """
+            ).fetchall()]
+
+        if not pending_rows:
+            return logs, failovers, 0.0, 0
+
+        for tg_name in ("prem", "base_365d"):
+            group_rows = [r for r in pending_rows if r["tier_group"] == tg_name]
+            need_total = sum(max(0, int(r["qty_needed"]) - int(r["qty_filled"])) for r in group_rows)
+            if need_total < 10 or rem_safe_members < 10 or (rem_budget - total_spent) <= 0.05:
+                continue
+
+            qty_to_fill = min(need_total, rem_safe_members, 500)
+            if tg_name == "prem":
+                # Faqat eng toza faol 30d Premium panellar (LordOfPanels, SmmCloud, IgProvider — 1xPanel chetlab o'tiladi!)
+                cands = [
+                    s for s in slots
+                    if s["tier"] in ("30d", "45d")
+                    and s.get("refill")
+                    and "1xpanel" not in f"{s.get('name', '')} {s.get('api_url', '')}".lower()
+                    and any(k in f"{s.get('name', '')} {s.get('api_url', '')}".lower() for k in ("lordofpanels", "smmcloud", "igprovider"))
+                ]
+                is_p = 1
+            else:
+                cands = [s for s in slots if s["tier"] == "base_365d" and s.get("refill")]
+                is_p = 0
+
+            if not cands:
+                continue
+
+            lgs, fvs, sp, disp = self._dispatch_with_failover(
+                None, cands, qty_to_fill, rem_budget - total_spent, now_ts, t_str, today, is_p,
+                pool="COMPENSATION",
+            )
+            if disp > 0:
+                left_to_credit = disp
+                with self._lock, self._connect() as conn:
+                    for r in group_rows:
+                        if left_to_credit <= 0:
+                            break
+                        gap = max(0, int(r["qty_needed"]) - int(r["qty_filled"]))
+                        add = min(gap, left_to_credit)
+                        if add > 0:
+                            conn.execute(
+                                "UPDATE compensation_queue SET qty_filled = qty_filled + ? WHERE id = ?",
+                                (add, int(r["id"])),
+                            )
+                            left_to_credit -= add
+                total_spent += sp
+                total_disp += disp
+                rem_safe_members = max(0, rem_safe_members - disp)
+                logs.append(f"♻️ Auto-Qoplash (+{disp:,} {tg_name}):")
+                logs.extend(lgs)
+            failovers.extend(fvs)
+
+        return logs, failovers, total_spent, total_disp
 
     def handle_command(self, text: str, dry_run: bool = False) -> Optional[str]:
         cmd = text.strip().split()[0].lower().split("@")[0] if text.strip() else ""
