@@ -1717,11 +1717,18 @@ class FailoverAutopilot16:
             qty = int(drop["qty"])
             if qty <= 0 or (rem_budget - spent) <= 0.05:
                 continue
+            # pre_renew_prem (72h oldindan almashtirish) kunlik safe flow throttle dan TO'LIQ OZOD (bypass) va ustuvor!
             if tg_name in ("prem", "base_365d"):
                 if rem_safe_members < 10:
                     continue
                 qty = min(qty, rem_safe_members)
-            if tg_name == "prem":
+            drop_pool = "MAIN"
+            if tg_name == "pre_renew_prem":
+                cands = [s for s in slots if s["tier"] in ("30d", "45d") and s.get("refill")]
+                is_p = 1
+                drop_budget = rem_budget - spent
+                drop_pool = "PRE_RENEWAL_72H"
+            elif tg_name == "prem":
                 # Asosiy fokus: faqat 30d (va <=$2.00 bo'lsa 45d) Refill Premium
                 cands = [s for s in slots if s["tier"] in ("30d", "45d") and s.get("refill")]
                 is_p = 1
@@ -1742,7 +1749,7 @@ class FailoverAutopilot16:
             if drop_budget <= 0.02:
                 continue
             lgs, fvs, sp, disp_qty = self._dispatch_with_failover(
-                None, cands, qty, drop_budget, now_ts, t_str, today, is_p
+                None, cands, qty, drop_budget, now_ts, t_str, today, is_p, pool=drop_pool
             )
             all_logs.extend(lgs)
             all_failovers.extend(fvs)

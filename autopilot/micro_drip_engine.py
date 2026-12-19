@@ -188,15 +188,17 @@ class MicroDripAntiSpamEngine:
         rank1_mult = 1.15 if monopoly_rank1_locked else 1.0
 
         exp_72h = ripen["expiring_72h"]
-        pre_replace_hourly = (exp_72h / 72.0) * 1.05
+        # 72 soat (3 kun) oldindan almashtirish (27-kuni) alohida ustuvor navbatda ketadi
+        pre_renew_hourly = round((exp_72h / 72.0) * 1.05) if exp_72h >= 20 else 0
         total_mult = corridor_mult * shield_mult * rank1_mult
 
-        final_prem = round(max(h_prem, pre_replace_hourly) * total_mult) + max(0, int(comp_qty))
+        final_prem = round(h_prem * total_mult) + max(0, int(comp_qty))
         final_base = round(h_base * corridor_mult * shield_mult)
         final_click = round(h_click * max(1.0, shield_mult) * rank1_mult)
         final_views = round(h_views * max(1.0, shield_mult) * rank1_mult)
 
         return {
+            "pre_renew_hourly": pre_renew_hourly,
             "prem_hourly": final_prem,
             "base_hourly": final_base,
             "click_hourly": final_click,
@@ -224,6 +226,7 @@ class MicroDripAntiSpamEngine:
         scheduled: List[Dict[str, Any]] = []
 
         mapping = [
+            ("pre_renew_prem", int(hourly_targets.get("pre_renew_hourly", 0))),
             ("prem", int(hourly_targets.get("prem_hourly", 0))),
             ("base_365d", int(hourly_targets.get("base_hourly", 0))),
             ("search_click", int(hourly_targets.get("click_hourly", 0))),
