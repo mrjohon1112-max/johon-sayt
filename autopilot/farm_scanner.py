@@ -38,7 +38,7 @@ def load_configured_farms() -> List[Dict[str, str]]:
         }
         for idx, fid, default_name, default_url in _DEFAULT_16_FARMS
     ]
-    for idx in range(17, 51):
+    for idx in range(17, 101):
         key = os.environ.get(f"FARM_API_KEY_{idx}", "").strip()
         url = os.environ.get(f"FARM_API_URL_{idx}", "").strip()
         if key and url:
@@ -56,7 +56,7 @@ RAW_16_FARMS = load_configured_farms()
 # 4. MrSmm (ID 2654, $1.573, Max 20K)
 # 5. NiceSmmPanel (ID 224 / 22161, $1.61, Max 20K)
 # 6. N1Panel (ID 3662, $1.87, Max 100K)
-PRIMARY_5_FARM_KEYS = ("lordofpanels", "1xpanel", "snmspeedpanel", "mrsmm", "nicesmmpanel", "n1panel", "smmcloud", "caspersmm", "igprovider")
+PRIMARY_5_FARM_KEYS = ("lordofpanels", "1xpanel", "snmspeedpanel", "mrsmm", "nicesmmpanel", "n1panel", "smmcloud", "caspersmm", "igprovider", "smmpanelking")
 
 # Aniq pin qilingan ASOSIY 30d+ haqiqiy Premium ID'lar (<= $2.00/1K, domain substring -> [service_ids])
 # DIQQAT:
@@ -72,6 +72,7 @@ PINNED_PRIMARY_30D: Dict[str, List[int]] = {
     "mrsmm": [2654],
     "nicesmmpanel": [224, 22161],
     "caspersmm": [24366, 24513],
+    "smmpanelking": [7751],
 }
 
 # ZAXIRA / NITRO REJIM (HOZIRCHA QULFLANGAN — faqat /unlock_backup bilan 200K+/500K-900K uchun ochiladi)
@@ -98,6 +99,7 @@ PINNED_NITRO_30D: Dict[str, List[int]] = {
     "motherpannel": [8535],
     "snmspeedpanel": [1590],
     "globalsmm": [1502],
+    "smmpanelking": [12863, 7749, 12200, 12864, 1138, 12761, 855, 12859, 8887, 1376, 13078, 13079],
 }
 
 # Faqat 100-500 talik MICRO-TEST uchun ajratilgan anomal arzon ID'lar (ASOSIY OQIMGA KIRMAYDI!)
@@ -118,6 +120,7 @@ BLOCKED_SERVICE_IDS: Dict[str, set] = {
     "motherpannel": {8417},
     "nicesmmpanel": {24149, 20700},
     "caspersmm": {24679, 24707, 24683, 24711, 24687, 24680},
+    "smmpanelking": {11882, 8452, 12562, 12563, 12564, 12565, 7612},
 }
 
 
