@@ -2178,7 +2178,11 @@ class FailoverAutopilot16:
 
     def get_safe_daily_member_flow_status(self) -> Dict[str, Any]:
         today = today_str()
-        # FAQAT toza Premium zakazlar sanalsin (base_365d, LordOfPanels va bloklangan soxta ID'lar chiqariladi)
+        now_dt = datetime.now(TASHKENT_TZ)
+        today_start_ts = now_dt.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+        inflight_cutoff_ts = time.time() - 7200
+        # FAQAT bugun guruhga haqiqatan kirgan real Premium (user_joins is_premium=1)
+        # + oxirgi 2 soatda jarayonda turgan (Pending/In progress/Processing) toza Premium zakazlar sanalsin
         prem_tiers = ("45d", "30d", "20d", "15d")
         placeholders = ",".join("?" for _ in prem_tiers)
         fake_sids = (3938, 5125, 8809, 3662, 4003, 14121)
@@ -2186,28 +2190,37 @@ class FailoverAutopilot16:
         with self._lock, self._connect() as conn:
             st_row = conn.execute("SELECT last_members FROM autopilot_state WHERE id = 1").fetchone()
             members = int(st_row["last_members"]) if (st_row and st_row["last_members"]) else 0
-            sent_main = int(conn.execute(
+            has_uj = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='user_joins'"
+            ).fetchone()
+            real_prem_joined_today = int(conn.execute(
+                "SELECT COUNT(*) AS c FROM user_joins WHERE joined_ts >= ? AND is_premium = 1",
+                (today_start_ts,),
+            ).fetchone()["c"]) if has_uj else 0
+            inflight_main = int(conn.execute(
                 f"""
                 SELECT COALESCE(SUM(quantity), 0) AS s FROM failover_orders
-                WHERE date_str = ? AND tier IN ({placeholders}) AND COALESCE(pool, 'MAIN') != ?
-                  AND status NOT IN ('Canceled', 'Refunded', 'Failed', 'Error')
+                WHERE date_str = ? AND sent_ts >= ? AND tier IN ({placeholders}) AND COALESCE(pool, 'MAIN') != ?
+                  AND status IN ('Pending', 'In progress', 'Processing')
                   AND service_id NOT IN ({fake_ph})
                   AND LOWER(COALESCE(farm_name, '')) NOT LIKE '%lordofpanels%'
                   AND farm_id NOT IN (SELECT farm_id FROM large_group_blacklist)
                 """,
-                (today, *prem_tiers, self.MINI_POOL_NAME, *fake_sids),
+                (today, inflight_cutoff_ts, *prem_tiers, self.MINI_POOL_NAME, *fake_sids),
             ).fetchone()["s"])
-            sent_mini = int(conn.execute(
+            inflight_mini = int(conn.execute(
                 f"""
                 SELECT COALESCE(SUM(quantity), 0) AS s FROM failover_orders
-                WHERE date_str = ? AND tier IN ({placeholders}) AND pool = ?
-                  AND status NOT IN ('Canceled', 'Refunded', 'Failed', 'Error')
+                WHERE date_str = ? AND sent_ts >= ? AND tier IN ({placeholders}) AND pool = ?
+                  AND status IN ('Pending', 'In progress', 'Processing')
                   AND service_id NOT IN ({fake_ph})
                   AND LOWER(COALESCE(farm_name, '')) NOT LIKE '%lordofpanels%'
                   AND farm_id NOT IN (SELECT farm_id FROM large_group_blacklist)
                 """,
-                (today, *prem_tiers, self.MINI_POOL_NAME, *fake_sids),
+                (today, inflight_cutoff_ts, *prem_tiers, self.MINI_POOL_NAME, *fake_sids),
             ).fetchone()["s"])
+            sent_main = real_prem_joined_today + inflight_main
+            sent_mini = inflight_mini
 
         safe_cap, band_label = self.compute_safe_daily_member_cap(members)
         sent_total = sent_main + sent_mini
