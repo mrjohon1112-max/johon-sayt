@@ -2180,6 +2180,10 @@ class FailoverAutopilot16:
         today = today_str()
         member_tiers = tuple(MEMBER_TIERS)
         placeholders = ",".join("?" for _ in member_tiers)
+        # Bloklangan soxta/aralash kanallar (#3938, #5125, #8809, #3662, #4003, #14121)
+        # hamda large_group_blacklist dagi buyurtmalar bugungi toza oqim hisoblagichidan chiqariladi
+        fake_sids = (3938, 5125, 8809, 3662, 4003, 14121)
+        fake_ph = ",".join("?" for _ in fake_sids)
         with self._lock, self._connect() as conn:
             st_row = conn.execute("SELECT last_members FROM autopilot_state WHERE id = 1").fetchone()
             members = int(st_row["last_members"]) if (st_row and st_row["last_members"]) else 0
@@ -2188,16 +2192,20 @@ class FailoverAutopilot16:
                 SELECT COALESCE(SUM(quantity), 0) AS s FROM failover_orders
                 WHERE date_str = ? AND tier IN ({placeholders}) AND COALESCE(pool, 'MAIN') != ?
                   AND status NOT IN ('Canceled', 'Refunded')
+                  AND service_id NOT IN ({fake_ph})
+                  AND farm_id NOT IN (SELECT farm_id FROM large_group_blacklist)
                 """,
-                (today, *member_tiers, self.MINI_POOL_NAME),
+                (today, *member_tiers, self.MINI_POOL_NAME, *fake_sids),
             ).fetchone()["s"])
             sent_mini = int(conn.execute(
                 f"""
                 SELECT COALESCE(SUM(quantity), 0) AS s FROM failover_orders
                 WHERE date_str = ? AND tier IN ({placeholders}) AND pool = ?
                   AND status NOT IN ('Canceled', 'Refunded')
+                  AND service_id NOT IN ({fake_ph})
+                  AND farm_id NOT IN (SELECT farm_id FROM large_group_blacklist)
                 """,
-                (today, *member_tiers, self.MINI_POOL_NAME),
+                (today, *member_tiers, self.MINI_POOL_NAME, *fake_sids),
             ).fetchone()["s"])
 
         safe_cap, band_label = self.compute_safe_daily_member_cap(members)
