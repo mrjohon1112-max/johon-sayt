@@ -28,6 +28,20 @@ class CompetitorSpy:
     SURGE_DAILY_THRESHOLD = 5000
     ADVANTAGE_MULT = 1.35
 
+    @classmethod
+    def compute_boost_multiplier(cls, daily_growth: int, prev_growth: int = 0) -> float:
+        """Raqib o'sish tezligiga qarab 1.25x–1.50x dinamik koeffitsient qaytaradi."""
+        g = int(daily_growth)
+        pg = int(prev_growth)
+        rel_surge = pg > 0 and g >= int(pg * 1.2)
+        if g >= 20_000 or (pg > 0 and g >= int(pg * 1.6) and g >= 6000):
+            return 1.50
+        if g >= 10_000 or (pg > 0 and g >= int(pg * 1.35) and g >= 5000):
+            return 1.35
+        if g >= cls.SURGE_DAILY_THRESHOLD or (rel_surge and g >= 2500):
+            return 1.25
+        return 1.0
+
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -66,7 +80,8 @@ class CompetitorSpy:
             prev_user = old["username"] if old else ""
             prev_growth = int(old["daily_growth"]) if old else 0
             username_changed = bool(prev_user and prev_user.lower() != user_clean.lower())
-            surge = (daily_growth >= self.SURGE_DAILY_THRESHOLD) or (prev_growth > 0 and daily_growth >= prev_growth * 1.2)
+            boost_mult = self.compute_boost_multiplier(daily_growth, prev_growth)
+            surge = boost_mult > 1.0
 
             conn.execute(
                 """
@@ -92,9 +107,28 @@ class CompetitorSpy:
             "members": int(members),
             "daily_growth": int(daily_growth),
             "surge": surge,
-            "boost_mult": self.ADVANTAGE_MULT if surge else 1.0,
+            "boost_mult": boost_mult,
             "updated_at": now_s,
         }
+
+    def update_from_telegram_scan(self, tag: str, username: str, live_members: int) -> Optional[Dict[str, Any]]:
+        """Telegram API orqali olingan jonli a'zo sonidan real kunlik o'sishni hisoblab yangilaydi."""
+        tag_clean = tag.strip().upper()
+        now_ts = time.time()
+        with self._lock, self._connect() as conn:
+            old = conn.execute("SELECT * FROM competitors WHERE tag = ?", (tag_clean,)).fetchone()
+        if not old:
+            return self.record(tag_clean, username, live_members, 0)
+        elapsed_sec = max(60.0, now_ts - float(old["updated_ts"] or 0.0))
+        if elapsed_sec < 900.0:
+            return None
+        prev_members = int(old["members"] or 0)
+        delta = max(0, int(live_members) - prev_members)
+        if prev_members <= 0:
+            est_daily = int(old["daily_growth"] or 0)
+        else:
+            est_daily = int(round((delta / elapsed_sec) * 86400.0))
+        return self.record(tag_clean, username, int(live_members), est_daily)
 
     def list_all(self) -> List[Dict[str, Any]]:
         with self._lock, self._connect() as conn:
@@ -102,19 +136,21 @@ class CompetitorSpy:
             return [dict(r) for r in rows]
 
     def get_competitor_boost(self) -> tuple[float, str]:
-        """Oxirgi 48 soat ichida raqib tezligi oshgan bo'lsa 1.35x qaytaradi."""
+        """Oxirgi 48 soat ichida raqib tezligi oshgan bo'lsa 1.25x–1.50x qaytaradi."""
         cutoff = time.time() - 48 * 3600
         with self._lock, self._connect() as conn:
             rows = conn.execute(
                 "SELECT * FROM competitors WHERE updated_ts >= ? ORDER BY daily_growth DESC",
                 (cutoff,),
             ).fetchall()
+        best_mult = 1.0
+        best_who = "NORMAL"
         for r in rows:
-            if int(r["daily_growth"]) >= self.SURGE_DAILY_THRESHOLD or (
-                int(r["prev_daily_growth"]) > 0 and int(r["daily_growth"]) >= int(r["prev_daily_growth"]) * 1.2
-            ):
-                return self.ADVANTAGE_MULT, f"{r['tag']} ({r['username']}, +{int(r['daily_growth']):,}/kun)"
-        return 1.0, "NORMAL"
+            m = self.compute_boost_multiplier(int(r["daily_growth"]), int(r["prev_daily_growth"]))
+            if m > best_mult:
+                best_mult = m
+                best_who = f"{r['tag']} ({r['username']}, +{int(r['daily_growth']):,}/kun)"
+        return best_mult, best_who
 
     def handle_command(self, text: str) -> Optional[str]:
         parts = text.strip().split()

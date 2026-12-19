@@ -17,8 +17,10 @@ from db_utils import DB_WRITE_LOCK, connect_sqlite
 from farm_scanner import (
     MAX_RATES_1K,
     MEMBER_TIERS,
+    MID_NITRO_MAX_1K,
     PRIMARY_CEILING_1K,
     api_post,
+    classify_nitro_tier,
     is_cis_geo_allowed,
     is_primary_5_farm,
     load_configured_farms,
@@ -117,6 +119,30 @@ class TgBotReporter:
             return int(res["result"])
         return None
 
+    def get_chat_member_count_by_ref(self, chat_ref: str) -> Optional[int]:
+        ref = (chat_ref or "").strip()
+        if not ref:
+            return None
+        if ref.startswith("https://t.me/") or ref.startswith("http://t.me/") or ref.startswith("t.me/"):
+            slug = ref.split("t.me/", 1)[-1].split("/", 1)[0].split("?", 1)[0].strip()
+            if not slug or slug.startswith("+") or slug.startswith("joinchat"):
+                return None
+            ref = f"@{slug}"
+        elif not ref.startswith("@") and not ref.lstrip("-").isdigit():
+            ref = f"@{ref}"
+        res = self._call("getChatMemberCount", {"chat_id": ref})
+        if res.get("ok") and "result" in res:
+            return int(res["result"])
+        return None
+
+
+def _extract_domain(api_url: str) -> str:
+    try:
+        host = urllib.parse.urlparse(str(api_url or "").strip()).netloc
+        return host.replace("www.", "") if host else str(api_url or "")
+    except Exception:
+        return str(api_url or "")
+
 
 class FailoverAutopilot16:
     """
@@ -135,9 +161,12 @@ class FailoverAutopilot16:
 
     HARD_PRICE_CEILING = dict(MAX_RATES_1K)
     PRIMARY_PRICE_CEILING = dict(PRIMARY_CEILING_1K)
-    LOW_BALANCE_THRESHOLD_USD = 2.00  # Faqat faol (balans to'ldirilgan) fermalar $2.00 dan tushganda bitta xabar
+    LOW_BALANCE_THRESHOLD_USD = 5.00  # Barcha faol panellar uchun past balans chegarasi $5.00
+    SPEND_ALERT_STEP_USD = 5.00       # Har $5.00 sarflanganda Telegram hisobot
+    ADVANCE_WARNING_HOURS = 2.0       # Balans tugashi / NITRO avto-yoqilishidan 2 soat oldin ogohlantirish
     ACTIVE_FARM_MIN_BAL_USD = 0.05    # $0.00 zaxira fermalar spam qilmaydi
     BALANCE_ALERT_COOLDOWN_SEC = 4 * 3600
+    ADVANCE_WARN_COOLDOWN_SEC = 2 * 3600
     TARGET_TOTAL_CAPACITY = 700_000   # 1-bosqich: 500K Prem + 200K Baza
     TARGET_PREM_CAPACITY = 500_000    # 1-bosqich: 500,000 Premium (~465K-475K pishgan)
     PENDING_STALL_TIMEOUT_SEC = 20 * 60
@@ -289,6 +318,27 @@ class FailoverAutopilot16:
                 conn.execute("ALTER TABLE autopilot_state ADD COLUMN allow_expensive_backup INTEGER NOT NULL DEFAULT 0")
             if "last_comp_check_ts" not in st_cols:
                 conn.execute("ALTER TABLE autopilot_state ADD COLUMN last_comp_check_ts REAL NOT NULL DEFAULT 0.0")
+            if "nitro_stage" not in st_cols:
+                conn.execute("ALTER TABLE autopilot_state ADD COLUMN nitro_stage INTEGER NOT NULL DEFAULT 0")
+            if "last_spend_alert_date" not in st_cols:
+                conn.execute("ALTER TABLE autopilot_state ADD COLUMN last_spend_alert_date TEXT NOT NULL DEFAULT ''")
+            if "last_spend_alert_milestone" not in st_cols:
+                conn.execute("ALTER TABLE autopilot_state ADD COLUMN last_spend_alert_milestone INTEGER NOT NULL DEFAULT 0")
+            if "global_search_boost" not in st_cols:
+                conn.execute("ALTER TABLE autopilot_state ADD COLUMN global_search_boost REAL NOT NULL DEFAULT 1.0")
+            if "global_search_boost_until" not in st_cols:
+                conn.execute("ALTER TABLE autopilot_state ADD COLUMN global_search_boost_until REAL NOT NULL DEFAULT 0.0")
+            if "global_search_boost_reason" not in st_cols:
+                conn.execute("ALTER TABLE autopilot_state ADD COLUMN global_search_boost_reason TEXT NOT NULL DEFAULT 'NORMAL'")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS advance_warning_log (
+                    warn_key TEXT PRIMARY KEY,
+                    last_sent_ts REAL NOT NULL DEFAULT 0.0,
+                    last_msg TEXT NOT NULL DEFAULT ''
+                )
+                """
+            )
             conn.execute(
                 "UPDATE autopilot_state SET last_global_rotation = '2026-12-16 18:44' WHERE id = 1 AND (last_global_rotation IS NULL OR last_global_rotation = '')"
             )
@@ -521,6 +571,367 @@ class FailoverAutopilot16:
             "warnings": warnings,
         }
 
+    def _estimate_farm_daily_need_usd(
+        self,
+        farm_key: str,
+        farm_name: str,
+        farm_url: str,
+        active_farm_count: int,
+        slots: Optional[List[Dict[str, Any]]] = None,
+    ) -> float:
+        """
+        Joriy tezlik/kvota bo'yicha berilgan ferma uchun kunlik zarur USD miqdorini hisoblaydi.
+        """
+        now_ts = time.time()
+        slots_list = slots if slots is not None else self._load_slots()
+        flow_st = self.get_safe_daily_member_flow_status()
+        safe_cap = max(25_000, int(flow_st.get("safe_daily_cap", 32_000)))
+        eff_budget, _ = self.get_effective_daily_budget()
+
+        # Ushbu fermaga tegishli eng arzon 30d Premium narxi
+        rates = [
+            float(s["rate_per_1k"])
+            for s in slots_list
+            if str(s.get("parent_farm") or s["farm_id"].split("_")[0]) == farm_key
+            and s.get("tier") in ("30d", "45d")
+            and s.get("refill")
+            and not s.get("test_only")
+        ]
+        avg_rate = min(rates) if rates else 1.45
+
+        # Oxirgi 24 soatdagi real sarf (agar buyurtmalar bo'lsa)
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT COALESCE(SUM(cost_usd), 0.0) AS s, COUNT(*) AS c
+                FROM failover_orders
+                WHERE (farm_id LIKE ? OR LOWER(farm_name) LIKE ?)
+                  AND sent_ts >= ? AND status NOT IN ('Canceled', 'Refunded')
+                """,
+                (f"{farm_key}_%", f"%{farm_name.split('. ', 1)[-1].lower()}%", now_ts - 86400),
+            ).fetchone()
+            recent_24h_spend = float(row["s"]) if row else 0.0
+            recent_24h_cnt = int(row["c"]) if row else 0
+
+        share_cnt = max(1, min(6, active_farm_count or 4))
+        quota_share_usd = (safe_cap / float(share_cnt)) * (avg_rate / 1000.0)
+        budget_share_usd = eff_budget / float(share_cnt)
+        baseline = max(quota_share_usd, budget_share_usd)
+        if recent_24h_cnt >= 3 and recent_24h_spend > 0:
+            daily_need = max(baseline, recent_24h_spend * 1.10)
+        else:
+            daily_need = baseline
+        return round(max(5.0, min(eff_budget, daily_need)), 2)
+
+    def _check_spend_milestone_alert(self, dry_run: bool = False) -> Optional[str]:
+        """Har $5.00 sarflanganda Telegram'ga aniq sarf hisoboti yuboradi."""
+        if dry_run:
+            return None
+        today = today_str()
+        with self._lock, self._connect() as conn:
+            st = dict(conn.execute(
+                "SELECT last_spend_alert_date, last_spend_alert_milestone FROM autopilot_state WHERE id = 1"
+            ).fetchone())
+            row = conn.execute(
+                """
+                SELECT COALESCE(SUM(cost_usd), 0.0) AS s,
+                       COALESCE(SUM(quantity), 0) AS q,
+                       COUNT(*) AS c
+                FROM failover_orders
+                WHERE date_str = ? AND status NOT IN ('Canceled', 'Refunded')
+                """,
+                (today,),
+            ).fetchone()
+            spent_today = float(row["s"]) if row else 0.0
+            qty_today = int(row["q"]) if row else 0
+            ord_cnt = int(row["c"]) if row else 0
+
+            last_date = str(st.get("last_spend_alert_date") or "")
+            last_ms = int(st.get("last_spend_alert_milestone") or 0) if last_date == today else 0
+            curr_ms = int(spent_today // self.SPEND_ALERT_STEP_USD)
+            if curr_ms <= last_ms or curr_ms < 1:
+                return None
+
+            conn.execute(
+                "UPDATE autopilot_state SET last_spend_alert_date = ?, last_spend_alert_milestone = ? WHERE id = 1",
+                (today, curr_ms),
+            )
+
+        eff_budget, budget_label = self.get_effective_daily_budget()
+        flow_st = self.get_safe_daily_member_flow_status()
+        avg_1k = (spent_today / (qty_today / 1000.0)) if qty_today > 0 else 0.0
+        milestone_usd = curr_ms * self.SPEND_ALERT_STEP_USD
+        msg = "\n".join([
+            f"💵 SARF HISOBOTI (${milestone_usd:.2f} chegarasi | {now_tashkent()})",
+            f"• Bugungi jami sarf: ${spent_today:.2f} / ${eff_budget:.2f} [{budget_label}]",
+            f"• Yuborildi: {qty_today:,} ta ({ord_cnt} ta buyurtma) | O'rtacha 1K: ${avg_1k:.3f}",
+            f"• Xavfsiz oqim: {flow_st['sent_total_today']:,} / {flow_st['safe_daily_cap']:,} ta ({flow_st['band_label']})",
+        ])
+        self.tg.send(msg)
+        return msg
+
+    @staticmethod
+    def nitro_stage_label(stage: int) -> str:
+        if stage >= 2:
+            return "To'liq NITRO ($2.81–$4.00/1K)"
+        if stage == 1:
+            return "O'rta NITRO ($2.01–$2.80/1K)"
+        return "ASOSIY (<= $2.00/1K)"
+
+    def evaluate_auto_nitro_stage(
+        self,
+        slots: Optional[List[Dict[str, Any]]] = None,
+        bal_info: Optional[Dict[str, Any]] = None,
+        send_alerts: bool = True,
+    ) -> Dict[str, Any]:
+        """
+        Guruh kattalashib kunlik xavfsiz oqim oshganda yoki ASOSIY (<= $2.00/1K) fermalar
+        sig'imi/balansi/tezligi yetmay qolganda:
+        - Avval O'rta NITRO ($2.01–$2.80/1K) ni,
+        - Zarurat tug'ilganda To'liq NITRO ($2.81–$4.00/1K) ni avtomatik yoqadi.
+        """
+        slots_list = slots if slots is not None else self._load_slots()
+        flow_st = self.get_safe_daily_member_flow_status()
+        safe_cap = int(flow_st["safe_daily_cap"])
+        now_ts = time.time()
+
+        bal_map: Dict[str, float] = {}
+        if bal_info and bal_info.get("results"):
+            for r in bal_info["results"]:
+                if r.get("ok") and r.get("usd") is not None:
+                    bal_map[str(r["id"])] = float(r["usd"])
+
+        with self._lock, self._connect() as conn:
+            st = dict(conn.execute("SELECT nitro_stage, allow_expensive_backup FROM autopilot_state WHERE id = 1").fetchone())
+            prev_stage = int(st.get("nitro_stage") or 0)
+            manual_unlock = bool(int(st.get("allow_expensive_backup") or 0))
+            bl = {r["farm_id"] for r in conn.execute("SELECT farm_id FROM large_group_blacklist").fetchall()}
+            cds = {
+                r["farm_id"]: float(r["cooldown_until_ts"])
+                for r in conn.execute("SELECT farm_id, cooldown_until_ts FROM farm_cooldowns").fetchall()
+            }
+            if not bal_map:
+                for brow in conn.execute("SELECT farm_key, last_balance_usd FROM balance_alert_log").fetchall():
+                    bal_map[str(brow["farm_key"])] = float(brow["last_balance_usd"])
+
+            def _tier_health(target_ntier: str) -> tuple[int, int, float]:
+                usable_farms = set()
+                usable_cap = 0
+                usable_bal = 0.0
+                counted_bal_keys = set()
+                for s in slots_list:
+                    if s.get("tier") not in ("30d", "45d") or not s.get("refill") or s.get("test_only"):
+                        continue
+                    if s["farm_id"] in bl or cds.get(s["farm_id"], 0.0) > now_ts:
+                        continue
+                    nt = s.get("nitro_tier") or classify_nitro_tier(float(s.get("rate_per_1k", 0)), bool(s.get("emergency_only")))
+                    if nt != target_ntier:
+                        continue
+                    pkey = str(s.get("parent_farm") or s["farm_id"].split("_")[0])
+                    known_b = bal_map.get(pkey, float(s.get("balance_usd") or 0.0))
+                    if known_b < self.ACTIVE_FARM_MIN_BAL_USD:
+                        continue
+                    rem_cap = max(0, int(s.get("max_cap_per_link", 0)) - self.get_active_farm_usage(conn, s["farm_id"], now_ts))
+                    if rem_cap < int(s.get("min_qty", 10)):
+                        continue
+                    usable_farms.add(pkey)
+                    usable_cap += rem_cap
+                    if pkey not in counted_bal_keys:
+                        usable_bal += known_b
+                        counted_bal_keys.add(pkey)
+                return len(usable_farms), usable_cap, round(usable_bal, 2)
+
+            p_cnt, p_cap, p_bal = _tier_health("PRIMARY")
+            m_cnt, m_cap, m_bal = _tier_health("MID_NITRO")
+            f_cnt, f_cap, f_bal = _tier_health("FULL_NITRO")
+
+            # Avto-bosqich qarori:
+            # 1) Qo'lda /unlock_backup yoqilgan bo'lsa -> kamida Stage 2
+            # 2) ASOSIY faol fermalar yetarli bo'lmasa (soni == 0, yoki bo'sh sig'im < safe_cap, yoki balans < $3.00 va O'rta NITRO kerak)
+            #    -> Stage 1 (O'rta NITRO)
+            # 3) ASOSIY + O'rta NITRO ham yetarli bo'lmasa (yoki 150K+ katta oqimda sig'im yetmasa)
+            #    -> Stage 2 (To'liq NITRO)
+            need_mid = (p_cnt == 0) or (p_cap < safe_cap) or (safe_cap >= 50_000 and p_cnt < 2)
+            need_full = need_mid and ((p_cnt + m_cnt == 0) or ((p_cap + m_cap) < safe_cap) or (safe_cap >= 60_000 and (p_cnt + m_cnt) < 2))
+
+            if manual_unlock:
+                new_stage = 2
+            elif need_full:
+                new_stage = 2
+            elif need_mid:
+                new_stage = 1
+            else:
+                new_stage = 0
+
+            if new_stage != prev_stage:
+                conn.execute("UPDATE autopilot_state SET nitro_stage = ? WHERE id = 1", (new_stage,))
+
+        if send_alerts and new_stage > prev_stage:
+            reason_txt = (
+                f"ASOSIY faol fermalar: {p_cnt} ta (sig'im {p_cap:,}, balans ${p_bal:.2f}) | "
+                f"Xavfsiz oqim: {safe_cap:,}/kun"
+            )
+            self.tg.send(
+                f"🚀 AVTO-NITRO YOQILDI: {self.nitro_stage_label(prev_stage)} -> {self.nitro_stage_label(new_stage)}\n"
+                f"• Sabab: {reason_txt}\n"
+                f"• O'rta NITRO faol: {m_cnt} ta (${m_bal:.2f}) | To'liq NITRO faol: {f_cnt} ta (${f_bal:.2f})"
+            )
+
+        return {
+            "stage": new_stage,
+            "prev_stage": prev_stage,
+            "label": self.nitro_stage_label(new_stage),
+            "primary": {"farms": p_cnt, "cap": p_cap, "bal": p_bal},
+            "mid_nitro": {"farms": m_cnt, "cap": m_cap, "bal": m_bal},
+            "full_nitro": {"farms": f_cnt, "cap": f_cap, "bal": f_bal},
+        }
+
+    def check_2h_advance_warnings(
+        self,
+        bal_info: Dict[str, Any],
+        send_alerts: bool = True,
+    ) -> List[str]:
+        """
+        2 SOAT OLDIN OGOHLANTIRISH (barcha bosqichlarda — ASOSIY, O'rta NITRO, To'liq NITRO):
+        Joriy tezlik va balansni hisoblab, birorta ferma puli tugashiga yoki
+        O'rta NITRO / To'liq NITRO avto-yoqilishiga 2 soat qolganda Telegram'ga aniq ogohlantirish yuboradi.
+        """
+        now_ts = time.time()
+        slots = self._load_slots()
+        flow_st = self.get_safe_daily_member_flow_status()
+        safe_cap = max(25_000, int(flow_st["safe_daily_cap"]))
+        active_farms = bal_info.get("active_farms", [])
+        active_cnt = max(1, len(active_farms))
+
+        # Oxirgi 4 soatdagi soatlik real sarf (har bir parent_farm bo'yicha)
+        farm_hourly_burn: Dict[str, float] = {}
+        with self._lock, self._connect() as conn:
+            st = dict(conn.execute("SELECT nitro_stage FROM autopilot_state WHERE id = 1").fetchone())
+            curr_stage = int(st.get("nitro_stage") or 0)
+            for r in conn.execute(
+                """
+                SELECT farm_id, COALESCE(SUM(cost_usd), 0.0) AS s
+                FROM failover_orders
+                WHERE sent_ts >= ? AND status NOT IN ('Canceled', 'Refunded')
+                GROUP BY farm_id
+                """,
+                (now_ts - 4 * 3600,),
+            ).fetchall():
+                pkey = str(r["farm_id"]).split("_")[0]
+                farm_hourly_burn[pkey] = farm_hourly_burn.get(pkey, 0.0) + float(r["s"]) / 4.0
+
+        # Har bir faol ferma uchun 2 soatda tugash tekshiruvi
+        expiring_2h_items: List[str] = []
+        primary_bal_total = 0.0
+        primary_burn_total = 0.0
+        mid_bal_total = 0.0
+        mid_burn_total = 0.0
+
+        for r in bal_info.get("results", []):
+            if not r.get("ok") or r.get("usd") is None:
+                continue
+            usd = float(r["usd"])
+            if usd <= self.ACTIVE_FARM_MIN_BAL_USD:
+                continue
+            fid = str(r["id"])
+            fname = str(r["name"]).split(". ", 1)[-1]
+            domain = _extract_domain(str(r.get("url", "")))
+            daily_need = self._estimate_farm_daily_need_usd(fid, r["name"], str(r.get("url", "")), active_cnt, slots)
+            est_hourly = max(farm_hourly_burn.get(fid, 0.0), daily_need / 24.0)
+            hours_left = (usd / est_hourly) if est_hourly > 0.01 else 99.0
+
+            # Qaysi bosqichga tegishli?
+            f_slots = [s for s in slots if str(s.get("parent_farm") or s["farm_id"].split("_")[0]) == fid and s.get("tier") == "30d" and not s.get("test_only")]
+            f_tiers = {s.get("nitro_tier") or classify_nitro_tier(float(s.get("rate_per_1k", 0)), bool(s.get("emergency_only"))) for s in f_slots}
+            if "PRIMARY" in f_tiers or not f_tiers:
+                primary_bal_total += usd
+                primary_burn_total += est_hourly
+            elif "MID_NITRO" in f_tiers:
+                mid_bal_total += usd
+                mid_burn_total += est_hourly
+
+            if hours_left <= self.ADVANCE_WARNING_HOURS:
+                topup = max(5.0, round(daily_need, 2))
+                expiring_2h_items.append(f"{fname} ({domain}) -> ${topup:.2f} (kunlik norma | qoldi: ${usd:.2f}, ~{hours_left:.1f}s)")
+
+        sent_warnings: List[str] = []
+
+        def _maybe_send(warn_key: str, text: str) -> None:
+            with self._lock, self._connect() as conn:
+                prev = conn.execute(
+                    "SELECT last_sent_ts FROM advance_warning_log WHERE warn_key = ?",
+                    (warn_key,),
+                ).fetchone()
+                last_ts = float(prev["last_sent_ts"]) if prev else 0.0
+                if (now_ts - last_ts) < self.ADVANCE_WARN_COOLDOWN_SEC:
+                    return
+                conn.execute(
+                    """
+                    INSERT INTO advance_warning_log (warn_key, last_sent_ts, last_msg)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(warn_key) DO UPDATE SET last_sent_ts = excluded.last_sent_ts, last_msg = excluded.last_msg
+                    """,
+                    (warn_key, now_ts, text),
+                )
+            if send_alerts:
+                self.tg.send(text)
+            sent_warnings.append(text)
+
+        # 1) Alohida ferma balansi 2 soat ichida tugaydi (joriy bosqichda)
+        if expiring_2h_items:
+            stage_name = self.nitro_stage_label(curr_stage)
+            msg = (
+                f"⏰ 2 SOAT OLDIN OGOHLANTIRISH: 2 soatdan keyin {stage_name} bo'yicha balans tugaydi — "
+                f"quyidagi fermalarni to'ldiring:\n" + "\n".join(f"• {x}" for x in expiring_2h_items)
+            )
+            _maybe_send(f"bal_2h_stage_{curr_stage}", msg)
+
+        # 2) ASOSIY tugab 2 soat ichida O'rta NITRO avto-yoqilishi kutilmoqda
+        if curr_stage == 0 and primary_burn_total > 0.05 and (primary_bal_total / primary_burn_total) <= self.ADVANCE_WARNING_HOURS:
+            mid_recs = self._format_nitro_stage_topup_recs(slots, "MID_NITRO", safe_cap)
+            msg = (
+                f"⏰ 2 SOAT OLDIN OGOHLANTIRISH: 2 soatdan keyin O'rta NITRO ($2.01–$2.80/1K) ishga tushadi / ASOSIY balans tugaydi — "
+                f"quyidagi fermalarni to'ldiring:\n{mid_recs}"
+            )
+            _maybe_send("nitro_2h_to_mid", msg)
+
+        # 3) O'rta NITRO ham tugab 2 soat ichida To'liq NITRO avto-yoqilishi kutilmoqda
+        if curr_stage <= 1 and (primary_burn_total + mid_burn_total) > 0.05:
+            comb_bal = primary_bal_total + mid_bal_total
+            comb_burn = primary_burn_total + mid_burn_total
+            if curr_stage == 1 and (comb_bal / comb_burn) <= self.ADVANCE_WARNING_HOURS:
+                full_recs = self._format_nitro_stage_topup_recs(slots, "FULL_NITRO", safe_cap)
+                msg = (
+                    f"⏰ 2 SOAT OLDIN OGOHLANTIRISH: 2 soatdan keyin To'liq NITRO ($2.81–$4.00/1K) ishga tushadi / balans tugaydi — "
+                    f"quyidagi fermalarni to'ldiring:\n{full_recs}"
+                )
+                _maybe_send("nitro_2h_to_full", msg)
+
+        return sent_warnings
+
+    def _format_nitro_stage_topup_recs(self, slots: List[Dict[str, Any]], target_ntier: str, safe_cap: int) -> str:
+        seen: Dict[str, tuple[str, str, float]] = {}
+        for s in slots:
+            if s.get("tier") != "30d" or not s.get("refill") or s.get("test_only"):
+                continue
+            nt = s.get("nitro_tier") or classify_nitro_tier(float(s.get("rate_per_1k", 0)), bool(s.get("emergency_only")))
+            if nt != target_ntier:
+                continue
+            pkey = str(s.get("parent_farm") or s["farm_id"].split("_")[0])
+            fname = str(s.get("name", "")).split(" [", 1)[0].split(". ", 1)[-1]
+            dom = _extract_domain(str(s.get("api_url", "")))
+            rate = float(s.get("rate_per_1k", 2.40))
+            if pkey not in seen or rate < seen[pkey][2]:
+                seen[pkey] = (fname, dom, rate)
+        if not seen:
+            return "• O'rta/To'liq NITRO zaxira fermalari hali sozlanmagan"
+        per_farm_qty = safe_cap / float(max(1, min(4, len(seen))))
+        lines = []
+        for fname, dom, rate in list(seen.values())[:5]:
+            norm_usd = max(10.0, round((per_farm_qty / 1000.0) * rate, 2))
+            lines.append(f"• {fname} ({dom}) -> ${norm_usd:.2f} (kunlik norma | ${rate:.3f}/1K)")
+        return "\n".join(lines)
+
     def check_low_balances(self, send_alerts: bool = True) -> Dict[str, Any]:
         farms = [f for f in load_configured_farms() if f["key"] and not f["key"].startswith("API_KEY_")]
         now_ts = time.time()
@@ -532,8 +943,8 @@ class FailoverAutopilot16:
                 raw_bal = float(res.get("balance") or 0.0)
                 cur = str(res.get("currency") or "USD").upper()
                 usd = round(to_usd(raw_bal, cur), 2)
-                return {"id": f["id"], "name": f["name"], "ok": True, "usd": usd, "currency": cur, "raw": raw_bal}
-            return {"id": f["id"], "name": f["name"], "ok": False, "usd": None, "error": str(res.get("error", "API xato")) if isinstance(res, dict) else "API xato"}
+                return {"id": f["id"], "name": f["name"], "url": f["url"], "ok": True, "usd": usd, "currency": cur, "raw": raw_bal}
+            return {"id": f["id"], "name": f["name"], "url": f["url"], "ok": False, "usd": None, "error": str(res.get("error", "API xato")) if isinstance(res, dict) else "API xato"}
 
         results: List[Dict[str, Any]] = []
         if farms:
@@ -542,6 +953,9 @@ class FailoverAutopilot16:
                 for fut in as_completed(futs):
                     results.append(fut.result())
         results.sort(key=lambda x: x["id"])
+
+        active_count = sum(1 for r in results if r["ok"] and r["usd"] is not None and float(r["usd"]) > self.ACTIVE_FARM_MIN_BAL_USD)
+        slots = self._load_slots()
 
         low_farms: List[Dict[str, Any]] = []
         active_farms: List[Dict[str, Any]] = []
@@ -566,8 +980,16 @@ class FailoverAutopilot16:
 
                 if is_active_funded and usd < self.LOW_BALANCE_THRESHOLD_USD:
                     low_farms.append(r)
-                    if send_alerts and (now_ts - last_alert_ts) >= self.BALANCE_ALERT_COOLDOWN_SEC:
-                        due_alert_lines.append(f"• {r['name']}: ${usd:.2f} qoldi")
+                    just_depleted = (usd <= self.ACTIVE_FARM_MIN_BAL_USD and prev_bal > self.ACTIVE_FARM_MIN_BAL_USD)
+                    if send_alerts and (just_depleted or (now_ts - last_alert_ts) >= self.BALANCE_ALERT_COOLDOWN_SEC):
+                        short_name = str(r["name"]).split(". ", 1)[-1]
+                        domain = _extract_domain(str(r.get("url", "")))
+                        daily_need = self._estimate_farm_daily_need_usd(r["id"], r["name"], str(r.get("url", "")), max(1, active_count), slots)
+                        topup_usd = max(5.0, round(max(daily_need - usd, daily_need * 0.8), 2))
+                        status_tag = "TUGADI ($0.00)" if usd <= self.ACTIVE_FARM_MIN_BAL_USD else f"${usd:.2f} qoldi"
+                        due_alert_lines.append(
+                            f"• {short_name} ({domain}) — {status_tag} -> Kunlik oqim uchun ${topup_usd:.2f} soling"
+                        )
                         last_alert_ts = now_ts
 
                 conn.execute(
@@ -586,13 +1008,13 @@ class FailoverAutopilot16:
         alerts_sent: List[str] = []
         if send_alerts and due_alert_lines:
             combined_msg = "\n".join([
-                "⚠️ DIQQAT: Faol fermalar balansi $2.00 dan tushdi! Uzluksiz ishlash uchun to'ldiring:",
+                f"⚠️ DIQQAT: Faol fermalar balansi ${self.LOW_BALANCE_THRESHOLD_USD:.2f} dan tushdi (yoki tugadi)! Uzluksiz oqim uchun to'ldiring:",
                 *due_alert_lines,
             ])
             self.tg.send(combined_msg)
             alerts_sent.append(combined_msg)
 
-        return {
+        out = {
             "checked": len(results),
             "total_usd": round(sum(float(r["usd"]) for r in results if r["ok"] and r["usd"] is not None), 2),
             "active_farms": active_farms,
@@ -600,6 +1022,10 @@ class FailoverAutopilot16:
             "alerts_sent": alerts_sent,
             "results": results,
         }
+        if send_alerts:
+            self.evaluate_auto_nitro_stage(slots=slots, bal_info=out, send_alerts=True)
+            self.check_2h_advance_warnings(out, send_alerts=True)
+        return out
 
     def activate_rank1_lock(self, reason: str = "Qo'lda /rank1 komandasi") -> str:
         with self._lock, self._connect() as conn:
@@ -873,11 +1299,14 @@ class FailoverAutopilot16:
         spent = 0.0
         dispatched_total = 0
 
-        enriched: List[tuple[tuple[int, int, int, float, float], Dict[str, Any], int]] = []
+        enriched: List[tuple[tuple[int, int, int, int, float, float], Dict[str, Any], int]] = []
         with self._lock, self._connect() as c_read:
             bl = {r["farm_id"] for r in c_read.execute("SELECT farm_id FROM large_group_blacklist").fetchall()}
-            st_bk = c_read.execute("SELECT allow_expensive_backup FROM autopilot_state WHERE id = 1").fetchone()
+            st_bk = c_read.execute("SELECT allow_expensive_backup, nitro_stage FROM autopilot_state WHERE id = 1").fetchone()
             allow_exp_backup = bool(int(st_bk["allow_expensive_backup"])) if st_bk else False
+            nitro_stage = int(st_bk["nitro_stage"]) if (st_bk and st_bk["nitro_stage"] is not None) else 0
+            if allow_exp_backup:
+                nitro_stage = max(nitro_stage, 2)
 
             for s in candidates:
                 if s["farm_id"] in bl:
@@ -890,20 +1319,26 @@ class FailoverAutopilot16:
                 if tier in MEMBER_TIERS and not s.get("refill"):
                     continue
 
-                # ASOSIY 6 TA FERMA (<= $2.00/1K, 440K sig'im) doim faol.
                 # TEST_ONLY anomal arzon ID'lar hech qachon asosiy oqimga kirmaydi!
                 if s.get("test_only"):
                     continue
-                # NITRO ZAXIRA ($2.01-$4.00/1K, emergency_only=True) faqat /unlock_backup (allow_expensive_backup=1) bilan ochiladi!
-                if s.get("emergency_only") and not allow_exp_backup:
+
+                # 2-BOSQICHLI AVTO-NITRO QULFI:
+                # Stage 0: ASOSIY (<= $2.00/1K)
+                # Stage 1: O'rta NITRO ($2.01–$2.80/1K)
+                # Stage 2: To'liq NITRO ($2.81–$4.00/1K)
+                n_tier = s.get("nitro_tier") or classify_nitro_tier(rate, bool(s.get("emergency_only")))
+                if n_tier == "MID_NITRO" and nitro_stage < 1:
+                    continue
+                if n_tier == "FULL_NITRO" and nitro_stage < 2:
                     continue
 
                 primary_ceil = self.PRIMARY_PRICE_CEILING.get(tier, 2.00)
-                if rate > primary_ceil and not allow_exp_backup:
+                if rate > primary_ceil and nitro_stage < 1:
                     continue
 
                 ceiling = self.HARD_PRICE_CEILING.get(tier, 2.00)
-                if rate > ceiling and not allow_exp_backup:
+                if rate > ceiling:
                     continue
 
                 # QAT'IY MDH/O'ZBEKISTON GEO-FILTRI (search_click va views uchun)
@@ -954,10 +1389,13 @@ class FailoverAutopilot16:
                 # avtomatik boshqa tez fermalarga o'tadi!
                 congested = 1 if (load_ratio >= 0.45 or pending_1h >= 2) else 0
 
+                # Bosqich ustuvorligi: 0=ASOSIY (<= $2.00), 1=O'rta NITRO ($2.01–$2.80), 2=To'liq NITRO ($2.81–$4.00)
+                stage_rank = 0 if n_tier == "PRIMARY" else (1 if n_tier == "MID_NITRO" else 2)
+
                 # 4-FERMALI BALANSLANGAN O'RTA ROTATSIYA (o'rtacha narx <= $1.50/1K):
                 if tier == "30d":
                     price_band = 0 if rate <= 1.50 else 1
-                    sort_key = (congested, price_band, recent_1h_orders, round(load_ratio, 3), rate)
+                    sort_key = (stage_rank, congested, price_band, recent_1h_orders, round(load_ratio, 3), rate)
                 elif tier == "base_365d":
                     # base_365d ustuvorligi: 1) LordOfPanels (30d bilan parallel), 2) SmmCloud, 3) IgProvider
                     b_blob = f"{s.get('name', '')} {s.get('api_url', '')}".lower()
@@ -969,9 +1407,9 @@ class FailoverAutopilot16:
                         base_prio = 2
                     else:
                         base_prio = 3
-                    sort_key = (congested, base_prio, recent_1h_orders, round(load_ratio, 3), rate)
+                    sort_key = (stage_rank, congested, base_prio, recent_1h_orders, round(load_ratio, 3), rate)
                 else:
-                    sort_key = (congested, 0, 0, round(load_ratio, 3), rate)
+                    sort_key = (stage_rank, congested, 0, 0, round(load_ratio, 3), rate)
                 enriched.append((sort_key, s, rem_cap))
 
         enriched.sort(key=lambda item: item[0])
@@ -1030,19 +1468,29 @@ class FailoverAutopilot16:
                 logs.append(f"• ✅ [{tag}] {slot['name']} (ID {slot['service_id']}): {qty} ta -> #{oid} (${est_cost:.3f})")
             else:
                 err = str(res.get("error", "API xatosi"))
+                is_oof = ("not enough funds" in err.lower() or "insufficient" in err.lower())
                 with self._lock, self._connect() as c_write:
-                    if "not enough funds" in err.lower() or "insufficient" in err.lower():
+                    if is_oof:
                         p_key = str(slot.get("parent_farm") or slot["farm_id"].split("_")[0])
                         c_write.execute(
                             """
                             INSERT INTO balance_alert_log (farm_key, farm_name, last_balance_usd, last_alert_ts, checked_at)
-                            VALUES (?, ?, 0.0, 0.0, ?)
-                            ON CONFLICT(farm_key) DO UPDATE SET last_balance_usd = 0.0, checked_at = excluded.checked_at
+                            VALUES (?, ?, 0.0, ?, ?)
+                            ON CONFLICT(farm_key) DO UPDATE SET last_balance_usd = 0.0, last_alert_ts = excluded.last_alert_ts, checked_at = excluded.checked_at
                             """,
-                            (p_key, slot["name"], t_str),
+                            (p_key, slot["name"], now_ts, t_str),
                         )
                     self._put_farm_on_cooldown(c_write, slot["farm_id"], 120, err)
-                failover_notes.append(f"⚡ {slot['name']} to'xtadi ({err}) -> Keyingi arzon zaxira fermaga o'tkazildi!")
+                if is_oof:
+                    p_key = str(slot.get("parent_farm") or slot["farm_id"].split("_")[0])
+                    short_n = str(slot["name"]).split(" [", 1)[0].split(". ", 1)[-1]
+                    dom = _extract_domain(str(slot.get("api_url", "")))
+                    need_usd = self._estimate_farm_daily_need_usd(p_key, slot["name"], str(slot.get("api_url", "")), 4)
+                    self.tg.send(
+                        f"🚨 BALANS TUGADI: {short_n} ({dom}) — $0.00 qoldi -> Kunlik oqim uchun ${need_usd:.2f} soling!\n"
+                        f"⚡ Zero-Stall: keyingi toza fermaga darhol o'tkazilmoqda."
+                    )
+                failover_notes.append(f"⚡ {slot['name']} to'xtadi ({err}) -> Keyingi toza fermaga o'tkazildi!")
 
         return logs, failover_notes, spent, dispatched_total
 
@@ -1111,7 +1559,9 @@ class FailoverAutopilot16:
                     lockdown_active = 0
 
             shield_active = shield_until > now_ts
-            eff_shield = max(shield_mult if shield_active else 1.0, comp_boost)
+            gs_boost_val = float(st.get("global_search_boost") or 1.0) if float(st.get("global_search_boost_until") or 0.0) > now_ts else 1.0
+            eff_comp_boost = max(comp_boost, gs_boost_val)
+            eff_shield = max(shield_mult if shield_active else 1.0, eff_comp_boost)
             day_num = max(1, int((now_ts - float(st["started_ts"])) / 86400.0) + 1)
 
             target_prem_total = int(st.get("target_prem_total", 500_000))
@@ -1189,7 +1639,7 @@ class FailoverAutopilot16:
             f"♻️ Bepul Refill yuborildi: {int(h_row['refills'])} ta | 📦 Oxirgi soat tomchi: {int(h_row['cnt'])} ta ({h_qty:,} ta) | 🔁 Qayta urilgan: {int(h_row['retried'])}",
             *high_drop_lines,
             self.get_global_search_timer_line(),
-            f"💰 5 ta PRIMARY ferma balansi (Jami: ${bal_info['total_usd']:.2f} | <$2: {low_cnt} ta): {p5_bal_str}",
+            f"💰 5 ta PRIMARY ferma balansi (Jami: ${bal_info['total_usd']:.2f} | <$5: {low_cnt} ta): {p5_bal_str}",
             f"💵 Byudjet [{budget_label}]: ${spent_today:.2f} / ${eff_budget:.2f} | O'rtacha 1K: ${avg_1k:.3f}",
             "",
             f"💧 KEYINGI TOMCHILAR JADVALI ({len(scheduled)} ta porsiya rejalashtirildi):",
@@ -1293,6 +1743,9 @@ class FailoverAutopilot16:
 
         if not all_logs and not all_failovers:
             return None
+
+        if spent > 0:
+            self._check_spend_milestone_alert(dry_run=dry_run)
 
         ripen = self.drip_engine.get_exact_ripen_stats()
         return "\n".join([
@@ -1499,16 +1952,25 @@ class FailoverAutopilot16:
             for f in leave_stats["high_drop_farms"][:5]
         ]
 
+        nitro_stage = int(st.get("nitro_stage") or 0)
+        if bool(int(st.get("allow_expensive_backup") or 0)):
+            nitro_stage = max(nitro_stage, 2)
+        nitro_line = self.nitro_stage_label(nitro_stage)
+        gs_boost = float(st.get("global_search_boost") or 1.0) if float(st.get("global_search_boost_until") or 0.0) > now_ts else 1.0
+        gs_reason = str(st.get("global_search_boost_reason") or "NORMAL") if gs_boost > 1.0 else "NORMAL"
+        eff_raqib_mult = max(comp_boost, gs_boost)
+        eff_raqib_who = comp_who if comp_boost >= gs_boost else gs_reason
+
         return "\n".join([
             f"📊 JONLI AVTOPILOT HOLATI — ZERO-WASTE ({now_tashkent()})",
             f"• Holat: {paused_txt} | Maqsad: {int(st.get('target_prem_total', 500_000)):,} Prem + {int(st.get('target_base_total', 200_000)):,} Baza (Sof 665K maqsad)",
-            f"• Qulf: 6 ta ASOSIY (Refill-ONLY: 30d <= $2.00/1K, 440K sig'im | NITRO $2.01–$4.00 qulflangan)",
+            f"• Bosqich (Avto-NITRO): {nitro_line} (O'rta NITRO: $2.01–$2.80 | To'liq NITRO: $2.81–$4.00)",
             f"• TOP-1 Qulf: {rank1_line} | Qalqon: {shield_line}",
             f"• {self.get_global_search_timer_line()}",
             f"• 📉 Oxirgi soat chiqib ketdi: {leave_stats['left_total']:,} ta (Premium: {leave_stats['left_premium']:,} ta)",
             f"• ♻️ Bugungi Minus -> +Qoplash: -{comp_sum['minus_total']:,} -> +{comp_sum['plus_total']:,} (Prem: -{comp_sum['minus_prem']:,}/+{comp_sum['plus_prem']:,} | 365d: -{comp_sum['minus_base']:,}/+{comp_sum['plus_base']:,} | Navbatda: {comp_sum['pending_total']:,})",
             *high_drop_lines,
-            f"• Byudjet [{budget_label}]: ${spent_today:.2f} / ${eff_budget:.2f} | Raqib: {comp_boost:.2f}x ({comp_who})",
+            f"• Byudjet [{budget_label}]: ${spent_today:.2f} / ${eff_budget:.2f} | Raqib/Radar: {eff_raqib_mult:.2f}x ({eff_raqib_who})",
             "",
             f"🚦 XAVFSIZ KUNLIK OQIM ({flow_st['band_label']} | A'zolar: {flow_st['members']:,}):",
             f"• Bugun: {flow_st['sent_total_today']:,} / {flow_st['safe_daily_cap']:,} ta (Ramp-1: {flow_st['sent_main_today']:,} + MINI_POOL: {flow_st['sent_mini_today']:,})",
@@ -1520,7 +1982,7 @@ class FailoverAutopilot16:
             f"📦 SIG'IM (5 ta PRIMARY Refill | Blacklist: {cap_info['blacklisted_count']} ta):",
             f"• Bo'sh umumiy: {cap_info['total_available_cap']:,} | Premium: {cap_info['prem_available_cap']:,}",
             "",
-            f"💰 5 TA PRIMARY FERMA BALANSI (Jami: ${bal.get('total_usd', 0.0):.2f} | <$2.00: {len(bal.get('low_farms', []))} ta):",
+            f"💰 5 TA PRIMARY FERMA BALANSI (Jami: ${bal.get('total_usd', 0.0):.2f} | <$5.00: {len(bal.get('low_farms', []))} ta):",
             f"• {p5_bal_str}",
             "",
             "💧 KEYINGI TOMCHILAR:",
@@ -1669,8 +2131,9 @@ class FailoverAutopilot16:
     def compute_safe_daily_member_cap(members: int) -> tuple[int, str]:
         """
         Guruhning joriy a'zolar soniga qarab kunlik xavfsiz o'sish chegarasi:
-        - <45K / 45K–70K a'zo: 25,000 – 35,000 / kun
-        - 70K–150K a'zo: 40,000 – 55,000 / kun
+        - <45K / 45K–70K a'zo: 32,000 – 35,000 / kun
+        - 70K–100K a'zo: 40,000 – 48,000 / kun
+        - 100K–150K a'zo: 48,000 – 55,000 / kun
         - 150K+ a'zo: 60,000 – 80,000 / kun
         """
         m = max(0, int(members))
@@ -1680,10 +2143,14 @@ class FailoverAutopilot16:
             ratio = (m - 45_000) / 25_000.0
             cap = int(round((32_000 + ratio * 3_000) / 500.0) * 500)
             return max(32_000, min(35_000, cap)), "45K–70K -> 32K–35K/kun"
+        if m < 100_000:
+            ratio = (m - 70_000) / 30_000.0
+            cap = int(round((40_000 + ratio * 8_000) / 500.0) * 500)
+            return max(40_000, min(48_000, cap)), "70K–100K -> 40K–48K/kun"
         if m < 150_000:
-            ratio = (m - 70_000) / 80_000.0
-            cap = int(round((40_000 + ratio * 15_000) / 500.0) * 500)
-            return max(40_000, min(55_000, cap)), "70K–150K -> 40K–55K/kun"
+            ratio = (m - 100_000) / 50_000.0
+            cap = int(round((48_000 + ratio * 7_000) / 500.0) * 500)
+            return max(48_000, min(55_000, cap)), "100K–150K -> 48K–55K/kun"
         ratio = min(1.0, (m - 150_000) / 150_000.0)
         cap = int(round((60_000 + ratio * 20_000) / 500.0) * 500)
         return max(60_000, min(80_000, cap)), "150K+ -> 60K–80K/kun"
@@ -1769,6 +2236,8 @@ class FailoverAutopilot16:
         )
         if not lgs:
             return None
+        if sp > 0:
+            self._check_spend_milestone_alert(dry_run=dry_run)
         return "\n".join([
             f"🧩 MINI_POOL_165K TOMCHI ({t_str})",
             *lgs,
@@ -1946,6 +2415,220 @@ class FailoverAutopilot16:
 
         return logs, failovers, total_spent, total_disp
 
+    # ── TELEGRAM API RADAR (Raqib + Global Search oynasi erta ochilishi) ──
+    def scan_telegram_radar(self, dry_run: bool = False) -> List[str]:
+        """
+        Mavjud Telegram API orqali:
+        1) Ro'yxatdagi raqiblarning jonli a'zo soni va o'sish tezligini skanerlaydi.
+        2) Bayramga yaqin Global Search oynasi erta ochilsa/aylansa (organik sakrash yoki oyna boshlanishi)
+           darhol Telegram'ga prioritet xabar yuboradi va Raqib/Radar koeffitsientini
+           xavfsiz chegara ichida 1.25x–1.50x ga avtomatik oshiradi.
+        """
+        now_ts = time.time()
+        now_dt = datetime.now(TASHKENT_TZ)
+        alerts: List[str] = []
+
+        def _can_send(warn_key: str, cooldown_sec: float = 3600.0) -> bool:
+            with self._lock, self._connect() as conn:
+                prev = conn.execute(
+                    "SELECT last_sent_ts FROM advance_warning_log WHERE warn_key = ?",
+                    (warn_key,),
+                ).fetchone()
+                last_ts = float(prev["last_sent_ts"]) if prev else 0.0
+                if (now_ts - last_ts) < cooldown_sec:
+                    return False
+                conn.execute(
+                    """
+                    INSERT INTO advance_warning_log (warn_key, last_sent_ts, last_msg)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(warn_key) DO UPDATE SET last_sent_ts = excluded.last_sent_ts, last_msg = excluded.last_msg
+                    """,
+                    (warn_key, now_ts, now_tashkent()),
+                )
+            return True
+
+        # 1) Raqiblarni Telegram API orqali jonli skanerlash
+        comps = self.comp_spy.list_all()
+        for c in comps:
+            uname = str(c.get("username") or "").strip()
+            if not uname:
+                continue
+            live_cnt = self.tg.get_chat_member_count_by_ref(uname)
+            if live_cnt is None or live_cnt <= 0:
+                continue
+            rec = self.comp_spy.update_from_telegram_scan(str(c["tag"]), uname, live_cnt)
+            if rec and rec.get("surge"):
+                if _can_send(f"radar_comp_{rec['tag']}", cooldown_sec=3 * 3600):
+                    msg = (
+                        f"🚨 PRIORITET RADAR — RAQIB TEZLASHDI ({now_tashkent()})\n"
+                        f"• Raqib: {rec['tag']} ({rec['username']})\n"
+                        f"• Jonli a'zolar: {rec['members']:,} | Kunlik sur'at: +{rec['daily_growth']:,}/kun\n"
+                        f"• Harakat: Raqib koeffitsienti xavfsiz chegara ichida avtomatik {rec['boost_mult']:.2f}x ga oshirildi!"
+                    )
+                    alerts.append(msg)
+                    if not dry_run:
+                        self.tg.send(msg)
+
+        # 2) Global Search oynasi va organik aylanish (rotation) nazorati
+        live_members = self.tg.get_members()
+        with self._lock, self._connect() as conn:
+            st = dict(conn.execute(
+                "SELECT last_members, global_search_boost, global_search_boost_until FROM autopilot_state WHERE id = 1"
+            ).fetchone())
+            sent_1h = int(conn.execute(
+                """
+                SELECT COALESCE(SUM(quantity), 0) AS s FROM failover_orders
+                WHERE sent_ts >= ? AND tier IN ('45d', '30d', '20d', '15d', 'base_365d')
+                  AND status NOT IN ('Canceled', 'Refunded')
+                """,
+                (now_ts - 3600,),
+            ).fetchone()["s"])
+
+        prev_m = int(st.get("last_members") or 0)
+        # Bayram oynalari: 19-21 dekabr 2026 va 15-20 yanvar 2027
+        in_dec_window = datetime(2026, 12, 19, 0, 0, tzinfo=TASHKENT_TZ) <= now_dt <= datetime(2026, 12, 21, 23, 59, tzinfo=TASHKENT_TZ)
+        in_jan_window = datetime(2027, 1, 15, 0, 0, tzinfo=TASHKENT_TZ) <= now_dt <= datetime(2027, 1, 20, 23, 59, tzinfo=TASHKENT_TZ)
+        organic_gain = (live_members - prev_m - sent_1h) if (live_members and prev_m > 0) else 0
+        early_rotation_detected = organic_gain >= max(150, int(max(100, sent_1h) * 0.25))
+
+        new_gs_mult = 1.0
+        new_gs_reason = ""
+        if early_rotation_detected:
+            new_gs_mult = 1.50 if organic_gain >= 400 else 1.35
+            new_gs_reason = f"Global Search organik sakrash (+{organic_gain:,}/soat)"
+            with self._lock, self._connect() as conn:
+                conn.execute(
+                    """
+                    UPDATE autopilot_state
+                    SET last_global_rotation = ?, global_search_boost = ?, global_search_boost_until = ?, global_search_boost_reason = ?
+                    WHERE id = 1
+                    """,
+                    (now_dt.strftime("%Y-%m-%d %H:%M"), new_gs_mult, now_ts + 6 * 3600, new_gs_reason),
+                )
+            if _can_send("radar_gs_rotation", cooldown_sec=4 * 3600):
+                msg = (
+                    f"🌐 PRIORITET RADAR — GLOBAL SEARCH ERTA AYLANDI/OCHILDI ({now_tashkent()})\n"
+                    f"• Aniqlangan organik o'sish: +{organic_gain:,} ta/soat (buyurtmalarimizdan tashqari)\n"
+                    f"• Harakat: Koeffitsient xavfsiz chegara ichida avtomatik {new_gs_mult:.2f}x ga oshirildi!"
+                )
+                alerts.append(msg)
+                if not dry_run:
+                    self.tg.send(msg)
+        elif in_dec_window or in_jan_window:
+            w_tag = "19–21 dekabr bayram oynasi" if in_dec_window else "15–20 yanvar oynasi"
+            new_gs_mult = 1.25
+            new_gs_reason = f"Global Search {w_tag}"
+            with self._lock, self._connect() as conn:
+                curr_b = float(st.get("global_search_boost") or 1.0)
+                curr_u = float(st.get("global_search_boost_until") or 0.0)
+                if curr_u <= now_ts or new_gs_mult > curr_b:
+                    conn.execute(
+                        """
+                        UPDATE autopilot_state
+                        SET global_search_boost = ?, global_search_boost_until = ?, global_search_boost_reason = ?
+                        WHERE id = 1
+                        """,
+                        (new_gs_mult, now_ts + 4 * 3600, new_gs_reason),
+                    )
+            if _can_send(f"radar_gs_window_{now_dt.strftime('%Y-%m-%d')}", cooldown_sec=12 * 3600):
+                msg = (
+                    f"🌐 PRIORITET RADAR — GLOBAL SEARCH OYNASI FAOL ({w_tag})\n"
+                    f"• Harakat: Raqib/Radar koeffitsienti xavfsiz chegara ichida avtomatik {new_gs_mult:.2f}x ga sozlandi!"
+                )
+                alerts.append(msg)
+                if not dry_run:
+                    self.tg.send(msg)
+
+        return alerts
+
+    # ── 1-DAQIQALIK ZERO-STALL NAZORATI ──
+    def check_zero_stall_1m(self, dry_run: bool = False) -> List[str]:
+        """
+        Har 60 soniyada eng so'nggi faol buyurtmalarni tekshiradi:
+        Birorta ferma Canceled/Partial/Error bersa yoki qotib qolsa,
+        1 daqiqa ichida darhol keyingi toza fermaga o'tkazadi (zero-stall).
+        """
+        if dry_run:
+            return []
+        slots = self._load_slots()
+        slot_map = {s["farm_id"]: s for s in slots}
+        now_ts = time.time()
+        t_str = now_tashkent()
+        today = today_str()
+        alerts: List[str] = []
+
+        with self._lock, self._connect() as conn:
+            rows = [dict(r) for r in conn.execute(
+                """
+                SELECT * FROM failover_orders
+                WHERE retried = 0 AND sent_ts >= ?
+                  AND status IN ('Pending', 'In progress', 'Processing')
+                ORDER BY id DESC LIMIT 12
+                """,
+                (now_ts - 3600,),
+            ).fetchall()]
+            if not rows:
+                return []
+            spent_today = float(conn.execute(
+                "SELECT COALESCE(SUM(cost_usd), 0.0) AS s FROM failover_orders WHERE date_str = ?",
+                (today,),
+            ).fetchone()["s"])
+
+        eff_budget, _ = self.get_effective_daily_budget()
+        rem_budget = max(0.0, eff_budget - spent_today)
+
+        for r in rows:
+            s = slot_map.get(r["farm_id"])
+            if not s:
+                continue
+            client = SmmFailoverClient(s["api_url"], s["api_key"])
+            res = client.status(r["order_id"])
+            if "status" not in res:
+                continue
+            new_st = str(res["status"])
+            low_st = new_st.lower()
+            remains = int(float(res.get("remains") or 0))
+            age_sec = now_ts - float(r["sent_ts"])
+            is_failed = any(k in low_st for k in ("cancel", "partial", "fail", "error"))
+            is_stalled = ("pending" in low_st) and (age_sec >= self.PENDING_STALL_TIMEOUT_SEC)
+            if not is_failed and not is_stalled:
+                continue
+
+            if is_stalled and bool(s.get("cancel")):
+                client.cancel(r["order_id"])
+
+            retry_qty = remains if ("partial" in low_st and remains > 0) else int(r["quantity"])
+            with self._lock, self._connect() as conn:
+                conn.execute(
+                    "UPDATE failover_orders SET status = ?, retried = 1 WHERE id = ?",
+                    ("Canceled" if is_stalled else new_st, r["id"]),
+                )
+                self._put_farm_on_cooldown(conn, r["farm_id"], 120, f"Zero-Stall 1m #{r['order_id']} -> {new_st}")
+
+            if retry_qty >= 10 and rem_budget > 0.05:
+                row_pool = str(r.get("pool") or "MAIN")
+                cands = [
+                    x for x in slots
+                    if x["tier"] == r["tier"]
+                    and x["farm_id"] != r["farm_id"]
+                    and not (row_pool == "COMPENSATION" and "1xpanel" in f"{x.get('name', '')} {x.get('api_url', '')}".lower())
+                ]
+                lgs, fvs, sp, disp = self._dispatch_with_failover(
+                    None, cands, retry_qty, rem_budget, now_ts, t_str, today, int(r["is_premium"]),
+                    pool=row_pool,
+                )
+                rem_budget = max(0.0, rem_budget - sp)
+                if sp > 0:
+                    self._check_spend_milestone_alert(dry_run=dry_run)
+                if disp > 0:
+                    alerts.append(
+                        f"⚡ ZERO-STALL (1 daq): {r['farm_name']} #{r['order_id']} ({new_st}) -> keyingi toza fermadan +{disp:,} ta darhol yuborildi!"
+                    )
+                    alerts.extend(lgs)
+                alerts.extend(fvs)
+
+        return alerts
+
     def handle_command(self, text: str, dry_run: bool = False) -> Optional[str]:
         cmd = text.strip().split()[0].lower().split("@")[0] if text.strip() else ""
         if cmd == "/holat":
@@ -1966,12 +2649,12 @@ class FailoverAutopilot16:
             return self.set_paused(True)
         if cmd == "/unlock_backup":
             with self._lock, self._connect() as conn:
-                conn.execute("UPDATE autopilot_state SET allow_expensive_backup = 1 WHERE id = 1")
-            return "🔓 NITRO ZAXIRA fermalar ($2.01–$4.00/1K, 1.27M sig'im) ochildi. Qayta qulflash: /lock_backup"
+                conn.execute("UPDATE autopilot_state SET allow_expensive_backup = 1, nitro_stage = 2 WHERE id = 1")
+            return "🔓 NITRO ZAXIRA (O'rta $2.01–$2.80 + To'liq $2.81–$4.00/1K) ochildi. Qayta qulflash: /lock_backup"
         if cmd == "/lock_backup":
             with self._lock, self._connect() as conn:
-                conn.execute("UPDATE autopilot_state SET allow_expensive_backup = 0 WHERE id = 1")
-            return "🔒 NITRO ZAXIRA fermalar ($2.01–$4.00/1K) qulflandi — faqat 6 ta ASOSIY (<= $2.00/1K, 440K) ishlaydi."
+                conn.execute("UPDATE autopilot_state SET allow_expensive_backup = 0, nitro_stage = 0 WHERE id = 1")
+            return "🔒 NITRO ZAXIRA qo'lda qulflandi — ASOSIY (<= $2.00/1K) + Avto-NITRO nazorati faol."
         if cmd == "/test_cheap":
             parts = text.strip().split()
             qty_arg = int(parts[1]) if (len(parts) > 1 and parts[1].isdigit()) else 100
@@ -1984,14 +2667,16 @@ class FailoverAutopilot16:
         """
         24/7 asosiy sikl:
         - Har soat boshida (00-daqiqada, Toshkent vaqti) schedule_hourly_drops() + majburiy Soatlik Hisobot.
-        - Har 60 soniyada pop_due_drops() orqali tomchilarni yuboradi.
+        - Har 60 soniyada pop_due_drops() + 1-daqiqalik Zero-Stall nazorati.
         - Har 5 daqiqada check_orders_retry_and_refill() (Large-Group Canary, 20m Pending Retry, Auto-Refill).
-        - Har 30 daqiqada $5.00 Low Balance Watchdog.
+        - Har 15 daqiqada Telegram API Radari (Raqib + Global Search oynasi).
+        - Har 30 daqiqada $5.00 Low Balance Watchdog + Avto-NITRO + 2 soat oldin ogohlantirish.
         """
         last_hour_key = ""
         last_retry_ts = 0.0
         last_bal_ts = 0.0
         last_mini_pool_ts = 0.0
+        last_radar_ts = 0.0
         while True:
             now_ts = time.time()
             h_key = current_hour_key_tashkent()
@@ -2005,6 +2690,10 @@ class FailoverAutopilot16:
                 if drop_msg:
                     self.tg.send(drop_msg)
 
+                zs_alerts = self.check_zero_stall_1m(dry_run=False)
+                if zs_alerts:
+                    self.tg.send("\n".join(zs_alerts))
+
                 if (now_ts - last_mini_pool_ts) >= 720:
                     mp_msg = self.process_mini_pool_165k_tick(dry_run=False)
                     if mp_msg:
@@ -2016,6 +2705,10 @@ class FailoverAutopilot16:
                     if retry_alerts:
                         self.tg.send("\n".join(["🔧 5-DAQIQALIK AUTO-RETRY & REFILL:"] + retry_alerts))
                     last_retry_ts = now_ts
+
+                if (now_ts - last_radar_ts) >= 900:
+                    self.scan_telegram_radar(dry_run=False)
+                    last_radar_ts = now_ts
 
                 if (now_ts - last_bal_ts) >= 1800:
                     self.check_low_balances(send_alerts=True)

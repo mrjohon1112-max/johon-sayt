@@ -124,8 +124,22 @@ def is_primary_5_farm(farm_name: str, api_url: str = "") -> bool:
 
 
 # 28-FERMA PREMIUM-FIRST NARX QULFI (1K uchun USD):
-# - ASOSIY (PRIMARY): faqat <= $2.00/1K Refill 30d Premium (6 ta asosiy ferma, 440K sig'im)
-# - NITRO ZAXIRA (LOCKED_BACKUP): $2.01 - $4.00/1K — avtomatik YOQILMAYDI, faqat /unlock_backup bilan ochiladi!
+# - ASOSIY (PRIMARY): faqat <= $2.00/1K Refill 30d Premium
+# - O'RTA NITRO (MID_NITRO): $2.01 - $2.80/1K (SMMProvider 12806/12838/12467, TelegramBoost 2387 va b.)
+# - TO'LIQ NITRO (FULL_NITRO): $2.81 - $4.00/1K (SMMProvider 12839/12840, TelegramSMM, TelegramBoost, SmmStone va b.)
+MID_NITRO_MAX_1K = 2.80
+FULL_NITRO_MAX_1K = 4.00
+
+
+def classify_nitro_tier(rate_per_1k: float, emergency_only: bool = False) -> str:
+    rate = float(rate_per_1k or 0.0)
+    if not emergency_only and rate <= 2.00:
+        return "PRIMARY"
+    if rate <= MID_NITRO_MAX_1K:
+        return "MID_NITRO"
+    return "FULL_NITRO"
+
+
 PRIMARY_CEILING_1K = {
     "45d": 2.00,
     "30d": 2.00,
@@ -415,14 +429,16 @@ def scan_single_farm(farm: Dict[str, str]) -> Dict[str, Any]:
             })
             continue
 
-        # 0c. Aniq pin qilingan ZAXIRA / NITRO 30d Premium ID'lar ($2.01-$4.00/1K, QULFLANGAN)
+        # 0c. Aniq pin qilingan ZAXIRA / NITRO 30d Premium ID'lar ($2.01-$4.00/1K)
         if sid in pinned_nitro_ids and rate <= MAX_RATES_1K["30d"]:
             cancel_ok = bool(item.get("cancel")) or str(item.get("cancel", "")).lower() in ("true", "1", "yes")
             eff_max = min(max_cap, 500_000)
+            n_tier = classify_nitro_tier(rate, emergency_only=True)
+            n_label = "O'RTA NITRO" if n_tier == "MID_NITRO" else "TO'LIQ NITRO"
             pinned_slots.append({
                 "farm_id": f"{farm['id']}_30d_nitro_{sid}",
                 "parent_farm": farm["id"],
-                "name": f"{farm['name']} [NITRO 30d #{sid}]",
+                "name": f"{farm['name']} [{n_label} 30d #{sid}]",
                 "api_url": farm["url"],
                 "api_key": farm["key"],
                 "service_id": sid,
@@ -435,6 +451,7 @@ def scan_single_farm(farm: Dict[str, str]) -> Dict[str, Any]:
                 "rate_per_1k": rate,
                 "is_primary_5": False,
                 "emergency_only": True,
+                "nitro_tier": n_tier,
                 "refill": True,
                 "cancel": cancel_ok,
                 "large_group_ok": max_cap >= 20_000,
@@ -495,6 +512,7 @@ def scan_single_farm(farm: Dict[str, str]) -> Dict[str, Any]:
             blocked_expensive += 1
             continue
 
+        n_tier = classify_nitro_tier(rate, emergency_only=is_emergency)
         candidate = {
             "farm_id": f"{farm['id']}_{tier}",
             "parent_farm": farm["id"],
@@ -511,6 +529,7 @@ def scan_single_farm(farm: Dict[str, str]) -> Dict[str, Any]:
             "rate_per_1k": rate,
             "is_primary_5": is_p5 and not is_emergency,
             "emergency_only": is_emergency,
+            "nitro_tier": n_tier,
             "refill": refill_ok,
             "cancel": cancel_ok,
             "large_group_ok": max_cap >= 50_000,
@@ -638,14 +657,28 @@ def scan_all_16_farms(output_json: Optional[str] = None) -> str:
     else:
         report_lines.append("   • Mos 30d Premium Refill (<= $2.00/1K) topilmadi")
 
-    report_lines.append(f"\n🔒 ZAXIRA / NITRO REJIM (QULFLANGAN, $2.01–$4.00/1K | Sig'im: {nitro_cap:,} | /unlock_backup bilan ochiladi):")
-    if prem30_nitro:
-        for i, s in enumerate(prem30_nitro, 1):
+    prem30_mid_nitro = [s for s in prem30_nitro if classify_nitro_tier(float(s.get("rate_per_1k", 0)), True) == "MID_NITRO"]
+    prem30_full_nitro = [s for s in prem30_nitro if classify_nitro_tier(float(s.get("rate_per_1k", 0)), True) == "FULL_NITRO"]
+    mid_cap = sum(int(s.get("max_cap_per_link", 0)) for s in prem30_mid_nitro)
+    full_cap = sum(int(s.get("max_cap_per_link", 0)) for s in prem30_full_nitro)
+
+    report_lines.append(f"\n🟡 O'RTA NITRO ($2.01–$2.80/1K | Sig'im: {mid_cap:,} | Avto-yoqilish 1-bosqich):")
+    if prem30_mid_nitro:
+        for i, s in enumerate(prem30_mid_nitro, 1):
             report_lines.append(
-                f"   {i}. {s['name']} | ID {s['service_id']} | ${s['rate_per_1k']:.3f}/1K | Max: {s['max_cap_per_link']:,} | Balans: ${float(s.get('balance_usd', 0.0)):.2f} | 🔒QULFLANGAN"
+                f"   {i}. {s['name']} | ID {s['service_id']} | ${s['rate_per_1k']:.3f}/1K | Max: {s['max_cap_per_link']:,} | Balans: ${float(s.get('balance_usd', 0.0)):.2f} | 🟡O'RTA NITRO"
             )
     else:
-        report_lines.append("   • Zaxira / Nitro xizmatlar topilmadi")
+        report_lines.append("   • O'rta NITRO xizmatlar topilmadi")
+
+    report_lines.append(f"\n🔴 TO'LIQ NITRO ($2.81–$4.00/1K | Sig'im: {full_cap:,} | Avto-yoqilish 2-bosqich):")
+    if prem30_full_nitro:
+        for i, s in enumerate(prem30_full_nitro, 1):
+            report_lines.append(
+                f"   {i}. {s['name']} | ID {s['service_id']} | ${s['rate_per_1k']:.3f}/1K | Max: {s['max_cap_per_link']:,} | Balans: ${float(s.get('balance_usd', 0.0)):.2f} | 🔴TO'LIQ NITRO"
+            )
+    else:
+        report_lines.append("   • To'liq NITRO xizmatlar topilmadi")
 
     prem30_test = [s for s in all_slots if s.get("test_only")]
     report_lines.append("\n🧪 TEST REJIMI (FAQAT 100–500 TA MICRO-TEST, ASOSIY OQIMDA O'CHIRILGAN | /test_cheap):")
