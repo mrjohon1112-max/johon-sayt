@@ -326,22 +326,25 @@ class FailoverAutopilot16:
                     ),
                 )
 
-            # 1xPanel [30d #566] va [base_365d] uchun bir martalik 24 soatlik pauza (drop >5% sababli; Refill kuzatuvi davom etadi)
-            marker_id = "_marker_1xpanel_24h_pause_v1"
+            # Faqat 1xPanel [base_365d] uchun 24 soatlik pauza; 1xPanel [30d #566] (Premium) faol qoladi!
+            marker_id = "_marker_1xpanel_base365d_only_24h_v2"
             if conn.execute("SELECT 1 FROM farm_cooldowns WHERE farm_id = ?", (marker_id,)).fetchone() is None:
                 until_24h = time.time() + 24 * 3600
-                reason_24h = "1xPanel drop >5% — 24h vaqtincha pauza (Refill kuzatilmoqda)"
+                reason_24h = "1xPanel [base_365d] drop >5% — 24h vaqtincha pauza (Refill kuzatilmoqda)"
                 for s in slots:
                     blob = f"{s.get('name', '')} {s.get('api_url', '')}".lower()
-                    if "1xpanel" in blob and (int(s.get("service_id", 0)) == 566 or str(s.get("tier", "")) == "base_365d"):
-                        conn.execute(
-                            """
-                            INSERT INTO farm_cooldowns (farm_id, cooldown_until_ts, fail_reason)
-                            VALUES (?, ?, ?)
-                            ON CONFLICT(farm_id) DO UPDATE SET cooldown_until_ts = excluded.cooldown_until_ts, fail_reason = excluded.fail_reason
-                            """,
-                            (s["farm_id"], until_24h, reason_24h),
-                        )
+                    if "1xpanel" in blob:
+                        if int(s.get("service_id", 0)) == 566:
+                            conn.execute("DELETE FROM farm_cooldowns WHERE farm_id = ?", (s["farm_id"],))
+                        elif str(s.get("tier", "")) == "base_365d":
+                            conn.execute(
+                                """
+                                INSERT INTO farm_cooldowns (farm_id, cooldown_until_ts, fail_reason)
+                                VALUES (?, ?, ?)
+                                ON CONFLICT(farm_id) DO UPDATE SET cooldown_until_ts = excluded.cooldown_until_ts, fail_reason = excluded.fail_reason
+                                """,
+                                (s["farm_id"], until_24h, reason_24h),
+                            )
                 conn.execute(
                     "INSERT INTO farm_cooldowns (farm_id, cooldown_until_ts, fail_reason) VALUES (?, 0.0, 'applied')",
                     (marker_id,),
