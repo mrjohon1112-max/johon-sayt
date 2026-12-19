@@ -1757,15 +1757,19 @@ class FailoverAutopilot16:
 
     def get_effective_daily_budget(self, target_prem_total: int = 500_000) -> tuple[float, str]:
         """
-        ZERO-WASTE BYUDJET VA TEZLIK QULFI (500K marra uchun ~$630-$680):
-        - 500,000 tirik/pishgan Premium yig'ilgach -> HOLD rejimi: $18.67/kun qulfi.
-        - 17-18 dekabr (19-dekabr 18:00 gacha) -> Yumshoq Start ($30.00/kun).
-        - 19-dekabr 18:00 / 20-dekabrdan -> 5-ferma teng taqsimotda $90.00/kun ($85-$90/kun).
+        ZERO-WASTE BYUDJET VA TEZLIK QULFI:
+        - HOLD rejimi ($18.67/kun) faqat 500K tirik/pishgan Premium VA guruhda real >= 665,000 (net) a'zo bo'lgach yoqiladi.
+        - 19-dekabr 18:00 gacha -> Yumshoq Start ($40/kun — 32K–35K/kun).
+        - 19-dekabr 18:00 dan -> 5-ferma teng taqsimot ($85–$90/kun).
         """
         ripen = self.drip_engine.get_exact_ripen_stats()
         live_prem = ripen["ripe_48h_plus"] + ripen["ripening_in_progress"]
-        if live_prem >= max(100_000, int(target_prem_total)):
-            return 18.67, "HOLD ($18.67/kun — 500K saqlash)"
+        with self._lock, self._connect() as conn:
+            m_row = conn.execute("SELECT last_members FROM autopilot_state WHERE id = 1").fetchone()
+            real_members = int(m_row["last_members"]) if (m_row and m_row["last_members"]) else 0
+        net_goal = max(665_000, int(target_prem_total))
+        if live_prem >= max(100_000, int(target_prem_total)) and real_members >= net_goal:
+            return 18.67, f"HOLD ($18.67/kun — {net_goal // 1000}K real net saqlash)"
 
         now_dt = datetime.now(TASHKENT_TZ)
         full_ramp_start = datetime(2026, 12, 19, 18, 0, tzinfo=TASHKENT_TZ)
@@ -1961,14 +1965,16 @@ class FailoverAutopilot16:
         eff_raqib_mult = max(comp_boost, gs_boost)
         eff_raqib_who = comp_who if comp_boost >= gs_boost else gs_reason
 
+        real_members_now = int(flow_st.get("members") or 0)
+        net_665k_rem = max(0, 665_000 - real_members_now)
         return "\n".join([
             f"📊 JONLI AVTOPILOT HOLATI — ZERO-WASTE ({now_tashkent()})",
-            f"• Holat: {paused_txt} | Maqsad: {int(st.get('target_prem_total', 500_000)):,} Prem + {int(st.get('target_base_total', 200_000)):,} Baza (Sof 665K maqsad)",
+            f"• Holat: {paused_txt} | Real (Net) 665K maqsad: {real_members_now:,} / 665,000 (qoldi: {net_665k_rem:,})",
             f"• Bosqich (Avto-NITRO): {nitro_line} (O'rta NITRO: $2.01–$2.80 | To'liq NITRO: $2.81–$4.00)",
             f"• TOP-1 Qulf: {rank1_line} | Qalqon: {shield_line}",
             f"• {self.get_global_search_timer_line()}",
             f"• 📉 Oxirgi soat chiqib ketdi: {leave_stats['left_total']:,} ta (Premium: {leave_stats['left_premium']:,} ta)",
-            f"• ♻️ Bugungi Minus -> +Qoplash: -{comp_sum['minus_total']:,} -> +{comp_sum['plus_total']:,} (Prem: -{comp_sum['minus_prem']:,}/+{comp_sum['plus_prem']:,} | 365d: -{comp_sum['minus_base']:,}/+{comp_sum['plus_base']:,} | Navbatda: {comp_sum['pending_total']:,})",
+            f"• ♻️ Bugungi Minus -> +Qoplash: -{comp_sum['minus_total']:,} -> +{comp_sum['plus_total']:,} (Premium: -{comp_sum['minus_prem']:,} / +{comp_sum['plus_prem']:,} | base_365d: -{comp_sum['minus_base']:,} / +{comp_sum['plus_base']:,} | Navbatda: {comp_sum['pending_total']:,})",
             *high_drop_lines,
             f"• Byudjet [{budget_label}]: ${spent_today:.2f} / ${eff_budget:.2f} | Raqib/Radar: {eff_raqib_mult:.2f}x ({eff_raqib_who})",
             "",

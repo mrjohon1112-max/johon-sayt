@@ -158,7 +158,10 @@ class MicroDripAntiSpamEngine:
         ripen = self.get_exact_ripen_stats()
         live_prem = ripen["ripe_48h_plus"] + ripen["ripening_in_progress"]
         prem_remaining = max(0, int(target_prem_total) - live_prem)
-        in_hold_mode = (prem_remaining <= 0) or (day_num > 14 and boost_hourly_extra <= 0)
+        # 665K maqsad faqat yuborilgan buyurtmaga emas, guruhdagi REAL (net) a'zolar soniga qarab yopiladi!
+        net_member_goal = max(665_000, int(target_prem_total))
+        real_members_reached = (int(current_members) >= net_member_goal) if int(current_members) > 0 else False
+        in_hold_mode = (prem_remaining <= 0) and real_members_reached and (boost_hourly_extra <= 0)
 
         if monopoly_rank1_locked and in_hold_mode:
             h_prem, h_base, h_click, h_views = self.MONOPOLY_HOURLY
