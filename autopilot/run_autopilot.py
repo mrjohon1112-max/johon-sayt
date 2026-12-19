@@ -280,6 +280,9 @@ def main() -> None:
 
     bot.purge_fake_premium_and_blacklist()
     bot.audit_real_telegram_premium_joins()
+    bot.audit_and_block_fake_premium_waves(
+        lookback_sec=9000, min_age_sec=300, min_joins=15, min_prem_pct=70.0, send_alerts=True, verbose=True
+    )
 
     if not target_link:
         print("[autopilot] TARGET_LINK hali sozlanmagan.", flush=True)

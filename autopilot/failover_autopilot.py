@@ -2838,6 +2838,137 @@ class FailoverAutopilot16:
             )
         return out
 
+    def audit_and_block_fake_premium_waves(
+        self,
+        lookback_sec: int = 1800,
+        min_age_sec: int = 600,
+        min_joins: int = 15,
+        min_prem_pct: float = 70.0,
+        send_alerts: bool = True,
+        verbose: bool = False,
+    ) -> List[Dict[str, Any]]:
+        """
+        REAL-TIME YULDUZCHA QULFI (Anti-Fake Guard):
+        Har bir Premium buyurtma yuborilgandan keyingi 10–15 daqiqalik oynada ([sent_ts, sent_ts + 900])
+        guruhga kirgan a'zolar orasida user.is_premium == True ulushini hisoblaydi.
+        Agar shu oynada base_365d buyurtma aralashmagan bo'lsa va kirgan >= 15 a'zodan
+        < 70% qismi yulduzchali bo'lsa -> o'sha (farm_id, service_id) ni DARHOL
+        large_group_blacklist ga qo'shib bloklaydi va Telegram'ga ogohlantirish yuboradi.
+        """
+        now_ts = time.time()
+        cutoff_ts = now_ts - max(600, int(lookback_sec))
+        max_sent_ts = now_ts - max(0, int(min_age_sec))
+        blocked_events: List[Dict[str, Any]] = []
+
+        with self._lock, self._connect() as conn:
+            has_uj = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='user_joins'"
+            ).fetchone()
+            if not has_uj:
+                return blocked_events
+
+            all_recent_orders = conn.execute(
+                """
+                SELECT id, farm_id, farm_name, service_id, tier, quantity, sent_ts, status
+                FROM failover_orders
+                WHERE sent_ts >= ?
+                ORDER BY sent_ts ASC
+                """,
+                (cutoff_ts,),
+            ).fetchall()
+
+            base_order_ts = [
+                float(r["sent_ts"])
+                for r in all_recent_orders
+                if str(r["tier"] or "").lower() == "base_365d"
+            ]
+            already_bl = {
+                str(r["farm_id"])
+                for r in conn.execute("SELECT farm_id FROM large_group_blacklist").fetchall()
+            }
+
+            if verbose:
+                # Oxirgi 2.5 soatdagi barcha buyurtmalar va ularning 15-daqiqalik to'lqini
+                for r in all_recent_orders:
+                    sts = float(r["sent_ts"])
+                    dt_lbl = datetime.fromtimestamp(sts, tz=TASHKENT_TZ).strftime("%H:%M:%S")
+                    w = conn.execute(
+                        """
+                        SELECT COUNT(*) AS tot, COALESCE(SUM(is_premium), 0) AS prem
+                        FROM user_joins
+                        WHERE joined_ts >= ? AND joined_ts <= ?
+                        """,
+                        (sts, sts + 900),
+                    ).fetchone()
+                    wt, wp = int(w["tot"] or 0), int(w["prem"] or 0)
+                    wpct = (wp / float(wt) * 100.0) if wt > 0 else 0.0
+                    print(
+                        f"[WAVE_AUDIT] {dt_lbl} | {r['farm_name']} (ID={r['service_id']}, tier={r['tier']}, qty={r['quantity']}, st={r['status']}) "
+                        f"-> +15m joins: prem={wp}/{wt} ({wpct:.1f}%)",
+                        flush=True,
+                    )
+
+            # Har bir Premium buyurtmani tekshirish (10–15 daqiqa o'tganlari)
+            # Agar ayni bir oynada bir nechta Premium panel ketgan bo'lsa, faqat o'sha oynada yolg'iz ketgan
+            # YOKI umumiy ulushi < 70% bo'lgan va base_365d aralashmagan kanallarni tutamiz.
+            prem_orders = [
+                r for r in all_recent_orders
+                if str(r["tier"] or "").lower() in ("45d", "30d", "20d", "15d")
+                and float(r["sent_ts"]) <= max_sent_ts
+            ]
+            for r in prem_orders:
+                fid = str(r["farm_id"])
+                if fid in already_bl:
+                    continue
+                sts = float(r["sent_ts"])
+                sid = int(r["service_id"] or 0)
+                fname = str(r["farm_name"] or fid)
+                # Agar shu oynada base_365d buyurtma ketgan bo'lsa, noto'g'ri bloklamaymiz
+                if any((sts - 600) <= bts <= (sts + 900) for bts in base_order_ts):
+                    continue
+                w = conn.execute(
+                    """
+                    SELECT COUNT(*) AS tot, COALESCE(SUM(is_premium), 0) AS prem
+                    FROM user_joins
+                    WHERE joined_ts >= ? AND joined_ts <= ?
+                    """,
+                    (sts, sts + 900),
+                ).fetchone()
+                wt, wp = int(w["tot"] or 0), int(w["prem"] or 0)
+                if wt < int(min_joins):
+                    continue
+                wpct = (wp / float(wt)) * 100.0
+                if wpct < float(min_prem_pct):
+                    reason = (
+                        f"YULDUZCHA_QULFI_AUTO_BLOCK: {fname} ID {sid} -> "
+                        f"is_premium={wp}/{wt} ({wpct:.1f}% < {min_prem_pct:.0f}%)"
+                    )
+                    self._blacklist_large_group(conn, fid, sid, fname, reason)
+                    already_bl.add(fid)
+                    ev = {
+                        "farm_id": fid,
+                        "farm_name": fname,
+                        "service_id": sid,
+                        "prem": wp,
+                        "total": wt,
+                        "pct": round(wpct, 1),
+                        "sent_time": datetime.fromtimestamp(sts, tz=TASHKENT_TZ).strftime("%H:%M:%S"),
+                    }
+                    blocked_events.append(ev)
+                    print(f"[YULDUZCHA_QULFI_BLOCKED] {reason}", flush=True)
+
+        if blocked_events and send_alerts:
+            lines = ["🚨 YULDUZCHA QULFI — SOXTA PREMIUM AVTO-BLOKLANDI:"]
+            for ev in blocked_events:
+                lines.append(
+                    f"• {ev['farm_name']} | ID {ev['service_id']} (yuborildi: {ev['sent_time']}) -> "
+                    f"Real yulduzcha: {ev['prem']}/{ev['total']} ({ev['pct']:.1f}% < {min_prem_pct:.0f}%) — BLACKLISTGA OLINDI!"
+                )
+            lines.append("• Ushbu Service ID ga endi bir sent ham sarflanmaydi; oqim faqat toza Premium panellardan davom etadi.")
+            self.tg.send("\n".join(lines))
+
+        return blocked_events
+
     def handle_command(self, text: str, dry_run: bool = False) -> Optional[str]:
         cmd = text.strip().split()[0].lower().split("@")[0] if text.strip() else ""
         if cmd == "/holat":
@@ -2915,6 +3046,9 @@ class FailoverAutopilot16:
                     retry_alerts = self.check_orders_retry_and_refill(dry_run=False)
                     if retry_alerts:
                         self.tg.send("\n".join(["🔧 5-DAQIQALIK AUTO-RETRY & REFILL:"] + retry_alerts))
+                    self.audit_and_block_fake_premium_waves(
+                        lookback_sec=1800, min_age_sec=600, min_joins=15, min_prem_pct=70.0, send_alerts=True
+                    )
                     last_retry_ts = now_ts
 
                 if (now_ts - last_radar_ts) >= 900:
