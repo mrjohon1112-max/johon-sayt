@@ -59,16 +59,18 @@ RAW_16_FARMS = load_configured_farms()
 PRIMARY_5_FARM_KEYS = ("lordofpanels", "1xpanel", "snmspeedpanel", "mrsmm", "nicesmmpanel", "n1panel", "smmcloud", "caspersmm", "igprovider")
 
 # Aniq pin qilingan ASOSIY 30d Premium ID'lar (domain substring -> [service_ids])
-# DIQQAT: LordOfPanels ID 3938 ([Premium Quality] = oddiy a'zo!) olib tashlandi va BLOCKED_SERVICE_IDS ga qo'shildi!
+# DIQQAT:
+# - LordOfPanels ID 3938 ([Premium Quality] = oddiy a'zo!) bloklandi
+# - N1Panel ID 3662 (20% PREMIUM + 80% REGULAR = 80% oddiy aralash!) bloklandi
+# - SmmCloud ID 8809 (Telegram Members [China] — nomida Premium yo'q!) bloklandi
 PINNED_PRIMARY_30D: Dict[str, List[int]] = {
-    "smmcloud": [8809, 9225],
+    "smmcloud": [9225],
     "1xpanel": [566, 750],
     "snmspeedpanel": [2096],
     "igprovider": [2950, 5125],
     "mrsmm": [2654],
     "nicesmmpanel": [224, 22161],
     "caspersmm": [24366, 24513],
-    "n1panel": [3662],
 }
 
 # ZAXIRA / NITRO REJIM (HOZIRCHA QULFLANGAN — faqat /unlock_backup bilan 200K+/500K-900K uchun ochiladi)
@@ -107,6 +109,8 @@ PINNED_TEST_ONLY_30D: Dict[str, List[int]] = {
 BLOCKED_SERVICE_IDS: Dict[str, set] = {
     "thelordofthepanels": {3938},
     "lordofpanels": {3938},
+    "n1panel": {3662},
+    "smmcloud": {8809},
     "motherpannel": {8417},
     "nicesmmpanel": {24149, 20700},
     "caspersmm": {24679, 24707, 24683, 24711, 24687, 24680},
@@ -283,28 +287,29 @@ EXPLICIT_REAL_PREMIUM_RE = re.compile(
 )
 
 
+MIXED_REGULAR_RE = re.compile(
+    r"(\+\s*\d+%\s*regular|\d+%\s*regular|\d+%\s*premium\s*\+|mix\w*\s+regular|regular\s+members?)",
+    re.IGNORECASE,
+)
+
+
 def is_real_telegram_premium_service(name: str, category: str = "") -> bool:
     """
-    Haqiqiy Telegram Premium (yulduzchali) xizmat ekanini qat'iy tekshiradi.
-    'Premium Quality' / '[Premium Quality]' / 'High Quality' yozilgan oddiy a'zolarni
-    aniq 'Telegram Premium' / 'Premium Members' / 'Premium Subscribers' / '30 Days Premium'
-    bo'lmasa avtomatik rad etadi!
+    Haqiqiy Telegram Premium (yulduzchali) xizmat ekanini qat'iy xizmat NOMI bo'yicha tekshiradi.
+    'Premium Quality' / '[Premium Quality]' / 'High Quality' va aralash ('20% PREMIUM + 80% REGULAR')
+    xizmatlarni avtomatik rad etadi!
     """
     raw_name = str(name or "")
-    raw_cat = str(category or "")
-    # Avval marketing 'Premium Quality' iborasini olib tashlab tekshiramiz
+    if MIXED_REGULAR_RE.search(raw_name):
+        return False
+
     cleaned_name = FAKE_PREMIUM_QUALITY_RE.sub(" ", raw_name)
-    cleaned_cat = FAKE_PREMIUM_QUALITY_RE.sub(" ", raw_cat)
-    cleaned_blob = f"{cleaned_name} {cleaned_cat}"
-
     if FAKE_PREMIUM_QUALITY_RE.search(raw_name):
-        # Agar nomida 'Premium Quality' / 'High Quality' bo'lsa, faqat aniq real Premium iborasi bilan o'tadi
-        return bool(EXPLICIT_REAL_PREMIUM_RE.search(cleaned_blob))
+        return bool(EXPLICIT_REAL_PREMIUM_RE.search(cleaned_name))
 
-    if EXPLICIT_REAL_PREMIUM_RE.search(cleaned_blob):
+    if EXPLICIT_REAL_PREMIUM_RE.search(cleaned_name):
         return True
 
-    # Agar oddiy 'premium' / 'премиум' bo'lsa va 'quality' bilan bog'liq bo'lmasa:
     low = cleaned_name.lower()
     if ("premium" in low or "премиум" in low) and "quality" not in low:
         return True

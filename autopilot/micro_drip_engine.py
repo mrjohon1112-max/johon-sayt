@@ -439,10 +439,10 @@ class MicroDripAntiSpamEngine:
                     "SELECT joined_ts, is_premium, status FROM user_joins"
                 ).fetchall()
                 for r in rows:
-                    st = str(r["status"] or "joined")
+                    st = str(r["status"] or "active").strip().lower()
                     is_p = int(r["is_premium"] or 0)
                     jts = float(r["joined_ts"] or 0.0)
-                    if st != "joined":
+                    if st == "left":
                         if is_p:
                             left_prem += 1
                         continue
