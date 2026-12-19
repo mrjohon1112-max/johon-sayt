@@ -326,11 +326,11 @@ class FailoverAutopilot16:
                     ),
                 )
 
-            # Faqat 1xPanel [base_365d] uchun 24 soatlik pauza; 1xPanel [30d #566] (Premium) faol qoladi!
-            marker_id = "_marker_1xpanel_base365d_only_24h_v2"
+            # 1xPanel [base_365d] pauzada qoladi; 1xPanel [30d #566] va LordOfPanels (30d + base_365d parallel) faol!
+            marker_id = "_marker_lord_dual_active_v3"
             if conn.execute("SELECT 1 FROM farm_cooldowns WHERE farm_id = ?", (marker_id,)).fetchone() is None:
-                until_24h = time.time() + 24 * 3600
-                reason_24h = "1xPanel [base_365d] drop >5% — 24h vaqtincha pauza (Refill kuzatilmoqda)"
+                until_pause = time.time() + 30 * 86400
+                reason_pause = "1xPanel [base_365d] pauza — o'rnini LordOfPanels [base_365d] yopmoqda (Refill kuzatilmoqda)"
                 for s in slots:
                     blob = f"{s.get('name', '')} {s.get('api_url', '')}".lower()
                     if "1xpanel" in blob:
@@ -343,8 +343,10 @@ class FailoverAutopilot16:
                                 VALUES (?, ?, ?)
                                 ON CONFLICT(farm_id) DO UPDATE SET cooldown_until_ts = excluded.cooldown_until_ts, fail_reason = excluded.fail_reason
                                 """,
-                                (s["farm_id"], until_24h, reason_24h),
+                                (s["farm_id"], until_pause, reason_pause),
                             )
+                    elif "lordofpanels" in blob and str(s.get("tier", "")) in ("30d", "base_365d"):
+                        conn.execute("DELETE FROM farm_cooldowns WHERE farm_id = ?", (s["farm_id"],))
                 conn.execute(
                     "INSERT INTO farm_cooldowns (farm_id, cooldown_until_ts, fail_reason) VALUES (?, 0.0, 'applied')",
                     (marker_id,),
@@ -934,14 +936,16 @@ class FailoverAutopilot16:
                     price_band = 0 if rate <= 1.50 else 1
                     sort_key = (congested, price_band, recent_1h_orders, round(load_ratio, 3), rate)
                 elif tier == "base_365d":
-                    # base_365d ustuvorligi: 1) LordOfPanels / SmmCloud, 2) IgProvider, 3) boshqa arzon Refill panellar
+                    # base_365d ustuvorligi: 1) LordOfPanels (30d bilan parallel), 2) SmmCloud, 3) IgProvider
                     b_blob = f"{s.get('name', '')} {s.get('api_url', '')}".lower()
-                    if "lordofpanels" in b_blob or "smmcloud" in b_blob:
+                    if "lordofpanels" in b_blob:
                         base_prio = 0
-                    elif "igprovider" in b_blob:
+                    elif "smmcloud" in b_blob:
                         base_prio = 1
-                    else:
+                    elif "igprovider" in b_blob:
                         base_prio = 2
+                    else:
+                        base_prio = 3
                     sort_key = (congested, base_prio, recent_1h_orders, round(load_ratio, 3), rate)
                 else:
                     sort_key = (congested, 0, 0, round(load_ratio, 3), rate)
