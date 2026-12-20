@@ -8,7 +8,7 @@ from pathlib import Path
 
 from anti_raid_cleaner import AntiRaidCleaner
 from deep_audit import run_and_send_deep_audit
-from farm_scanner import audit_all_panels_live_30d_4usd, default_farms_json_path, scan_all_16_farms, scan_all_real_premium_under_2usd
+from farm_scanner import default_farms_json_path, scan_all_16_farms, scan_all_real_premium_under_2usd
 from smmdevil_744_drip import start_smmdevil_744_drip
 from failover_autopilot import (
     FailoverAutopilot16,
@@ -300,7 +300,6 @@ def main() -> None:
             except Exception as exc:
                 print(f"[anti_raid] tick xato: {exc}", flush=True)
     threading.Thread(target=_cleaner_ticker, daemon=True).start()
-    threading.Thread(target=audit_all_panels_live_30d_4usd, daemon=True).start()
     # SmmDevil #744 ($0.427) KARANTIN / PAUZA — faqat SMMDEVIL_744_DRIP_ENABLED=true bo'lganda yoqiladi
     if os.environ.get("SMMDEVIL_744_DRIP_ENABLED", "false").strip().lower() in ("1", "true", "yes"):
         start_smmdevil_744_drip(db_path=db_path, target_link=target_link, tg=tg, chunk_qty=750)

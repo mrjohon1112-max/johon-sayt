@@ -49,58 +49,28 @@ def load_configured_farms() -> List[Dict[str, str]]:
 
 RAW_16_FARMS = load_configured_farms()
 
-# ASOSIY 6 TA FERMA (<= $2.00/1K, jami 440K sig'im, YOQILGAN):
-# 1. LordOfPanels (ID 3938, $1.055, Max 100K)
-# 2. 1xPanel (ID 566 $1.40 Max 20K + ID 750 $1.79 Max 150K)
-# 3. SnmSpeedPanel (ID 2096, $1.40, Max 30K)
-# 4. MrSmm (ID 2654, $1.573, Max 20K)
-# 5. NiceSmmPanel (ID 224 / 22161, $1.61, Max 20K)
-# 6. N1Panel (ID 3662, $1.87, Max 100K)
-PRIMARY_5_FARM_KEYS = ("lordofpanels", "1xpanel", "snmspeedpanel", "mrsmm", "nicesmmpanel", "n1panel", "smmcloud", "caspersmm", "igprovider", "growfollows", "smmpanelking")
+# YAKUNIY KONFIGURATSIYA — FAQAT 3 TA YIRIK PREMIUM SERVER (825K MAQSAD, JAMI 1,050,000 SIG'IM):
+# 1. 1xPanel    (ID 750,  $1.790/1K, Max 150,000)
+# 2. SmmServer  (ID 3757, $1.815/1K, Max 300,000, 30D Refill)
+#               (ID 3762, $1.874/1K, Max 500,000, 30-45D, 30D Refill)
+# 3. GrowFollows(ID 2941, $1.892/1K, Max 100,000, 30D Refill)
+# Qolgan barcha Premium panellar (IgProvider, SmmTgPro, 1xPanel #566, SMMProvider, SnmSpeedPanel, MrSmm, NiceSmmPanel, CasperSmm, SmmCloud) PAUZA/O'CHIRILGAN.
+ALLOWED_PREMIUM_3_SERVERS: Dict[str, set] = {
+    "1xpanel": {750},
+    "smmserver": {3757, 3762},
+    "growfollows": {2941},
+}
 
-# Aniq pin qilingan ASOSIY 30d+ haqiqiy Premium ID'lar (< $1.80/1K + GrowFollows #2941)
-# DIQQAT:
-# - LordOfPanels ID 3938, N1Panel ID 3662, SmmCloud ID 8809, IgProvider ID 5125 bloklandi
-# - SmmDevil ID 744 ($0.427) KARANTIN / TEST_ONLY zaxirasida qoladi
-# - >= $1.80 mayda (<50K) xizmatlar (1xPanel #787/#814/#239, SnmSpeedPanel #1845/#1824, SMMPanelKing #7751) olib tashlandi
+PRIMARY_5_FARM_KEYS = ("1xpanel", "smmserver", "growfollows")
+
 PINNED_PRIMARY_30D: Dict[str, List[int]] = {
+    "1xpanel": [750],
+    "smmserver": [3757, 3762],
     "growfollows": [2941],
-    "igprovider": [2950],
-    "1xpanel": [566, 949, 767, 750],
-    "snmspeedpanel": [2096],
-    "smmcloud": [9225],
-    "mrsmm": [2654],
-    "nicesmmpanel": [224, 22161],
-    "caspersmm": [24366, 24513],
 }
 
-# ZAXIRA / NITRO REJIM (HOZIRCHA QULFLANGAN — faqat /unlock_backup bilan 200K+/500K-900K uchun ochiladi)
-# (domain substring -> [explicit service_ids] yoki [] bo'lsa <= $4.00 eng arzon 30d Refill olinadi)
-PINNED_NITRO_30D: Dict[str, List[int]] = {
-    "bayievi": [4003],
-    "smmserver": [3470],
-    "smmtgpro": [],
-    "igprovider": [5126, 5128],
-    "growfollows": [2942, 2943],
-    "smmslate": [1560],
-    "prosmm": [],
-    "morethanpanel": [],
-    "smmpanelone": [10755, 22055],
-    "spiderpanel": [],
-    "smmengineer": [24962],
-    "headsmm": [6810],
-    "smmdevil": [2228],
-    "telesmmpanel": [758],
-    "smmprovider": [12838, 12806, 12467, 12839, 12840],
-    "smmstone": [11614, 13178],
-    "telegramsmm": [1571],
-    "telegramboost": [2387, 11846, 11978, 12035],
-    "smmcloud": [10025],
-    "motherpannel": [8535],
-    "snmspeedpanel": [1590],
-    "globalsmm": [1502],
-    "smmpanelking": [12863, 7749, 12200, 12864, 1138, 12761, 855, 12859, 8887, 1376, 13078, 13079],
-}
+# Boshqa barcha Premium / NITRO panellar o'chirilgan (faqat yuqoridagi 3 ta yirik server ishlaydi)
+PINNED_NITRO_30D: Dict[str, List[int]] = {}
 
 # Faqat 100-500 talik MICRO-TEST uchun ajratilgan anomal arzon ID'lar (ASOSIY OQIMGA KIRMAYDI!)
 PINNED_TEST_ONLY_30D: Dict[str, List[int]] = {
@@ -130,8 +100,21 @@ def _farm_domain_key(farm_name: str, api_url: str = "") -> str:
 
 def is_primary_5_farm(farm_name: str, api_url: str = "") -> bool:
     blob = _farm_domain_key(farm_name, api_url)
-    for k in ("thelordofthepanels", "lordofpanels", "1xpanel", "snmspeedpanel", "mrsmm", "nicesmmpanel", "n1panel", "smmcloud", "caspersmm", "igprovider"):
+    for k in PRIMARY_5_FARM_KEYS:
         if k in blob:
+            return True
+    return False
+
+
+def is_allowed_premium_3_slot(farm_name: str, api_url: str, service_id: int) -> bool:
+    """Faqat 3 ta yirik Premium server va ularning aniq 4 ta ID sini ruxsat beradi."""
+    blob = _farm_domain_key(farm_name, api_url)
+    try:
+        sid = int(service_id)
+    except Exception:
+        return False
+    for dk, allowed_ids in ALLOWED_PREMIUM_3_SERVERS.items():
+        if dk in blob and sid in allowed_ids:
             return True
     return False
 
@@ -562,13 +545,9 @@ def scan_single_farm(farm: Dict[str, str]) -> Dict[str, Any]:
             continue
         tier, dur_days = cat
 
-        # Agar ushbu ferma uchun aniq 30d pin berilgan bo'lsa, boshqa 30d larni qo'shmaymiz
-        if tier == "30d" and (pinned_primary_ids or pinned_nitro_ids):
-            continue
-
-        # LordOfPanels FAQAT base_365d va views uchun ishlasin — Premiumga umuman kirmasin!
-        if ("lordofpanels" in domain_blob or "thelordofthepanels" in domain_blob) and tier in ("45d", "30d", "20d", "15d"):
-            blocked_expensive += 1
+        # YAKUNIY 3-SERVER QULFI: Premium (45d/30d/20d/15d) FAQAT PINNED_PRIMARY_30D dagi 3 ta yirik serverdan olinadi!
+        # base_365d, views va search_click tizimiga tegilmaydi.
+        if tier in ("45d", "30d", "20d", "15d"):
             continue
 
         # smmdevil.com balansi FAQAT ID 744 (Premium) ga sarflansin — views/base_365d/boshqa tierlarni bloklaymiz!

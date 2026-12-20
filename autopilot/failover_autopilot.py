@@ -21,6 +21,7 @@ from farm_scanner import (
     PRIMARY_CEILING_1K,
     api_post,
     classify_nitro_tier,
+    is_allowed_premium_3_slot,
     is_cis_geo_allowed,
     is_primary_5_farm,
     is_real_telegram_premium_service,
@@ -135,6 +136,25 @@ class TgBotReporter:
         res = self._call("getChatMemberCount", {"chat_id": ref})
         if res.get("ok") and "result" in res:
             return int(res["result"])
+        return None
+
+    def create_private_invite_link(self, name: str = "SmmServer") -> Optional[str]:
+        """Guruh uchun doimiy private invite link (https://t.me/+...) yaratadi yoki eksport qiladi."""
+        if not self.group_id:
+            return None
+        res = self._call(
+            "createChatInviteLink",
+            {"chat_id": self.group_id, "name": name[:32], "creates_join_request": "false"},
+        )
+        if res.get("ok"):
+            link = str((res.get("result") or {}).get("invite_link") or "").strip()
+            if link:
+                return link
+        exp = self._call("exportChatInviteLink", {"chat_id": self.group_id})
+        if exp.get("ok"):
+            link = str(exp.get("result") or "").strip()
+            if link:
+                return link
         return None
 
 
@@ -356,6 +376,17 @@ class FailoverAutopilot16:
                 conn.execute("ALTER TABLE failover_orders ADD COLUMN replacement_queued INTEGER NOT NULL DEFAULT 0")
             if "pool" not in fo_cols:
                 conn.execute("ALTER TABLE failover_orders ADD COLUMN pool TEXT NOT NULL DEFAULT 'MAIN'")
+            if "order_link" not in fo_cols:
+                conn.execute("ALTER TABLE failover_orders ADD COLUMN order_link TEXT NOT NULL DEFAULT ''")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS private_invite_links (
+                    link_key TEXT PRIMARY KEY,
+                    invite_link TEXT NOT NULL,
+                    created_ts REAL NOT NULL
+                )
+                """
+            )
 
     def sync_farm_registry(self, slots: List[Dict[str, Any]]) -> None:
         """farms_active.json dagi ASOSIY (PRIMARY), NITRO ZAXIRA va TEST_ONLY kanallarni autopilot.db ga saqlaydi."""
@@ -415,16 +446,16 @@ class FailoverAutopilot16:
                     "INSERT INTO farm_cooldowns (farm_id, cooldown_until_ts, fail_reason) VALUES (?, 0.0, 'applied')",
                     (marker_id,),
                 )
-            # 4-ferma parallel rotatsiya: IgProvider (30d, views, base_365d) eski cooldownlarini tozalash
-            ig_marker = "_marker_4farm_igprovider_boost_v4"
-            if conn.execute("SELECT 1 FROM farm_cooldowns WHERE farm_id = ?", (ig_marker,)).fetchone() is None:
+            # YAKUNIY 3-SERVER PREMIUM KONFIGURATSIYA: 1xPanel #750, SmmServer #3757/#3762, GrowFollows #2941 eski cooldown/blacklistni tozalash
+            big3_marker = "_marker_3big_premium_servers_v1"
+            if conn.execute("SELECT 1 FROM farm_cooldowns WHERE farm_id = ?", (big3_marker,)).fetchone() is None:
                 for s in slots:
-                    blob = f"{s.get('name', '')} {s.get('api_url', '')}".lower()
-                    if "igprovider" in blob and str(s.get("tier", "")) in ("30d", "views", "base_365d"):
+                    if is_allowed_premium_3_slot(str(s.get("name", "")), str(s.get("api_url", "")), int(s.get("service_id", 0))):
                         conn.execute("DELETE FROM farm_cooldowns WHERE farm_id = ?", (s["farm_id"],))
+                        conn.execute("DELETE FROM large_group_blacklist WHERE farm_id = ?", (s["farm_id"],))
                 conn.execute(
                     "INSERT INTO farm_cooldowns (farm_id, cooldown_until_ts, fail_reason) VALUES (?, 0.0, 'applied')",
-                    (ig_marker,),
+                    (big3_marker,),
                 )
 
     def _load_slots(self) -> List[Dict[str, Any]]:
@@ -1287,6 +1318,89 @@ class FailoverAutopilot16:
 
         return alerts
 
+    @staticmethod
+    def _is_smmserver_slot(slot: Dict[str, Any]) -> bool:
+        blob = f"{slot.get('name', '')} {slot.get('api_url', '')}".lower().replace(" ", "")
+        return "smmserver" in blob
+
+    def _get_order_link_for_slot(self, slot: Dict[str, Any]) -> str:
+        """
+        SmmServer (#3757, #3762) uchun Refill va qotib qolmaslik maqsadida doimiy private invite link qaytaradi.
+        Har bir SmmServer servisi uchun alohida saqlangan invite link (smmserver_3757 / smmserver_3762) ishlatiladi.
+        """
+        if not self._is_smmserver_slot(slot):
+            return self.target_link
+
+        env_link = (os.environ.get("SMMSERVER_INVITE_LINK") or os.environ.get("PRIVATE_INVITE_LINK") or "").strip()
+        if env_link:
+            return env_link
+
+        if "t.me/+" in self.target_link or "joinchat/" in self.target_link:
+            return self.target_link
+
+        sid = int(slot.get("service_id", 0))
+        link_key = f"smmserver_{sid}"
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT invite_link FROM private_invite_links WHERE link_key = ?",
+                (link_key,),
+            ).fetchone()
+            if row and str(row["invite_link"]).strip():
+                return str(row["invite_link"]).strip()
+
+        created = self.tg.create_private_invite_link(name=f"SmmServer-{sid}")
+        if created:
+            with self._lock, self._connect() as conn:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO private_invite_links (link_key, invite_link, created_ts)
+                    VALUES (?, ?, ?)
+                    """,
+                    (link_key, created, time.time()),
+                )
+            print(f"[smmserver_link] Private invite link yaratildi ({link_key}): {created}", flush=True)
+            return created
+        return self.target_link
+
+    def _has_active_order_on_link(self, slot: Dict[str, Any], order_link: str, now_ts: float) -> bool:
+        """
+        SmmServer da bitta linkdagi aktiv zakaz tugamasdan turib, o'sha linkka ikkinchi zakaz yuborilishini qat'iy bloklaydi.
+        Agar bazada Pending/In progress zakaz bo'lsa, jonli API statusini tekshiradi: tugagan bo'lsa bazani yangilab ruxsat beradi.
+        """
+        with self._lock, self._connect() as conn:
+            rows = [dict(r) for r in conn.execute(
+                """
+                SELECT id, order_id, status, order_link
+                FROM failover_orders
+                WHERE (
+                    (order_link != '' AND order_link = ?)
+                    OR (order_link = '' AND farm_id = ?)
+                )
+                  AND LOWER(COALESCE(farm_name, '')) LIKE '%smmserver%'
+                  AND sent_ts >= ?
+                  AND LOWER(status) IN ('pending', 'in progress', 'processing')
+                ORDER BY id DESC LIMIT 5
+                """,
+                (order_link, str(slot["farm_id"]), now_ts - 24 * 3600),
+            ).fetchall()]
+
+        if not rows:
+            return False
+
+        client = SmmFailoverClient(slot["api_url"], slot["api_key"])
+        still_active = False
+        for r in rows:
+            res = client.status(str(r["order_id"]))
+            if "status" in res:
+                new_st = str(res["status"])
+                with self._lock, self._connect() as conn:
+                    conn.execute("UPDATE failover_orders SET status = ? WHERE id = ?", (new_st, int(r["id"])))
+                if new_st.lower() in ("pending", "in progress", "processing"):
+                    still_active = True
+            else:
+                still_active = True
+        return still_active
+
     def _dispatch_with_failover(
         self,
         conn: Optional[sqlite3.Connection],
@@ -1353,11 +1467,11 @@ class FailoverAutopilot16:
                 if rate > ceiling:
                     continue
 
-                # QAT'IY HAQIQIY TELEGRAM PREMIUM HIMOYASI:
-                # LordOfPanels FAQAT base_365d va views uchun ishlasin — Premiumga umuman kirmasin!
-                if tier in ("45d", "30d", "20d", "15d"):
-                    f_blob = f"{s.get('name', '')} {s.get('api_url', '')}".lower()
-                    if "lordofpanels" in f_blob or "thelordofthepanels" in f_blob:
+                # YAKUNIY 3-SERVER PREMIUM QULFI:
+                # Telegram Premium (45d/30d/20d/15d) FAQAT 1xPanel #750, SmmServer #3757/#3762, GrowFollows #2941 orqali!
+                # Qolgan barcha Premium panellar (IgProvider, SmmTgPro, 1xPanel #566, SMMProvider, mayda panellar) bloklanadi.
+                if is_prem or tier in ("45d", "30d", "20d", "15d"):
+                    if not is_allowed_premium_3_slot(str(s.get("name", "")), str(s.get("api_url", "")), int(s.get("service_id", 0))):
                         continue
                     if s.get("service_name") and not is_real_telegram_premium_service(str(s.get("service_name", ""))):
                         continue
@@ -1413,10 +1527,10 @@ class FailoverAutopilot16:
                 # Bosqich ustuvorligi: 0=ASOSIY (<= $2.00), 1=O'rta NITRO ($2.01–$2.80), 2=To'liq NITRO ($2.81–$4.00)
                 stage_rank = 0 if n_tier == "PRIMARY" else (1 if n_tier == "MID_NITRO" else 2)
 
-                # 4-FERMALI BALANSLANGAN O'RTA ROTATSIYA (o'rtacha narx <= $1.50/1K):
+                # 3 TA YIRIK PREMIUM SERVER ROTATSIYASI: arzonidan boshlab (1xPanel #750 -> SmmServer #3757 -> #3762 -> GrowFollows #2941)
+                # balansli va faol kanallar o'rtasida teng va uzilishsiz taqsimlanadi!
                 if tier == "30d":
-                    price_band = 0 if rate <= 1.50 else 1
-                    sort_key = (stage_rank, congested, price_band, recent_1h_orders, round(load_ratio, 3), rate)
+                    sort_key = (stage_rank, congested, recent_1h_orders, rate, round(load_ratio, 3), 0.0)
                 elif tier == "base_365d":
                     # base_365d ustuvorligi: 1) LordOfPanels (30d bilan parallel), 2) SmmCloud, 3) IgProvider
                     b_blob = f"{s.get('name', '')} {s.get('api_url', '')}".lower()
@@ -1457,9 +1571,18 @@ class FailoverAutopilot16:
             if qty < int(slot.get("min_qty", 10)):
                 continue
 
+            # SmmServer (#3757, #3762): private invite link + bitta linkda aktiv zakaz tugamasdan ikkinchi zakaz yuborilmasin!
+            order_link = self._get_order_link_for_slot(slot)
+            if self._is_smmserver_slot(slot) and self._has_active_order_on_link(slot, order_link, now_ts):
+                print(
+                    f"[smmserver_guard] {slot['name']} (ID {slot['service_id']}) — linkda aktiv zakaz hali tugamagan, navbatdagi serverga o'tildi.",
+                    flush=True,
+                )
+                continue
+
             # HTTP buyurtma SQLite lock va tranzaksiya TASHQARISIDA!
             client = SmmFailoverClient(slot["api_url"], slot["api_key"])
-            res = client.add(int(slot["service_id"]), self.target_link, qty)
+            res = client.add(int(slot["service_id"]), order_link, qty)
 
             if "order" in res:
                 oid = str(res["order"])
@@ -1471,10 +1594,10 @@ class FailoverAutopilot16:
                         """
                         INSERT INTO failover_orders (
                             date_str, farm_id, farm_name, tier, service_id, order_id,
-                            quantity, is_premium, cost_usd, status, sent_ts, ripen_ts, expires_ts, sent_tashkent, pool
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending', ?, ?, ?, ?, ?)
+                            quantity, is_premium, cost_usd, status, sent_ts, ripen_ts, expires_ts, sent_tashkent, pool, order_link
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending', ?, ?, ?, ?, ?, ?)
                         """,
-                        (today, slot["farm_id"], slot["name"], slot["tier"], int(slot["service_id"]), oid, qty, is_prem, est_cost, now_ts, ripen_ts, expires_ts, t_str, str(pool or "MAIN")),
+                        (today, slot["farm_id"], slot["name"], slot["tier"], int(slot["service_id"]), oid, qty, is_prem, est_cost, now_ts, ripen_ts, expires_ts, t_str, str(pool or "MAIN"), order_link),
                     )
                 if is_prem:
                     self.drip_engine.record_ripen_batch(
@@ -2243,12 +2366,11 @@ class FailoverAutopilot16:
 
     def process_mini_pool_165k_tick(self, dry_run: bool = False, chunk_qty: Optional[int] = None) -> Optional[str]:
         """
-        2026-12-21 00:00 (Toshkent) dan boshlab MINI_POOL_165K (8 kanal / 6 panel) bo'yicha
-        xavfsiz parallel micro-drip (har 12 daqiqada 200-250 ta, ~24K-30K/kun) yuboradi.
-        Ramp-1 + MINI_POOL_165K kunlik umumiy limiti to'lsa, avtomatik kutish rejimiga o'tadi.
+        PAUZA / O'CHIRILGAN: YAKUNIY 3-SERVER KONFIGURATSIYA bo'yicha barcha mayda Premium panellar
+        (NiceSmmPanel, CasperSmm, SnmSpeedPanel, 1xPanel #566, MrSmm, SmmCloud) to'xtatilgan.
+        Faqat 1xPanel #750, SmmServer #3757/#3762 va GrowFollows #2941 ishlaydi.
         """
-        if dry_run:
-            return None
+        return None
         if datetime.now(TASHKENT_TZ) < self.MINI_POOL_START_DT:
             return None
         with self._lock, self._connect() as conn:
@@ -3080,6 +3202,7 @@ class FailoverAutopilot16:
 
                 drop_msg = self.process_due_drops(dry_run=False)
                 if drop_msg:
+                    print(drop_msg, flush=True)
                     self.tg.send(drop_msg)
 
                 zs_alerts = self.check_zero_stall_1m(dry_run=False)
