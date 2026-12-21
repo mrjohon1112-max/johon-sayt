@@ -588,8 +588,10 @@ def run_readonly_reconciliation_audit(
     with json_path.open("w", encoding="utf-8") as fh:
         json.dump({"summary": summary, "orders": orders}, fh, ensure_ascii=False, indent=2)
 
-    # Compact lossless stdout dump (API kalitsiz)
+    # Compact lossless chunked stdout dump (<=1500 chars per line, API kalitsiz)
+    payload_str = json.dumps(summary, ensure_ascii=False)
     print("===RECON_AUDIT_START===", flush=True)
-    print(json.dumps(summary, ensure_ascii=False), flush=True)
+    for idx in range(0, len(payload_str), 1500):
+        print(f"RECON_PART:{payload_str[idx:idx + 1500]}", flush=True)
     print("===RECON_AUDIT_END===", flush=True)
     return summary
