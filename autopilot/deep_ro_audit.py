@@ -132,8 +132,8 @@ def run_deep_readonly_audit(db_path: str | Path, tg: Any = None, lookback_hours:
     cutoff_ts = now_ts - lookback_hours * 3600
     now_dt = datetime.now(TASHKENT_TZ)
 
-    token = (os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
-    chat_id = (os.environ.get("TELEGRAM_CHAT_ID") or "").strip()
+    token = str(getattr(tg, "token", "") or os.environ.get("BOT_TOKEN") or os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
+    chat_id = str(getattr(tg, "chat_id", "") or os.environ.get("GROUP_CHAT_ID") or os.environ.get("TELEGRAM_CHAT_ID") or "").strip()
     live_members = None
     try:
         if tg is not None:
