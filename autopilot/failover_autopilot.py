@@ -5,6 +5,7 @@ import random
 import sqlite3
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -30,6 +31,7 @@ from farm_scanner import (
     to_usd,
 )
 from micro_drip_engine import MicroDripAntiSpamEngine
+from order_attribution_tracker import OrderAttributionTracker
 from shield_radar import ShieldRadar
 
 try:
@@ -104,8 +106,22 @@ class TgBotReporter:
         try:
             with urllib.request.urlopen(req, timeout=25.0) as r:
                 return json.loads(r.read().decode("utf-8", errors="replace"))
-        except Exception:
+        except urllib.error.HTTPError as he:
+            try:
+                raw = he.read().decode("utf-8", errors="replace")
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    return parsed
+            except Exception:
+                pass
+            return {"ok": False, "error_code": int(getattr(he, "code", 0) or 0), "description": str(he)}
+        except Exception as exc:
+            return {"ok": False, "description": str(exc)}
+
+    def get_chat_member(self, user_id: int) -> Dict[str, Any]:
+        if not self.group_id or not user_id:
             return {"ok": False}
+        return self._call("getChatMember", {"chat_id": self.group_id, "user_id": int(user_id)})
 
     def send(self, text: str, chat_id: Optional[str] = None) -> None:
         target = (chat_id or self.chat_id).strip()
@@ -189,8 +205,9 @@ class FailoverAutopilot16:
     ACTIVE_FARM_MIN_BAL_USD = 0.05    # $0.00 zaxira fermalar spam qilmaydi
     BALANCE_ALERT_COOLDOWN_SEC = 4 * 3600
     ADVANCE_WARN_COOLDOWN_SEC = 2 * 3600
-    TARGET_TOTAL_CAPACITY = 700_000   # 1-bosqich: 500K Prem + 200K Baza
-    TARGET_PREM_CAPACITY = 500_000    # 1-bosqich: 500,000 Premium (~465K-475K pishgan)
+    TARGET_TOTAL_CAPACITY = 1_050_000 # 3 ta yirik Premium server sig'imi
+    TARGET_PREM_CAPACITY = 900_000    # Qat'iy maqsad: 900,000 haqiqiy Telegram Premium (is_premium=True)
+    MAX_PREM_DROP_QTY = 1000          # Har bir Premium zakaz/tomchi <= 1,000 (500–1,000 drip-feed)
     PENDING_STALL_TIMEOUT_SEC = 20 * 60
     CANARY_CHECK_MIN_AGE_SEC = 15 * 60
 
@@ -220,6 +237,8 @@ class FailoverAutopilot16:
         self.comp_spy = CompetitorSpy(self.db_path)
         self.drip_engine = MicroDripAntiSpamEngine(self.db_path)
         self.drip_engine.backfill_micro_test_premiums()
+        self.panel_tracker = OrderAttributionTracker(self.db_path, self.tg)
+        self._star_scan_cooldown_until: float = 0.0
         self._lock = DB_WRITE_LOCK
         self._init_db()
 
@@ -387,6 +406,17 @@ class FailoverAutopilot16:
                 )
                 """
             )
+            has_uj = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='user_joins'"
+            ).fetchone()
+            if has_uj:
+                uj_cols = {r["name"] for r in conn.execute("PRAGMA table_info(user_joins)").fetchall()}
+                if "star_lost" not in uj_cols:
+                    conn.execute("ALTER TABLE user_joins ADD COLUMN star_lost INTEGER NOT NULL DEFAULT 0")
+                if "star_lost_ts" not in uj_cols:
+                    conn.execute("ALTER TABLE user_joins ADD COLUMN star_lost_ts REAL NOT NULL DEFAULT 0.0")
+                if "last_star_check_ts" not in uj_cols:
+                    conn.execute("ALTER TABLE user_joins ADD COLUMN last_star_check_ts REAL NOT NULL DEFAULT 0.0")
 
     def sync_farm_registry(self, slots: List[Dict[str, Any]]) -> None:
         """farms_active.json dagi ASOSIY (PRIMARY), NITRO ZAXIRA va TEST_ONLY kanallarni autopilot.db ga saqlaydi."""
@@ -1170,8 +1200,6 @@ class FailoverAutopilot16:
             "",
             "⏱️ Eng yaqin pishadigan partiyalar:",
             *batch_lines,
-            "",
-            self.format_mini_pool_165k_block(bal_info=None),
         ])
 
     def check_orders_retry_and_refill(self, dry_run: bool = False) -> List[str]:
@@ -1560,8 +1588,8 @@ class FailoverAutopilot16:
             if qty_left < int(slot.get("min_qty", 10)) or (remaining_budget - spent) <= 0.05:
                 break
 
-            # Arzonidan to'liq ishlatish (Max limit yoki balans tugagach qoldiq avtomatik keyingi fermaga o'tadi)
-            qty = min(qty_left, rem_cap)
+            # Arzonidan to'liq ishlatish; Premium uchun har bir zakaz qat'iy <= 1,000 (500–1,000 drip-feed)
+            qty = min(qty_left, rem_cap, self.MAX_PREM_DROP_QTY) if is_prem else min(qty_left, rem_cap)
 
             rate = float(slot["rate_per_1k"])
             est_cost = round((qty / 1000.0) * rate, 4)
@@ -1783,11 +1811,12 @@ class FailoverAutopilot16:
             f"♻️ Bepul Refill yuborildi: {int(h_row['refills'])} ta | 📦 Oxirgi soat tomchi: {int(h_row['cnt'])} ta ({h_qty:,} ta) | 🔁 Qayta urilgan: {int(h_row['retried'])}",
             *high_drop_lines,
             self.get_global_search_timer_line(),
-            f"💰 5 ta PRIMARY ferma balansi (Jami: ${bal_info['total_usd']:.2f} | <$5: {low_cnt} ta): {p5_bal_str}",
+            f"💰 3 ta yirik Premium server balansi (Jami: ${bal_info['total_usd']:.2f} | <$5: {low_cnt} ta): {p5_bal_str}",
             f"💵 Byudjet [{budget_label}]: ${spent_today:.2f} / ${eff_budget:.2f} | O'rtacha 1K: ${avg_1k:.3f}",
             "",
             f"💧 KEYINGI TOMCHILAR JADVALI ({len(scheduled)} ta porsiya rejalashtirildi):",
             *drop_lines,
+            *(["", self.panel_tracker.format_hourly_newpanels_block()] if self.panel_tracker.format_hourly_newpanels_block() else []),
         ])
 
     def process_due_drops(self, dry_run: bool = False) -> Optional[str]:
@@ -1795,6 +1824,10 @@ class FailoverAutopilot16:
             st = dict(conn.execute("SELECT paused FROM autopilot_state WHERE id = 1").fetchone())
             if bool(st.get("paused", 0)):
                 return None
+
+        # Har daqiqada yangi Premium chiqishlarni darhol Auto-Qoplash navbatiga olish (1-raqamli ustuvorlik)
+        if not dry_run:
+            self.enqueue_hourly_drop_compensation()
 
         due = self.drip_engine.pop_due_drops()
         has_pending_comp = self.get_today_compensation_summary()["pending_total"] >= 10
@@ -1834,6 +1867,15 @@ class FailoverAutopilot16:
         rem_non_prem_budget = max(0.0, max_non_prem_daily - spent_non_prem_today)
         flow_st = self.get_safe_daily_member_flow_status()
         rem_safe_members = int(flow_st["remaining_safe"])
+
+        # 1-RAQAMLI USTUVORLIK — Auto-Qoplash (Premium chiqish + yulduz o'chishi) yangi o'sish tomchilaridan OLDIN bajariladi!
+        if (rem_budget - spent) > 0.05:
+            c_logs, c_fvs, c_sp, c_disp = self._fulfill_compensation_queue(
+                slots, rem_budget - spent, 0, now_ts, t_str, today
+            )
+            all_logs.extend(c_logs)
+            all_failovers.extend(c_fvs)
+            spent += c_sp
 
         for drop in due:
             tg_name = drop["tier_group"]
@@ -1882,15 +1924,6 @@ class FailoverAutopilot16:
             if is_p == 0:
                 rem_non_prem_budget = max(0.0, rem_non_prem_budget - sp)
 
-        # Net-Growth Auto-Compensation: chiqib ketgan (minus) o'rnini KUNLIK LIMITDAN OZOD (BYPASS) holda + bilan qoplash
-        if (rem_budget - spent) > 0.05:
-            c_logs, c_fvs, c_sp, c_disp = self._fulfill_compensation_queue(
-                slots, rem_budget - spent, 0, now_ts, t_str, today
-            )
-            all_logs.extend(c_logs)
-            all_failovers.extend(c_fvs)
-            spent += c_sp
-
         if not all_logs and not all_failovers:
             return None
 
@@ -1905,18 +1938,18 @@ class FailoverAutopilot16:
             f"🧬 Pishgan (48h+): {ripen['ripe_48h_plus']:,} | Pishmoqda: {ripen['ripening_in_progress']:,} | Sarf: ${spent:.3f}",
         ])
 
-    def get_effective_daily_budget(self, target_prem_total: int = 825_000) -> tuple[float, str]:
+    def get_effective_daily_budget(self, target_prem_total: int = 900_000) -> tuple[float, str]:
         """
-        825K SOF PREMIUM BYUDJET VA TEZLIK QULFI:
-        - HOLD rejimi ($18.67/kun) faqat sof Premium (live_prem, user.is_premium==True) >= 825,000 ga yetgandagina yoqiladi.
-        - Yumshoq Start ($40/kun) tormozi olib tashlandi -> $160.00/kun (31-dekabrga 825K Turbo rejim).
+        900K SOF PREMIUM BYUDJET VA TEZLIK QULFI:
+        - HOLD rejimi ($18.67/kun) faqat sof Premium (live_prem, user.is_premium==True) >= 900,000 ga yetgandagina yoqiladi.
+        - Yumshoq Start ($40/kun) tormozi olib tashlandi -> $160.00/kun (900K Turbo rejim).
         """
         ripen = self.drip_engine.get_exact_ripen_stats()
         live_prem = ripen["ripe_48h_plus"] + ripen["ripening_in_progress"]
-        prem_goal = max(825_000, int(target_prem_total))
+        prem_goal = max(900_000, int(target_prem_total))
         if live_prem >= prem_goal:
             return 18.67, f"HOLD ($18.67/kun — {prem_goal // 1000}K sof Premium saqlash)"
-        return 160.00, "825K Turbo Rejim ($160/kun)"
+        return 160.00, "900K Premium Turbo ($160/kun)"
 
     def get_primary_5_balances_str(self, bal_info: Dict[str, Any]) -> str:
         """5 ta asosiy PRIMARY ferma (LordOfPanels, 1xPanel, PRM4U, N1Panel, ProSmm) balanslarini aniq ko'rsatadi."""
@@ -2107,43 +2140,43 @@ class FailoverAutopilot16:
         eff_raqib_who = comp_who if comp_boost >= gs_boost else gs_reason
 
         live_prem_now = int(ripen["ripe_48h_plus"]) + int(ripen["ripening_in_progress"])
-        prem_goal_now = max(825_000, int(st.get("target_prem_total", 825_000)))
-        net_825k_rem = max(0, prem_goal_now - live_prem_now)
+        prem_goal_now = max(900_000, int(st.get("target_prem_total", 900_000)))
+        net_900k_rem = max(0, prem_goal_now - live_prem_now)
         real_v = self.drip_engine.get_real_verified_premium_stats()
         daily_lines = [
             f"• {d['date']}: ⭐ Pishgan(48h+): {d['prem_ripe']:,} | ⏳ Pishmoqda(<48h): {d['prem_ripening']:,} | 👤 Oddiy: {d['regular']:,}"
             for d in real_v["daily_breakdown"][-7:]
         ] or ["• Hali jonli kirishlar qayd etilmagan"]
+        new_panels_blk = self.panel_tracker.format_hourly_newpanels_block()
 
         return "\n".join([
-            f"📊 JONLI AVTOPILOT HOLATI — ZERO-WASTE ({now_tashkent()})",
-            f"• Holat: {paused_txt} | Real (Net) 825K Premium ⭐: {live_prem_now:,} / {prem_goal_now:,} (qoldi: {net_825k_rem:,}) | 365d Baza: alohida",
-            f"• Bosqich (Avto-NITRO): {nitro_line} (O'rta NITRO: $2.01–$2.80 | To'liq NITRO: $2.81–$4.00)",
+            f"📊 JONLI AVTOPILOT HOLATI — 900K REAL PREMIUM ({now_tashkent()})",
+            f"• Holat: {paused_txt} | Real (Net) 900K Premium ⭐: {live_prem_now:,} / {prem_goal_now:,} (qoldi: {net_900k_rem:,}) | Oddiy baza: alohida",
+            "• Premium rejimi: FAQAT 3 ta yirik server (<$1.90/1K, 1,050,000 sig'im) | NITRO/MINI_POOL: O'CHIRILGAN",
             f"• TOP-1 Qulf: {rank1_line} | Qalqon: {shield_line}",
             f"• {self.get_global_search_timer_line()}",
-            f"• 📉 Oxirgi soat chiqib ketdi: {leave_stats['left_total']:,} ta (Premium: {leave_stats['left_premium']:,} ta)",
-            f"• ♻️ Bugungi Minus -> +Qoplash: -{comp_sum['minus_total']:,} -> +{comp_sum['plus_total']:,} (Premium: -{comp_sum['minus_prem']:,} / +{comp_sum['plus_prem']:,} | base_365d: -{comp_sum['minus_base']:,} / +{comp_sum['plus_base']:,} | Navbatda: {comp_sum['pending_total']:,})",
+            f"• 📉 Oxirgi soat chiqib ketdi: {leave_stats['left_total']:,} ta (Premium: {leave_stats['left_premium']:,} ta) | Yulduzi o'chgan (getChatMember): {real_v.get('star_lost_total', 0):,} ta",
+            f"• ♻️ #1 Ustuvor Auto-Qoplash: -{comp_sum['minus_total']:,} -> +{comp_sum['plus_total']:,} (Premium: -{comp_sum['minus_prem']:,} / +{comp_sum['plus_prem']:,} | Navbatda: {comp_sum['pending_total']:,})",
             *high_drop_lines,
             f"• Byudjet [{budget_label}]: ${spent_today:.2f} / ${eff_budget:.2f} | Raqib/Radar: {eff_raqib_mult:.2f}x ({eff_raqib_who})",
             "",
             f"🚦 XAVFSIZ KUNLIK OQIM ({flow_st['band_label']} | A'zolar: {flow_st['members']:,}):",
-            f"• Bugun: {flow_st['sent_total_today']:,} / {flow_st['safe_daily_cap']:,} ta (Ramp-1: {flow_st['sent_main_today']:,} + MINI_POOL: {flow_st['sent_mini_today']:,})",
+            f"• Bugun real Premium: {flow_st['sent_total_today']:,} / {flow_st['safe_daily_cap']:,} ta (tomchi limiti: 500–1,000)",
             f"• Holat: {flow_status_tag}",
             "",
             "⭐ HAQIQIY TELEGRAM PREMIUM (user.is_premium=True | /48h batafsil):",
-            f"• ✅ Pishgan (48h+): {real_v['ripe_48h_plus']:,} | ⏳ Pishmoqda (<48h): {real_v['ripening_in_progress']:,} | 👤 Oddiy: {real_v['regular_active']:,} | ♻️ 72h: {ripen['expiring_72h']:,}",
+            f"• ✅ Pishgan (48h+): {real_v['ripe_48h_plus']:,} | ⏳ Pishmoqda (<48h): {real_v['ripening_in_progress']:,} | ♻️ 72h (27-kun): {ripen['expiring_72h']:,}",
             *daily_lines,
             "",
-            f"📦 SIG'IM (5 ta PRIMARY Refill | Blacklist: {cap_info['blacklisted_count']} ta):",
-            f"• Bo'sh umumiy: {cap_info['total_available_cap']:,} | Premium: {cap_info['prem_available_cap']:,}",
+            f"📦 SIG'IM (3 ta yirik Premium server | Blacklist: {cap_info['blacklisted_count']} ta):",
+            f"• Bo'sh Premium sig'im: {cap_info['prem_available_cap']:,} | Umumiy: {cap_info['total_available_cap']:,}",
             "",
-            f"💰 5 TA PRIMARY FERMA BALANSI (Jami: ${bal.get('total_usd', 0.0):.2f} | <$5.00: {len(bal.get('low_farms', []))} ta):",
+            f"💰 3 TA YIRIK PREMIUM SERVER BALANSI (Jami: ${bal.get('total_usd', 0.0):.2f} | <$5.00: {len(bal.get('low_farms', []))} ta):",
             f"• {p5_bal_str}",
             "",
-            "💧 KEYINGI TOMCHILAR:",
+            "💧 KEYINGI TOMCHILAR (har biri <= 1,000):",
             *drop_lines,
-            "",
-            self.format_mini_pool_165k_block(bal_info=bal),
+            *(["", new_panels_blk] if new_panels_blk else []),
         ])
 
     # ── MINI_POOL_165K (HOZIROQ faol — 21-dekabr qulfi yechildi, 8 kanal / 6 panel) ──
@@ -2541,8 +2574,8 @@ class FailoverAutopilot16:
             if need_total < 10 or (rem_budget - total_spent) <= 0.05:
                 continue
 
-            # Qoplash (replacement) kunlik safe flow throttle dan to'liq ozod (bypass)
-            qty_to_fill = min(need_total, 500)
+            # Qoplash (replacement) kunlik safe flow throttle dan to'liq ozod (bypass) va har tomchi <= 1,000
+            qty_to_fill = min(need_total, self.MAX_PREM_DROP_QTY if tg_name == "prem" else 500)
             if tg_name == "prem":
                 # Barcha toza faol 30d/45d Refill Premium panellar (eng arzonidan boshlab)
                 cands = [
@@ -3141,12 +3174,123 @@ class FailoverAutopilot16:
 
         return blocked_events
 
+    def scan_premium_star_loss_batch(self, max_checks: int = 20, dry_run: bool = False) -> Dict[str, int]:
+        """
+        Guruh ichida turib yulduzi o'chgan (is_premium=True -> False) Premium akkauntlarni
+        FloodWait'ga tushmaydigan xavfsiz tezlikda (getChatMember, 0.35s oraliq) tekshiradi:
+        - 25–30 kunlik bo'lgan (joined_ts <= now - 25d) Premium user_id lar
+        - yoki oldin yuqori drop bergan eski partiyalar.
+        Yulduzi o'chgan bo'lsa darhol star_lost=1, is_premium=0 qilib real Premium hisobidan ayiradi
+        va 1-ustuvor Auto-Qoplash (compensation_queue) ga yozadi!
+        """
+        now_ts = time.time()
+        if dry_run or not self.tg.group_id or now_ts < self._star_scan_cooldown_until:
+            return {"checked": 0, "star_lost": 0, "left": 0}
+
+        day25_cutoff = now_ts - 25 * 86400
+        recheck_cutoff = now_ts - 12 * 3600
+        with self._lock, self._connect() as conn:
+            has_uj = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='user_joins'"
+            ).fetchone()
+            if not has_uj:
+                return {"checked": 0, "star_lost": 0, "left": 0}
+            candidates = [dict(r) for r in conn.execute(
+                """
+                SELECT user_id, joined_ts
+                FROM user_joins
+                WHERE is_premium = 1
+                  AND LOWER(COALESCE(status, 'member')) != 'left'
+                  AND COALESCE(star_lost, 0) = 0
+                  AND COALESCE(last_star_check_ts, 0.0) <= ?
+                  AND joined_ts <= ?
+                ORDER BY COALESCE(last_star_check_ts, 0.0) ASC, joined_ts ASC
+                LIMIT ?
+                """,
+                (recheck_cutoff, day25_cutoff, int(max_checks)),
+            ).fetchall()]
+
+        if not candidates:
+            return {"checked": 0, "star_lost": 0, "left": 0}
+
+        checked = 0
+        star_lost_cnt = 0
+        left_cnt = 0
+        for row in candidates:
+            uid = int(row["user_id"])
+            res = self.tg.get_chat_member(uid)
+            if not res.get("ok"):
+                err_code = int(res.get("error_code") or 0)
+                retry_after = (res.get("parameters") or {}).get("retry_after")
+                if retry_after is not None or err_code == 429:
+                    wait_s = float(retry_after or 30.0) + 5.0
+                    self._star_scan_cooldown_until = time.time() + wait_s
+                    print(f"[star_loss_scan] FloodWait ({wait_s:.0f}s) — keyingi siklda davom etadi.", flush=True)
+                    break
+                continue
+            checked += 1
+            cm = res.get("result") or {}
+            st = str(cm.get("status") or "").lower()
+            user_obj = cm.get("user") or {}
+            still_prem = bool(user_obj.get("is_premium"))
+            with self._lock, self._connect() as conn:
+                if st in ("left", "kicked"):
+                    conn.execute(
+                        "UPDATE user_joins SET status = 'left', left_ts = ?, last_star_check_ts = ? WHERE user_id = ?",
+                        (now_ts, now_ts, uid),
+                    )
+                    left_cnt += 1
+                elif not still_prem:
+                    conn.execute(
+                        "UPDATE user_joins SET is_premium = 0, star_lost = 1, star_lost_ts = ?, last_star_check_ts = ? WHERE user_id = ?",
+                        (now_ts, now_ts, uid),
+                    )
+                    star_lost_cnt += 1
+                else:
+                    conn.execute(
+                        "UPDATE user_joins SET last_star_check_ts = ? WHERE user_id = ?",
+                        (now_ts, uid),
+                    )
+            time.sleep(0.35)
+
+        total_need = star_lost_cnt + left_cnt
+        if total_need > 0:
+            t_win = now_tashkent()
+            today = today_str()
+            with self._lock, self._connect() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO compensation_queue (date_str, tier_group, qty_needed, qty_filled, created_ts, reason)
+                    VALUES (?, 'prem', ?, 0, ?, ?)
+                    """,
+                    (today, total_need, now_ts, f"getChatMember yulduz o'chdi={star_lost_cnt}, left={left_cnt} ({t_win})"),
+                )
+            print(
+                f"[star_loss_scan] Tekshirildi={checked} | Yulduzi o'chgan={star_lost_cnt} | Left={left_cnt} -> +{total_need} Auto-Qoplash (#1 ustuvorlik)",
+                flush=True,
+            )
+        return {"checked": checked, "star_lost": star_lost_cnt, "left": left_cnt}
+
     def handle_command(self, text: str, dry_run: bool = False) -> Optional[str]:
-        cmd = text.strip().split()[0].lower().split("@")[0] if text.strip() else ""
+        parts = text.strip().split()
+        cmd = parts[0].lower().split("@")[0] if parts else ""
         if cmd == "/holat":
             return self.format_holat_report(check_balances=True)
         if cmd == "/48h":
             return self.format_48h_pipeline()
+        if cmd == "/proof":
+            return self.panel_tracker.format_proof_command(parts[1] if len(parts) > 1 else "")
+        if cmd == "/fake":
+            return self.panel_tracker.format_fake_command()
+        if cmd == "/newpanels":
+            return self.panel_tracker.format_newpanels_command()
+        if cmd == "/test_order":
+            return self.panel_tracker.handle_test_order_command(parts[1:])
+        if cmd == "/cleanup_links":
+            apply_flag = len(parts) > 1 and parts[1].lower() in ("apply", "yes", "real")
+            with self._lock, self._connect() as conn:
+                res = self.panel_tracker.link_manager.cleanup_expired_links(conn, min_age_days=30, dry_run=(not apply_flag))
+            return f"🧹 30+ kunlik eski invite linklar: nomzod={res['candidates']}, revoke={res['revoked']}, skip={res['skipped']} (dry_run={res['dry_run']})"
         if cmd == "/plus300k":
             return self.activate_stage2_boost(300_000, days=8)
         if cmd == "/plus400k":
@@ -3160,15 +3304,12 @@ class FailoverAutopilot16:
         if cmd == "/pause":
             return self.set_paused(True)
         if cmd == "/unlock_backup":
-            with self._lock, self._connect() as conn:
-                conn.execute("UPDATE autopilot_state SET allow_expensive_backup = 1, nitro_stage = 2 WHERE id = 1")
-            return "🔓 NITRO ZAXIRA (O'rta $2.01–$2.80 + To'liq $2.81–$4.00/1K) ochildi. Qayta qulflash: /lock_backup"
+            return "🔒 3-server 900K Premium rejimi faol: NITRO ($2.01–$4.00) o'chirilgan."
         if cmd == "/lock_backup":
             with self._lock, self._connect() as conn:
                 conn.execute("UPDATE autopilot_state SET allow_expensive_backup = 0, nitro_stage = 0 WHERE id = 1")
-            return "🔒 NITRO ZAXIRA qo'lda qulflandi — ASOSIY (<= $2.00/1K) + Avto-NITRO nazorati faol."
+            return "🔒 NITRO ZAXIRA qulflangan — faqat 3 ta yirik Premium server (<$1.90/1K) faol."
         if cmd == "/test_cheap":
-            parts = text.strip().split()
             qty_arg = int(parts[1]) if (len(parts) > 1 and parts[1].isdigit()) else 100
             return self.run_cheap_micro_test(requested_qty=qty_arg, dry_run=dry_run)
         if cmd == "/scan_prem2":
@@ -3222,6 +3363,11 @@ class FailoverAutopilot16:
                     self.audit_and_block_fake_premium_waves(
                         lookback_sec=1800, min_age_sec=600, min_joins=15, min_prem_pct=70.0, send_alerts=True
                     )
+                    self.scan_premium_star_loss_batch(max_checks=20, dry_run=False)
+                    np_alerts = self.panel_tracker.check_panel_orders_status()
+                    if np_alerts:
+                        self.tg.send("\n\n".join(np_alerts))
+                    self.panel_tracker.sync_panels_if_due(force=False)
                     last_retry_ts = now_ts
 
                 if (now_ts - last_radar_ts) >= 900:

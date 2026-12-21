@@ -157,8 +157,8 @@ class MicroDripAntiSpamEngine:
         """
         ripen = self.get_exact_ripen_stats()
         live_prem = ripen["ripe_48h_plus"] + ripen["ripening_in_progress"]
-        # Qat'iy sof Premium maqsadi: HOLD faqat live_prem >= 825,000 bo'lgandagina yopiladi (base_365d alohida!)
-        prem_goal = max(825_000, int(target_prem_total))
+        # Qat'iy sof Premium maqsadi: HOLD faqat live_prem >= 900,000 bo'lgandagina yopiladi (base_365d alohida!)
+        prem_goal = max(900_000, int(target_prem_total))
         prem_remaining = max(0, prem_goal - live_prem)
         in_hold_mode = (live_prem >= prem_goal) and (boost_hourly_extra <= 0)
 
@@ -237,24 +237,50 @@ class MicroDripAntiSpamEngine:
             for tier_group, total_qty in mapping:
                 if total_qty < 20:
                     continue
-                # Tasodifiy vaznlar (bir xil robotdek bo'lmasligi uchun ±18% tebranish)
-                weights = [random.uniform(0.82, 1.18) for _ in range(drop_count)]
-                w_sum = sum(weights)
-                rem = total_qty
-                elapsed_sec = random.randint(15, 90)
+                # QAT'IY TOMCHI CHEGARASI: Premium (prem / pre_renew_prem) har bir tomchisi <= 1,000 (500–1,000 oraliqda)!
+                if tier_group in ("prem", "pre_renew_prem"):
+                    min_drops = max(1, (total_qty + 999) // 1000)
+                    # Ideal tomchi 500–1,000 oraliqda bo'lishi uchun sonini moslaymiz
+                    eff_drops = max(drop_count, min_drops)
+                    if total_qty >= 1000 and (total_qty / float(eff_drops)) < 500:
+                        eff_drops = max(min_drops, total_qty // 700)
+                    eff_drops = max(min_drops, min(eff_drops, 12))
+                else:
+                    eff_drops = drop_count
 
-                for i in range(drop_count):
-                    if i == drop_count - 1:
+                # Tasodifiy vaznlar (bir xil robotdek bo'lmasligi uchun ±18% tebranish)
+                weights = [random.uniform(0.82, 1.18) for _ in range(eff_drops)]
+                w_sum = sum(weights)
+                chunks: List[int] = []
+                rem = total_qty
+                for i in range(eff_drops):
+                    if i == eff_drops - 1:
                         q = rem
                     else:
                         q = max(10, round(total_qty * (weights[i] / w_sum)))
                         rem = max(0, rem - q)
                     if q < 10:
                         continue
+                    if tier_group in ("prem", "pre_renew_prem") and q > 1000:
+                        # Hech bir Premium tomchi 1,000 dan oshmasin!
+                        while q > 1000:
+                            part = random.randint(650, 950)
+                            chunks.append(part)
+                            q -= part
+                        if q >= 10:
+                            chunks.append(q)
+                    else:
+                        chunks.append(q)
 
+                if not chunks:
+                    continue
+                step_sec = max(240, int(3300 / max(1, len(chunks))))
+                elapsed_sec = random.randint(15, 75)
+
+                for i, q in enumerate(chunks):
                     if i > 0:
-                        # Har bir tomchi orasida 11-16 daqiqa (660..960 soniya)
-                        elapsed_sec += random.randint(11 * 60, 16 * 60)
+                        jitter = random.randint(-45, 45)
+                        elapsed_sec += max(180, step_sec + jitter)
                     exec_ts = now_ts + elapsed_sec
                     conn.execute(
                         """
@@ -432,27 +458,32 @@ class MicroDripAntiSpamEngine:
         ripening_real = 0
         regular_active = 0
         left_prem = 0
+        star_lost_total = 0
 
         with self._lock, self._connect() as conn:
             has_uj = conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name='user_joins'"
             ).fetchone()
             if has_uj:
-                rows = conn.execute(
-                    "SELECT joined_ts, is_premium, status FROM user_joins"
-                ).fetchall()
+                cols = {c["name"] for c in conn.execute("PRAGMA table_info(user_joins)").fetchall()}
+                has_sl = "star_lost" in cols
+                sel = "SELECT joined_ts, is_premium, status, star_lost FROM user_joins" if has_sl else "SELECT joined_ts, is_premium, status, 0 AS star_lost FROM user_joins"
+                rows = conn.execute(sel).fetchall()
                 for r in rows:
                     st = str(r["status"] or "active").strip().lower()
                     is_p = int(r["is_premium"] or 0)
+                    sl = int(r["star_lost"] or 0)
                     jts = float(r["joined_ts"] or 0.0)
+                    if sl:
+                        star_lost_total += 1
                     if st == "left":
-                        if is_p:
+                        if is_p or sl:
                             left_prem += 1
                         continue
                     d_str = datetime.fromtimestamp(jts, tz=TASHKENT_TZ).strftime("%Y-%m-%d") if jts > 0 else "noma'lum"
                     if d_str not in daily_map:
                         daily_map[d_str] = {"prem_ripe": 0, "prem_ripening": 0, "regular": 0}
-                    if is_p:
+                    if is_p and not sl:
                         if jts <= ripe_cutoff:
                             ripe_real += 1
                             daily_map[d_str]["prem_ripe"] += 1
@@ -473,23 +504,48 @@ class MicroDripAntiSpamEngine:
             "total_real_premium": ripe_real + ripening_real,
             "regular_active": regular_active,
             "left_premium": left_prem,
+            "star_lost_total": star_lost_total,
             "daily_breakdown": daily_list,
         }
 
     def get_exact_ripen_stats(self) -> Dict[str, int]:
-        """Bundan buyon live_prem (Pishgan 48h+ / Pishmoqda <48h) FAQAT Telegram API orqali tasdiqlangan haqiqiy yulduzchali (is_premium=1, status='joined') a'zolardan hisoblanadi."""
+        """
+        live_prem (Pishgan 48h+ / Pishmoqda <48h) FAQAT Telegram API orqali tasdiqlangan
+        haqiqiy yulduzchali (is_premium=1, status!='left', star_lost=0) a'zolardan hisoblanadi.
+        expiring_72h har bir a'zoning aniq kirgan timestamp (joined_ts) soatiga bog'lanadi:
+        27-kunga yetishi bilan (30 kun tugashiga <=72 soat qolganda) pre_renew_prem navbatiga tushadi!
+        """
         now_ts = time.time()
         real = self.get_real_verified_premium_stats()
+        day27_cutoff = now_ts - 27 * 86400
+        day30_cutoff = now_ts - 30 * 86400
+        exp_72h_ts = 0
         with self._lock, self._connect() as conn:
-            exp_72h = int(conn.execute(
+            has_uj = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='user_joins'"
+            ).fetchone()
+            if has_uj:
+                cols = {c["name"] for c in conn.execute("PRAGMA table_info(user_joins)").fetchall()}
+                sl_cond = "AND COALESCE(star_lost, 0) = 0" if "star_lost" in cols else ""
+                exp_72h_ts = int(conn.execute(
+                    f"""
+                    SELECT COUNT(*) AS c FROM user_joins
+                    WHERE is_premium = 1 AND LOWER(COALESCE(status, 'member')) != 'left' {sl_cond}
+                      AND joined_ts <= ? AND joined_ts > ?
+                    """,
+                    (day27_cutoff, day30_cutoff),
+                ).fetchone()["c"])
+            exp_72h_ledger = int(conn.execute(
                 "SELECT COALESCE(SUM(MAX(0, qty - dropped_qty)), 0) AS s FROM premium_ripen_ledger WHERE expires_ts > ? AND expires_ts <= ?",
                 (now_ts, now_ts + 72 * 3600),
             ).fetchone()["s"])
+        exp_72h = exp_72h_ts if exp_72h_ts > 0 else exp_72h_ledger
         return {
             "ripe_48h_plus": int(real["ripe_48h_plus"]),
             "ripening_in_progress": int(real["ripening_in_progress"]),
             "expiring_72h": exp_72h,
             "regular_active": int(real["regular_active"]),
+            "star_lost_total": int(real.get("star_lost_total", 0)),
         }
 
     def get_pool_ripen_stats(self, pool: str) -> Dict[str, int]:

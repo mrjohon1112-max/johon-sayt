@@ -94,10 +94,12 @@ def start_command_listener(bot: FailoverAutopilot16, cleaner: AntiRaidCleaner, t
 
     # Bot menyusiga komandalarni ro'yxatdan o'tkazish
     cmds = [
-        {"command": "holat", "description": "Jonli balanslar, pishgan Premium, Qalqon va maqsad holati"},
+        {"command": "holat", "description": "900K real Premium, balanslar, Qalqon va maqsad holati"},
         {"command": "48h", "description": "48 soatlik pishish konveyeri va 72h zaxira"},
-        {"command": "plus300k", "description": "2-bosqich: maqsadni 800K ga ko'tarish (7-9 kun Micro-Drip)"},
-        {"command": "plus400k", "description": "2-bosqich: maqsadni 900K ga ko'tarish (7-9 kun Micro-Drip)"},
+        {"command": "newpanels", "description": "SmmTTop #4443 va SmmMain #1091 jonli holati"},
+        {"command": "proof", "description": "Bitta zakaz uchun support dalili (/proof <order_id>)"},
+        {"command": "fake", "description": "Oxirgi 24h FAKE_COMPLETE / HIGH_DROP ro'yxati"},
+        {"command": "test_order", "description": "Alohida private link bilan test zakaz (/test_order smmttop 500)"},
         {"command": "rank1", "description": "1-o'ringa chiqdik! 1.15x Monopoliya Qulfini yoqish"},
         {"command": "hujum", "description": "Qalqon radarini qo'lda 1.85x ga ko'tarish"},
         {"command": "comp", "description": "Raqiblar razvedkasi (/comp TOP1 @link azolar osish)"},
@@ -124,6 +126,11 @@ def start_command_listener(bot: FailoverAutopilot16, cleaner: AntiRaidCleaner, t
                             cleaner.handle_update(upd, dry_run=dry_run)
                         except Exception as ce:
                             print(f"[anti_raid] xato: {ce}", flush=True)
+                        # 1b. 1:1 Private Invite Link Attribution (chat_member -> exact order_id, overlap, is_premium)
+                        try:
+                            bot.panel_tracker.handle_chat_member_update(upd)
+                        except Exception as pe:
+                            print(f"[panel_tracker] xato: {pe}", flush=True)
                         # 2. Admin komandalari
                         msg = upd.get("message") or upd.get("channel_post") or {}
                         text = str(msg.get("text", "")).strip()
@@ -283,6 +290,8 @@ def main() -> None:
     bot.audit_and_block_fake_premium_waves(
         lookback_sec=1800, min_age_sec=600, min_joins=15, min_prem_pct=70.0, send_alerts=True, verbose=False
     )
+    bot.panel_tracker.sync_panels_if_due(force=True)
+    print(bot.format_holat_report(check_balances=False), flush=True)
 
     if not target_link:
         print("[autopilot] TARGET_LINK hali sozlanmagan.", flush=True)
