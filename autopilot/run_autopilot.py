@@ -10,6 +10,7 @@ from anti_raid_cleaner import AntiRaidCleaner
 from deep_audit import run_and_send_deep_audit
 from farm_scanner import default_farms_json_path, scan_all_16_farms, scan_all_real_premium_under_2usd
 from invite_link_manager import PrivateInviteLinkManager, panel_short_code
+from reconciliation_audit import run_readonly_reconciliation_audit
 from smmdevil_744_drip import start_smmdevil_744_drip
 from failover_autopilot import (
     FailoverAutopilot16,
@@ -318,6 +319,12 @@ def main() -> None:
             except Exception as exc:
                 print(f"[anti_raid] tick xato: {exc}", flush=True)
     threading.Thread(target=_cleaner_ticker, daemon=True).start()
+    def _run_recon_once() -> None:
+        try:
+            run_readonly_reconciliation_audit(db_path=db_path, tg=tg, lookback_hours=72)
+        except Exception as re_exc:
+            print(f"[reconciliation_audit] xato: {re_exc}", flush=True)
+    threading.Thread(target=_run_recon_once, daemon=True).start()
     # SmmDevil #744 ($0.427) KARANTIN / PAUZA — faqat SMMDEVIL_744_DRIP_ENABLED=true bo'lganda yoqiladi
     if os.environ.get("SMMDEVIL_744_DRIP_ENABLED", "false").strip().lower() in ("1", "true", "yes"):
         start_smmdevil_744_drip(db_path=db_path, target_link=target_link, tg=tg, chunk_qty=750)
