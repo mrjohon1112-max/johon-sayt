@@ -30,6 +30,13 @@ from farm_scanner import (
     scan_all_real_premium_under_2usd,
     to_usd,
 )
+from invite_link_manager import (
+    assert_private_invite_link,
+    get_chunk_qty_limits,
+    is_force_private_link,
+    is_strict_per_order_link,
+    panel_short_code,
+)
 from micro_drip_engine import MicroDripAntiSpamEngine
 from order_attribution_tracker import OrderAttributionTracker
 from shield_radar import ShieldRadar
@@ -75,7 +82,11 @@ class SmmFailoverClient:
         except Exception as exc:
             return {"error": str(exc)}
 
-    def add(self, service_id: int, link: str, qty: int) -> Dict[str, Any]:
+    def add(self, service_id: int, link: str, qty: int, enforce_private: bool = True) -> Dict[str, Any]:
+        if enforce_private:
+            ok_link, err_link = assert_private_invite_link(link, f"SmmFailoverClient #{service_id}")
+            if not ok_link:
+                return {"error": err_link}
         return self.post({"action": "add", "service": int(service_id), "link": link, "quantity": int(qty)})
 
     def status(self, order_id: str) -> Dict[str, Any]:
@@ -529,9 +540,27 @@ class FailoverAutopilot16:
             if dry_run:
                 lines.append(f"🧪 [DRY] {s['name']} ID {s['service_id']} -> {q} ta (~${est_cost:.3f})")
                 continue
-            res = client.add(int(s["service_id"]), self.target_link, q)
+            p_code = panel_short_code(str(s.get("name", "")), str(s.get("api_url", "")))
+            link_info = self.panel_tracker.link_manager.create_order_link(p_code, int(s["service_id"]), q)
+            if not link_info:
+                lines.append(f"⚠️ {s['name']} ID {s['service_id']}: yangi private invite link yaratib bo'lmadi — zakaz yuborilmadi")
+                continue
+            res = client.add(int(s["service_id"]), link_info["invite_link"], q)
             if isinstance(res, dict) and "order" in res:
                 oid = str(res["order"])
+                final_lname = self.panel_tracker.link_manager.rename_order_link(
+                    link_info["invite_link"], p_code, int(s["service_id"]), oid, q
+                )
+                self.panel_tracker.record_external_panel_order(
+                    panel=p_code.lower(),
+                    service_id=int(s["service_id"]),
+                    order_id=oid,
+                    invite_link=link_info["invite_link"],
+                    link_name=final_lname,
+                    qty=q,
+                    rate_per_1k=float(s["rate_per_1k"]),
+                    charge=est_cost,
+                )
                 with self._lock, self._connect() as conn:
                     conn.execute(
                         """
@@ -1599,21 +1628,62 @@ class FailoverAutopilot16:
             if qty < int(slot.get("min_qty", 10)):
                 continue
 
-            # SmmServer (#3757, #3762): private invite link + bitta linkda aktiv zakaz tugamasdan ikkinchi zakaz yuborilmasin!
-            order_link = self._get_order_link_for_slot(slot)
+            # GLOBAL 100% 1:1 PRIVATE INVITE LINK QOIDASI (BARCHA PANELLAR UCHUN):
+            # Har bir yangi zakaz (100, 200, 500, 1000+ bo'lishidan qat'i nazar) uchun alohida yangi https://t.me/+... link yaratiladi!
+            # Eski/umumiy yoki ochiq link hech qachon ishlatilmaydi.
+            p_code = panel_short_code(str(slot.get("name", "")), str(slot.get("api_url", "")))
+            sid_int = int(slot["service_id"])
+            if is_force_private_link() or is_strict_per_order_link():
+                link_info = self.panel_tracker.link_manager.create_order_link(p_code, sid_int, qty)
+                if not link_info:
+                    alert_txt = (
+                        f"🚨 PRIVATE LINK YARATILMADI ({slot['name']} ID {sid_int}, {qty} ta): "
+                        f"rate limit yoki Telegram xatosi — zakaz ochiq linkka tushirilmadi, navbatda ushlab turildi!"
+                    )
+                    print(f"[private_link_guard] {alert_txt}", flush=True)
+                    failover_notes.append(alert_txt)
+                    self.tg.send(alert_txt)
+                    continue
+                order_link = link_info["invite_link"]
+                link_name = link_info["link_name"]
+            else:
+                order_link = self._get_order_link_for_slot(slot)
+                link_name = f"P{p_code}_{sid_int}_{qty}"
+
+            ok_guard, err_guard = assert_private_invite_link(order_link, f"{slot['name']} #{sid_int}")
+            if not ok_guard:
+                print(f"[private_link_guard] {err_guard}", flush=True)
+                failover_notes.append(f"🚫 {err_guard}")
+                self.tg.send(f"🚨 {err_guard}")
+                continue
+
             if self._is_smmserver_slot(slot) and self._has_active_order_on_link(slot, order_link, now_ts):
                 print(
-                    f"[smmserver_guard] {slot['name']} (ID {slot['service_id']}) — linkda aktiv zakaz hali tugamagan, navbatdagi serverga o'tildi.",
+                    f"[smmserver_guard] {slot['name']} (ID {sid_int}) — linkda aktiv zakaz hali tugamagan, navbatdagi serverga o'tildi.",
                     flush=True,
                 )
                 continue
 
             # HTTP buyurtma SQLite lock va tranzaksiya TASHQARISIDA!
             client = SmmFailoverClient(slot["api_url"], slot["api_key"])
-            res = client.add(int(slot["service_id"]), order_link, qty)
+            res = client.add(sid_int, order_link, qty)
 
             if "order" in res:
                 oid = str(res["order"])
+                if is_force_private_link() or is_strict_per_order_link():
+                    link_name = self.panel_tracker.link_manager.rename_order_link(
+                        order_link, p_code, sid_int, oid, qty
+                    )
+                    self.panel_tracker.record_external_panel_order(
+                        panel=str(slot.get("name", p_code)).split(" [", 1)[0].split(". ", 1)[-1].lower().replace(" ", ""),
+                        service_id=sid_int,
+                        order_id=oid,
+                        invite_link=order_link,
+                        link_name=link_name,
+                        qty=qty,
+                        rate_per_1k=rate,
+                        charge=est_cost,
+                    )
                 ripen_ts = now_ts + (48 * 3600 if is_prem else 0)
                 dur = int(slot.get("duration_days", 30)) if is_prem else 365
                 expires_ts = now_ts + max(1, dur) * 86400
@@ -1625,7 +1695,7 @@ class FailoverAutopilot16:
                             quantity, is_premium, cost_usd, status, sent_ts, ripen_ts, expires_ts, sent_tashkent, pool, order_link
                         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'Pending', ?, ?, ?, ?, ?, ?)
                         """,
-                        (today, slot["farm_id"], slot["name"], slot["tier"], int(slot["service_id"]), oid, qty, is_prem, est_cost, now_ts, ripen_ts, expires_ts, t_str, str(pool or "MAIN"), order_link),
+                        (today, slot["farm_id"], slot["name"], slot["tier"], sid_int, oid, qty, is_prem, est_cost, now_ts, ripen_ts, expires_ts, t_str, str(pool or "MAIN"), order_link),
                     )
                 if is_prem:
                     self.drip_engine.record_ripen_batch(
@@ -2148,11 +2218,12 @@ class FailoverAutopilot16:
             for d in real_v["daily_breakdown"][-7:]
         ] or ["• Hali jonli kirishlar qayd etilmagan"]
         new_panels_blk = self.panel_tracker.format_hourly_newpanels_block()
+        lr = self.panel_tracker.link_manager.get_rate_stats()
 
         return "\n".join([
             f"📊 JONLI AVTOPILOT HOLATI — 900K REAL PREMIUM ({now_tashkent()})",
             f"• Holat: {paused_txt} | Real (Net) 900K Premium ⭐: {live_prem_now:,} / {prem_goal_now:,} (qoldi: {net_900k_rem:,}) | Oddiy baza: alohida",
-            "• Premium rejimi: FAQAT 3 ta yirik server (<$1.90/1K, 1,050,000 sig'im) | NITRO/MINI_POOL: O'CHIRILGAN",
+            f"• Premium rejimi: FAQAT 3 ta yirik server (<$1.90/1K, 1,050,000 sig'im) | Private Link 1:1: {lr['hourly_created']}/{lr['hourly_limit']}/h, {lr['daily_created']}/{lr['daily_limit']}/kun",
             f"• TOP-1 Qulf: {rank1_line} | Qalqon: {shield_line}",
             f"• {self.get_global_search_timer_line()}",
             f"• 📉 Oxirgi soat chiqib ketdi: {leave_stats['left_total']:,} ta (Premium: {leave_stats['left_premium']:,} ta) | Yulduzi o'chgan (getChatMember): {real_v.get('star_lost_total', 0):,} ta",
@@ -3286,11 +3357,12 @@ class FailoverAutopilot16:
             return self.panel_tracker.format_newpanels_command()
         if cmd == "/test_order":
             return self.panel_tracker.handle_test_order_command(parts[1:])
-        if cmd == "/cleanup_links":
+        if cmd in ("/cleanup_old_links", "/cleanup_links"):
             apply_flag = len(parts) > 1 and parts[1].lower() in ("apply", "yes", "real")
             with self._lock, self._connect() as conn:
                 res = self.panel_tracker.link_manager.cleanup_expired_links(conn, min_age_days=30, dry_run=(not apply_flag))
-            return f"🧹 30+ kunlik eski invite linklar: nomzod={res['candidates']}, revoke={res['revoked']}, skip={res['skipped']} (dry_run={res['dry_run']})"
+            mode_txt = "REAL REVOKE" if apply_flag else "DRY-RUN (tasdiq uchun: /cleanup_old_links apply)"
+            return f"🧹 30+ kunlik eski invite linklar [{mode_txt}]: nomzod={res['candidates']}, revoke={res['revoked']}, skip={res['skipped']}"
         if cmd == "/plus300k":
             return self.activate_stage2_boost(300_000, days=8)
         if cmd == "/plus400k":

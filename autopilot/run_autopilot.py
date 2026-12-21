@@ -9,6 +9,7 @@ from pathlib import Path
 from anti_raid_cleaner import AntiRaidCleaner
 from deep_audit import run_and_send_deep_audit
 from farm_scanner import default_farms_json_path, scan_all_16_farms, scan_all_real_premium_under_2usd
+from invite_link_manager import PrivateInviteLinkManager, panel_short_code
 from smmdevil_744_drip import start_smmdevil_744_drip
 from failover_autopilot import (
     FailoverAutopilot16,
@@ -100,6 +101,7 @@ def start_command_listener(bot: FailoverAutopilot16, cleaner: AntiRaidCleaner, t
         {"command": "proof", "description": "Bitta zakaz uchun support dalili (/proof <order_id>)"},
         {"command": "fake", "description": "Oxirgi 24h FAKE_COMPLETE / HIGH_DROP ro'yxati"},
         {"command": "test_order", "description": "Alohida private link bilan test zakaz (/test_order smmttop 500)"},
+        {"command": "cleanup_old_links", "description": "30+ kunlik eski OK linklarni tekshirish/tozalash (dry-run)"},
         {"command": "rank1", "description": "1-o'ringa chiqdik! 1.15x Monopoliya Qulfini yoqish"},
         {"command": "hujum", "description": "Qalqon radarini qo'lda 1.85x ga ko'tarish"},
         {"command": "comp", "description": "Raqiblar razvedkasi (/comp TOP1 @link azolar osish)"},
@@ -164,16 +166,23 @@ def run_micro_test(farms_json: str, target_link: str, tg: TgBotReporter, qty: in
         "",
     ]
     orders = []
+    link_mgr = PrivateInviteLinkManager(tg)
     for s in slots:
         q = max(qty, int(s.get("min_qty", 10)))
         if q > 250:
             lines.append(f"⏭️ {s['name']} (ID {s['service_id']}): min_qty={q} > 250 — o'tkazib yuborildi")
             continue
+        p_code = panel_short_code(str(s.get("name", "")), str(s.get("api_url", "")))
+        linfo = link_mgr.create_order_link(p_code, int(s["service_id"]), q)
+        if not linfo:
+            lines.append(f"⚠️ {s['name']} | ID {s['service_id']} | Yangi private link yaratilmadi — yuborilmadi")
+            continue
         t0 = time.time()
-        res = SmmFailoverClient(s["api_url"], s["api_key"]).add(int(s["service_id"]), target_link, q)
+        res = SmmFailoverClient(s["api_url"], s["api_key"]).add(int(s["service_id"]), linfo["invite_link"], q)
         dt = round(time.time() - t0, 2)
         if "order" in res:
             oid = str(res["order"])
+            link_mgr.rename_order_link(linfo["invite_link"], p_code, int(s["service_id"]), oid, q)
             orders.append((s, oid))
             lines.append(f"✅ {s['name']} | ID {s['service_id']} | {q} ta -> #{oid} ({dt}s)")
         else:

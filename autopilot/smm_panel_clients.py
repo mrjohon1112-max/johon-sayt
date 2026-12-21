@@ -6,6 +6,8 @@ import urllib.parse
 import urllib.request
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from invite_link_manager import assert_private_invite_link
+
 
 def mask_secret(val: str) -> str:
     """Hech qachon API kalitni log/xabarda ko'rsatmaydi."""
@@ -159,10 +161,11 @@ class ManagedSmmPanelClient:
 
     def add_order(self, invite_link: str, qty: int, dry_run: bool = False) -> Dict[str, Any]:
         """
-        MIN QUANTITY va PRIVATE LINK qat'iy himoyasi bilan zakaz yuboradi.
+        MIN QUANTITY va global https://t.me/+ PRIVATE LINK qat'iy himoyasi bilan zakaz yuboradi.
         """
-        if not invite_link or ("t.me/+" not in invite_link and "joinchat/" not in invite_link):
-            return {"error": f"PRIVATE_LINK_REQUIRED: {self.display_name} #{self.service_id} faqat private invite link bilan ishlaydi"}
+        ok_link, err_link = assert_private_invite_link(invite_link, f"{self.display_name} #{self.service_id}")
+        if not ok_link:
+            return {"error": err_link}
         min_q = int(self.meta.get("min", 10))
         max_q = int(self.meta.get("max", 100_000))
         if int(qty) < min_q:

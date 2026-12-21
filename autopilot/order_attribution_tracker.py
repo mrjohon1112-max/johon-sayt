@@ -40,7 +40,7 @@ class OrderAttributionTracker:
         self.tg = tg
         self._lock = DB_WRITE_LOCK
         self.clients: Dict[str, ManagedSmmPanelClient] = clients if clients is not None else build_new_panel_clients()
-        self.link_manager = link_manager or PrivateInviteLinkManager(tg)
+        self.link_manager = link_manager or PrivateInviteLinkManager(tg, db_path=self.db_path)
         self.dry_run = _env_bool("DRY_RUN", False)
         self.batch_to_min = _env_bool("BATCH_TO_MIN", True)
         self.grace_minutes = max(5, int(os.environ.get("GRACE_MINUTES", "45")))
@@ -231,6 +231,44 @@ class OrderAttributionTracker:
             "charge": est_charge,
             "dry_run": use_dry,
         }
+
+    def record_external_panel_order(
+        self,
+        panel: str,
+        service_id: int,
+        order_id: str,
+        invite_link: str,
+        link_name: str,
+        qty: int,
+        rate_per_1k: float,
+        charge: float,
+    ) -> None:
+        """
+        Barcha asosiy panellar (1xPanel, SmmServer, GrowFollows, SmmCloud, CasperSmm, LordOfPanels va b.)
+        uchun 1:1 private link zakazini panel_orders jadvaliga yozadi — chat_member kuzatuvi va /proof barchasida ishlaydi!
+        """
+        now_ts = time.time()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO panel_orders (
+                    panel, service_id, order_id, invite_link, link_name,
+                    qty, rate_per_1k, charge, status, remains, created_at, alert_state, refill_eligible
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Pending', ?, ?, 'PENDING', 1)
+                """,
+                (
+                    str(panel).strip().lower(),
+                    int(service_id),
+                    str(order_id),
+                    str(invite_link),
+                    str(link_name),
+                    int(qty),
+                    float(rate_per_1k),
+                    float(charge),
+                    int(qty),
+                    now_ts,
+                ),
+            )
 
     def handle_chat_member_update(self, upd: Dict[str, Any]) -> None:
         """

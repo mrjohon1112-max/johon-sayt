@@ -241,18 +241,32 @@ class SmmDevil744DripRunner:
         if max_affordable >= 500:
             qty = max(500, min(1000, qty))
 
+        from invite_link_manager import PrivateInviteLinkManager, assert_private_invite_link
+
+        link_mgr = PrivateInviteLinkManager(self.tg, db_path=self.db_path)
+        linfo = link_mgr.create_order_link("SD", SMMDEVIL_SERVICE_ID, qty)
+        if not linfo:
+            print("[smmdevil_744] Private invite link yaratib bo'lmadi — zakaz yuborilmadi.", flush=True)
+            return None
+        order_link = linfo["invite_link"]
+        ok_g, err_g = assert_private_invite_link(order_link, "SmmDevil #744")
+        if not ok_g:
+            print(f"[smmdevil_744] {err_g}", flush=True)
+            return None
+
         res = _api_post(
             self.api_url,
             self.api_key,
             {
                 "action": "add",
                 "service": SMMDEVIL_SERVICE_ID,
-                "link": self.target_link,
+                "link": order_link,
                 "quantity": qty,
             },
         )
         if isinstance(res, dict) and "order" in res:
             oid = str(res["order"])
+            link_mgr.rename_order_link(order_link, "SD", SMMDEVIL_SERVICE_ID, oid, qty)
             est_cost = round((qty / 1000.0) * SMMDEVIL_RATE_PER_1K, 4)
             now_ts = time.time()
             now_str = _now_tashkent()

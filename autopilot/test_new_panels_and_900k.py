@@ -36,15 +36,25 @@ class FakeTg:
 class TestNewPanelsAnd900K(unittest.TestCase):
     def test_link_name_32_char_limit(self) -> None:
         n1 = format_invite_link_name("ST", 4443, 500, hhmm="2115")
-        self.assertEqual(n1, "ST4443_500_2115")
+        self.assertEqual(n1, "PST_4443_500_2115")
         self.assertLessEqual(len(n1), TELEGRAM_LINK_NAME_MAX)
 
         n2 = format_invite_link_name("ST", 4443, 500, order_id="334102")
-        self.assertEqual(n2, "ST4443_334102_500")
+        self.assertEqual(n2, "PST_4443_334102")
         self.assertLessEqual(len(n2), TELEGRAM_LINK_NAME_MAX)
 
         n_long = format_invite_link_name("SMMTTOP", 44431234, 10000, order_id="999888777666555444333222111")
         self.assertLessEqual(len(n_long), TELEGRAM_LINK_NAME_MAX)
+
+    def test_global_private_link_guard(self) -> None:
+        from invite_link_manager import assert_private_invite_link
+        ok1, _ = assert_private_invite_link("https://t.me/+AbCdEf12345", "1xPanel")
+        self.assertTrue(ok1)
+        ok2, err2 = assert_private_invite_link("https://t.me/XBET_SPINBETTER_APK", "1xPanel")
+        self.assertFalse(ok2)
+        self.assertIn("PRIVATE_LINK_GUARD_BLOCKED", err2)
+        ok3, _ = assert_private_invite_link("@XBET_SPINBETTER_APK", "SmmServer")
+        self.assertFalse(ok3)
 
     def test_create_link_no_member_limit_and_retry_after(self) -> None:
         tg = FakeTg(fail_429_times=2)
@@ -66,8 +76,8 @@ class TestNewPanelsAnd900K(unittest.TestCase):
         clients = {"smmttop": c_ttop, "smmmain": c_main}
 
         # Direct API guard blocks < min and blocks non-private links
-        self.assertIn("BELOW_MIN_QTY", c_ttop.add_order("https://t.me/+abc", 200)["error"])
-        self.assertIn("PRIVATE_LINK_REQUIRED", c_ttop.add_order("https://t.me/publicgroup", 500)["error"])
+        self.assertIn("BELOW_MIN_QTY", c_ttop.add_order("https://t.me/+AbCdEf12345", 200)["error"])
+        self.assertIn("PRIVATE_LINK_GUARD_BLOCKED", c_ttop.add_order("https://t.me/publicgroup", 500)["error"])
 
         # BATCH_TO_MIN=True accumulates until >= 500
         buf = {}
