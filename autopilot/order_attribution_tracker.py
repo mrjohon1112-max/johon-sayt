@@ -44,6 +44,9 @@ class OrderAttributionTracker:
         self.dry_run = _env_bool("DRY_RUN", False)
         self.batch_to_min = _env_bool("BATCH_TO_MIN", True)
         self.grace_minutes = max(5, int(os.environ.get("GRACE_MINUTES", "45")))
+        self.max_concurrent_per_panel = max(1, int(os.environ.get("MAX_CONCURRENT_ORDERS_PER_PANEL", "1")))
+        self.sequential_group_mode = _env_bool("SEQUENTIAL_GROUP_MODE", True)
+        self.target_chunk_qty = max(500, int(os.environ.get("TARGET_CHUNK_QTY", "1000")))
         self._pending_batch_buffer: Dict[str, int] = {}
         self._last_sync_ts: float = 0.0
         self._init_db()
@@ -132,6 +135,28 @@ class OrderAttributionTracker:
         self._last_sync_ts = now_ts
         return notes
 
+    def check_anti_overlap_guards(self, panel_key: str) -> Tuple[bool, str]:
+        """
+        Anti-overlap himoyasi:
+        - MAX_CONCURRENT_ORDERS_PER_PANEL (default 1): panelda aktiv zakaz ketayotganda ustma-ust zakazni bloklaydi.
+        - SEQUENTIAL_GROUP_MODE (default true): guruh bo'yicha aktiv zakaz tugaguncha keyingisini ushlab turadi.
+        """
+        active_sql = "LOWER(status) IN ('pending', 'processing', 'in progress') AND order_id NOT LIKE 'DRY_%'"
+        with self._lock, self._connect() as conn:
+            p_cnt = int(conn.execute(
+                f"SELECT COUNT(*) AS c FROM panel_orders WHERE panel = ? AND {active_sql}",
+                (panel_key,),
+            ).fetchone()["c"])
+            if p_cnt >= self.max_concurrent_per_panel:
+                return False, f"PANEL_CONCURRENT_ORDER_ACTIVE: {panel_key} da {p_cnt} ta aktiv zakaz ketmoqda (limit={self.max_concurrent_per_panel})"
+            if self.sequential_group_mode:
+                g_cnt = int(conn.execute(
+                    f"SELECT COUNT(*) AS c FROM panel_orders WHERE {active_sql}"
+                ).fetchone()["c"])
+                if g_cnt > 0:
+                    return False, f"SEQUENTIAL_GROUP_ACTIVE: guruhda {g_cnt} ta aktiv zakaz tugashini kutmoqda"
+        return True, ""
+
     def place_order_with_unique_link(
         self,
         panel_key: str,
@@ -141,7 +166,7 @@ class OrderAttributionTracker:
     ) -> Dict[str, Any]:
         """
         Har bir zakazdan OLDIN yangi PRIVATE invite link yaratib (1:1), zakaz yuboradi,
-        order_id kelgach link nomini ST4443_<order_id>_<qty> ga yangilaydi va panel_orders ga saqlaydi.
+        order_id kelgach link nomini SP167_<order_id> / WS2339_<order_id> ga yangilaydi va panel_orders ga saqlaydi.
         """
         client = self.clients.get(panel_key)
         if not client:
@@ -154,16 +179,31 @@ class OrderAttributionTracker:
         if not client.meta.get("synced_ok"):
             client.sync_service_meta()
 
+        ok_rate, err_rate = client.check_rate_guard()
+        if not ok_rate:
+            try:
+                if self.tg is not None and hasattr(self.tg, "send"):
+                    self.tg.send(f"🚨 TARIF CHEGARASI BLOKI: {err_rate}")
+            except Exception:
+                pass
+            return {"ok": False, "error": err_rate}
+
         use_dry = self.dry_run if dry_run is None else bool(dry_run)
+        if not use_dry:
+            ok_ov, err_ov = self.check_anti_overlap_guards(panel_key)
+            if not ok_ov:
+                return {"ok": False, "error": err_ov}
+
         min_q = int(client.meta.get("min", 100))
         if int(qty) < min_q:
             return {"ok": False, "error": f"Minimal miqdor himoyasi: {client.display_name} #{client.service_id} min={min_q}, so'ralgan={qty}"}
 
         # 1. Mutlaqo yangi PRIVATE invite link yaratish (member_limit=None, expire_date=None)
         if use_dry:
+            hhmm = datetime.now(TASHKENT_TZ).strftime("%H%M")
             link_info = {
-                "invite_link": f"https://t.me/+DRY_{client.short_code}_{int(time.time())}",
-                "link_name": f"{client.short_code}{client.service_id}_{qty}_DRY"[:32],
+                "invite_link": f"https://t.me/+DRY_{client.short_code}{client.service_id}_{int(time.time())}",
+                "link_name": f"{client.short_code}{client.service_id}_{qty}_{hhmm}"[:32],
             }
         else:
             link_info = self.link_manager.create_order_link(
@@ -177,6 +217,12 @@ class OrderAttributionTracker:
         invite_link = link_info["invite_link"]
         link_name = link_info["link_name"]
 
+        # DB darajasida bitta linkka 2-marta zakaz yuborishni qat'iy taqiqlash
+        with self._lock, self._connect() as conn:
+            used = conn.execute("SELECT order_id FROM panel_orders WHERE invite_link = ? LIMIT 1", (invite_link,)).fetchone()
+            if used:
+                return {"ok": False, "error": f"LINK_ALREADY_USED: bu link #{used['order_id']} da ishlatilgan"}
+
         # 2. Panelga zakaz yuborish
         res = client.add_order(invite_link, int(qty), dry_run=use_dry)
         if "order" not in res:
@@ -184,8 +230,10 @@ class OrderAttributionTracker:
             return {"ok": False, "error": err, "invite_link": invite_link}
 
         order_id = str(res["order"])
-        # 3. Link nomini order_id bilan yangilash (<=32 belgi)
-        if not use_dry:
+        # 3. Link nomini order_id bilan yangilash (<=32 belgi: SP167_<order_id> / WS2339_<order_id>)
+        if use_dry:
+            link_name = f"{client.short_code}{client.service_id}_{order_id}"[:32]
+        else:
             link_name = self.link_manager.rename_order_link(
                 invite_link=invite_link,
                 panel_code=client.short_code,
@@ -598,7 +646,7 @@ class OrderAttributionTracker:
     def format_newpanels_command(self) -> str:
         lines = ["📡 YANGI PANELLAR HOLATI (1 ZAKAZ = 1 PRIVATE LINK):"]
         with self._lock, self._connect() as conn:
-            for key in ("smmttop", "smmmain"):
+            for key in ("spiderpanel", "whalesmm", "smmttop", "smmmain"):
                 c = self.clients.get(key)
                 if not c:
                     continue
@@ -641,7 +689,7 @@ class OrderAttributionTracker:
         """SOATLIK ANIQ HISOBOT ga qo'shiladigan qisqa blok (faqat sozlangan yoki zakazi bor yangi panellar uchun)."""
         parts: List[str] = []
         with self._lock, self._connect() as conn:
-            for key in ("smmttop", "smmmain"):
+            for key in ("spiderpanel", "whalesmm", "smmttop", "smmmain"):
                 c = self.clients.get(key)
                 if not c:
                     continue
@@ -669,13 +717,13 @@ class OrderAttributionTracker:
         return "🆕 YANGI PANELLAR (1:1 PRIVATE LINK):\n" + "\n".join(parts)
 
     def handle_test_order_command(self, args: List[str]) -> str:
-        """/test_order <smmttop|smmmain> [qty] — bitta alohida yangi link bilan qo'lda minimal test zakaz."""
+        """/test_order <spiderpanel|whalesmm|smmttop|smmmain> [qty] — bitta alohida yangi link bilan qo'lda minimal test zakaz."""
         if not args:
-            return "Foydalanish: /test_order <smmttop|smmmain> [qty]"
+            return "Foydalanish: /test_order <spiderpanel|whalesmm|smmttop|smmmain> [qty]"
         p_key = args[0].strip().lower()
         client = self.clients.get(p_key)
         if not client:
-            return "Panel faqat smmttop yoki smmmain bo'lishi kerak."
+            return "Panel faqat spiderpanel, whalesmm, smmttop yoki smmmain bo'lishi kerak."
         if not client.is_configured:
             return f"⚠️ {client.display_name} API kaliti (.env) hali kiritilmagan."
         if not client.meta.get("synced_ok"):

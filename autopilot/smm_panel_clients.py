@@ -44,6 +44,8 @@ class ManagedSmmPanelClient:
         fallback_rate: float = 0.0,
         fallback_min: int = 100,
         fallback_max: int = 100_000,
+        max_rate_per_1k: float = 4.00,
+        immutable_link_on_processing: bool = False,
         timeout: float = 25.0,
         post_fn: Optional[Callable[[str, Dict[str, Any], float], Dict[str, Any]]] = None,
     ) -> None:
@@ -54,6 +56,8 @@ class ManagedSmmPanelClient:
         self.api_key = (api_key or "").strip()
         self.service_id = int(service_id)
         self.enabled = bool(enabled)
+        self.max_rate_per_1k = float(max_rate_per_1k)
+        self.immutable_link_on_processing = bool(immutable_link_on_processing)
         self.timeout = float(timeout)
         self._post_fn = post_fn
 
@@ -159,13 +163,23 @@ class ManagedSmmPanelClient:
         self.last_error = f"Service ID {self.service_id} topilmadi"
         return False, self.last_error
 
+    def check_rate_guard(self) -> Tuple[bool, str]:
+        """Tarif nazorati: $4.00/1K (nitro zaxira limiti) dan oshib ketsa avtomatik bloklaydi."""
+        rate = float(self.meta.get("rate") or 0.0)
+        if rate > self.max_rate_per_1k:
+            return False, f"RATE_GUARD_BLOCKED: {self.display_name} #{self.service_id} rate=${rate:.3f}/1K > limit ${self.max_rate_per_1k:.2f}/1K"
+        return True, ""
+
     def add_order(self, invite_link: str, qty: int, dry_run: bool = False) -> Dict[str, Any]:
         """
-        MIN QUANTITY va global https://t.me/+ PRIVATE LINK qat'iy himoyasi bilan zakaz yuboradi.
+        MIN QUANTITY, $4.00/1K TARIF NAZORATI va global https://t.me/+ PRIVATE LINK himoyasi bilan zakaz yuboradi.
         """
         ok_link, err_link = assert_private_invite_link(invite_link, f"{self.display_name} #{self.service_id}")
         if not ok_link:
             return {"error": err_link}
+        ok_rate, err_rate = self.check_rate_guard()
+        if not ok_rate:
+            return {"error": err_rate}
         min_q = int(self.meta.get("min", 10))
         max_q = int(self.meta.get("max", 100_000))
         if int(qty) < min_q:
@@ -204,10 +218,38 @@ class ManagedSmmPanelClient:
 
 def build_new_panel_clients() -> Dict[str, ManagedSmmPanelClient]:
     """
-    .env dan smmttop.com (#4443) va smmmain.com (#1091) klientlarini yaratadi.
-    Standart holatda ENABLE_SMMTTOP=false, ENABLE_SMMMAIN=false.
+    .env dan SpiderPanel (#167), WhaleSmm (#2339), SmmTTop (#4443) va SmmMain (#1091) klientlarini yaratadi.
+    Standart holatda barchasida ENABLE_*=false.
     """
+    max_rate = float(os.environ.get("MAX_PANEL_RATE_PER_1K", "4.00"))
     return {
+        "spiderpanel": ManagedSmmPanelClient(
+            panel_key="spiderpanel",
+            display_name="SpiderPanel",
+            short_code="SP",
+            api_url=os.environ.get("SPIDERPANEL_API_URL", "https://spiderpanel.com/api/v2"),
+            api_key=os.environ.get("SPIDERPANEL_API_KEY", ""),
+            service_id=int(os.environ.get("SPIDERPANEL_SERVICE_ID", "167")),
+            enabled=_env_bool("ENABLE_SPIDERPANEL", False),
+            fallback_rate=2.70,
+            fallback_min=500,
+            fallback_max=200_000,
+            max_rate_per_1k=max_rate,
+        ),
+        "whalesmm": ManagedSmmPanelClient(
+            panel_key="whalesmm",
+            display_name="WhaleSmm",
+            short_code="WS",
+            api_url=os.environ.get("WHALESMM_API_URL", "https://whalesmm.com/api/v2"),
+            api_key=os.environ.get("WHALESMM_API_KEY", ""),
+            service_id=int(os.environ.get("WHALESMM_SERVICE_ID", "2339")),
+            enabled=_env_bool("ENABLE_WHALESMM", False),
+            fallback_rate=2.50,
+            fallback_min=500,
+            fallback_max=200_000,
+            max_rate_per_1k=max_rate,
+            immutable_link_on_processing=True,
+        ),
         "smmttop": ManagedSmmPanelClient(
             panel_key="smmttop",
             display_name="SmmTTop",
@@ -219,6 +261,7 @@ def build_new_panel_clients() -> Dict[str, ManagedSmmPanelClient]:
             fallback_rate=2.52,
             fallback_min=500,
             fallback_max=200_000,
+            max_rate_per_1k=max_rate,
         ),
         "smmmain": ManagedSmmPanelClient(
             panel_key="smmmain",
@@ -231,6 +274,7 @@ def build_new_panel_clients() -> Dict[str, ManagedSmmPanelClient]:
             fallback_rate=2.99,
             fallback_min=100,
             fallback_max=100_000,
+            max_rate_per_1k=max_rate,
         ),
     }
 

@@ -114,6 +114,8 @@ class TestNewPanelsAnd900K(unittest.TestCase):
             tracker = OrderAttributionTracker(db, tg, clients={"smmttop": c_ttop})
             tracker.dry_run = False
             tracker.grace_minutes = 45
+            tracker.max_concurrent_per_panel = 2
+            tracker.sequential_group_mode = False
 
             o1 = tracker.place_order_with_unique_link("smmttop", 500)
             o2 = tracker.place_order_with_unique_link("smmttop", 500)
@@ -211,6 +213,40 @@ class TestNewPanelsAnd900K(unittest.TestCase):
             self.assertTrue(len(prem_drops) >= 6)
             for d in prem_drops:
                 self.assertLessEqual(d["qty"], 1000)
+
+
+    def test_spiderpanel_and_whalesmm_guards(self) -> None:
+        # 1) Exact link naming <=32 chars for SpiderPanel & WhaleSmm
+        self.assertEqual(format_invite_link_name("SP", 167, 500, hhmm="2130"), "SP167_500_2130")
+        self.assertEqual(format_invite_link_name("SP", 167, 500, order_id="998877"), "SP167_998877")
+        self.assertEqual(format_invite_link_name("WS", 2339, 500, hhmm="2130"), "WS2339_500_2130")
+        self.assertEqual(format_invite_link_name("WS", 2339, 500, order_id="445566"), "WS2339_445566")
+
+        # 2) $4.00/1K tariff guard blocks overpriced service
+        c_over = ManagedSmmPanelClient("spiderpanel", "SpiderPanel", "SP", "https://spiderpanel.com/api/v2", "k", 167, enabled=True, fallback_rate=4.50, fallback_min=500, max_rate_per_1k=4.00)
+        self.assertIn("RATE_GUARD_BLOCKED", c_over.add_order("https://t.me/+AbCdEf12345", 500)["error"])
+
+        # 3) Anti-overlap concurrency guard (MAX_CONCURRENT_ORDERS_PER_PANEL=1 & SEQUENTIAL_GROUP_MODE=true) + DRY_RUN
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "sp_ws.db"
+            c_sp = ManagedSmmPanelClient("spiderpanel", "SpiderPanel", "SP", "https://spiderpanel.com/api/v2", "k", 167, enabled=False, fallback_rate=2.70, fallback_min=500)
+            c_sp.meta["synced_ok"] = True
+            c_ws = ManagedSmmPanelClient("whalesmm", "WhaleSmm", "WS", "https://whalesmm.com/api/v2", "k", 2339, enabled=False, fallback_rate=2.50, fallback_min=500, immutable_link_on_processing=True)
+            c_ws.meta["synced_ok"] = True
+            tracker = OrderAttributionTracker(db, FakeTg(), clients={"spiderpanel": c_sp, "whalesmm": c_ws})
+
+            # DRY_RUN test works even when ENABLE=false via force_enable=True
+            d1 = tracker.place_order_with_unique_link("spiderpanel", 500, force_enable=True, dry_run=True)
+            self.assertTrue(d1["ok"] and d1["dry_run"] and d1["link_name"].startswith("SP167_DRY_SP"))
+
+            # Real active order blocks concurrent order on same panel AND sequential group order on other panel
+            tracker.record_external_panel_order("whalesmm", 2339, "888111", "https://t.me/+LiveOrderLink1", "WS2339_888111", 500, 2.50, 1.25)
+            ok_same, err_same = tracker.check_anti_overlap_guards("whalesmm")
+            self.assertFalse(ok_same)
+            self.assertIn("PANEL_CONCURRENT_ORDER_ACTIVE", err_same)
+            ok_other, err_other = tracker.check_anti_overlap_guards("spiderpanel")
+            self.assertFalse(ok_other)
+            self.assertIn("SEQUENTIAL_GROUP_ACTIVE", err_other)
 
 
 if __name__ == "__main__":

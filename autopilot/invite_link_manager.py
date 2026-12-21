@@ -74,6 +74,8 @@ def panel_short_code(farm_name: str, api_url: str = "") -> str:
         ("1xpanel", "1X"),
         ("smmserver", "SS"),
         ("growfollows", "GF"),
+        ("spiderpanel", "SP"),
+        ("whalesmm", "WS"),
         ("smmttop", "ST"),
         ("smmmain", "SM"),
         ("smmcloud", "SC"),
@@ -107,9 +109,16 @@ def format_invite_link_name(
     - Zakazdan keyin: P{panel_code}_{service_id}_{order_id}   (masalan P1X_750_334102)
     """
     code = re.sub(r"[^A-Za-z0-9]", "", str(panel_code or "PM")).upper()[:4] or "PM"
-    prefix = code if code.startswith("P") else f"P{code}"
     sid_str = str(int(service_id))
     qty_str = str(int(qty))
+    # SpiderPanel (SP167_<order_id>) va WhaleSmm (WS2339_<order_id>) maxsus formati
+    if code in ("SP", "WS"):
+        if order_id:
+            oid_clean = re.sub(r"[^A-Za-z0-9]", "", str(order_id))
+            return f"{code}{sid_str}_{oid_clean}"[:32]
+        t_part = hhmm or datetime.now(TASHKENT_TZ).strftime("%H%M")
+        return f"{code}{sid_str}_{qty_str}_{t_part}"[:32]
+    prefix = code if code.startswith("P") else f"P{code}"
     if order_id:
         oid_clean = re.sub(r"[^A-Za-z0-9]", "", str(order_id))
         candidate = f"{prefix}_{sid_str}_{oid_clean}"

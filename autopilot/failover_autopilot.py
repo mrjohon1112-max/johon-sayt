@@ -3355,6 +3355,16 @@ class FailoverAutopilot16:
             return self.panel_tracker.format_fake_command()
         if cmd == "/newpanels":
             return self.panel_tracker.format_newpanels_command()
+        if cmd in ("/balances", "/balans"):
+            bal_lines = ["💰 BARCHA FAOL VA YANGI PANELLAR BALANSI:"]
+            for f in self.farms:
+                if f.get("id") in self._allowed_premium_farm_ids():
+                    b_val = self.balance_cache.get(f["id"])
+                    b_s = f"${b_val:.2f}" if isinstance(b_val, (int, float)) else "N/A"
+                    bal_lines.append(f"• {f['name']}: {b_s}")
+            bal_lines.append("")
+            bal_lines.append(self.panel_tracker.format_newpanels_command())
+            return "\n".join(bal_lines)
         if cmd == "/test_order":
             return self.panel_tracker.handle_test_order_command(parts[1:])
         if cmd in ("/cleanup_old_links", "/cleanup_links"):
