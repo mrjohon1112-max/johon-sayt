@@ -36,11 +36,11 @@ class FakeTg:
 class TestNewPanelsAnd900K(unittest.TestCase):
     def test_link_name_32_char_limit(self) -> None:
         n1 = format_invite_link_name("ST", 4443, 500, hhmm="2115")
-        self.assertEqual(n1, "PST_4443_500_2115")
+        self.assertEqual(n1, "ST4443_500_2115")
         self.assertLessEqual(len(n1), TELEGRAM_LINK_NAME_MAX)
 
         n2 = format_invite_link_name("ST", 4443, 500, order_id="334102")
-        self.assertEqual(n2, "PST_4443_334102")
+        self.assertEqual(n2, "ST4443_334102")
         self.assertLessEqual(len(n2), TELEGRAM_LINK_NAME_MAX)
 
         n_long = format_invite_link_name("SMMTTOP", 44431234, 10000, order_id="999888777666555444333222111")

@@ -13,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from big5_autopilot import Big5AutopilotEngine
 from competitor_spy import CompetitorSpy
 from db_utils import DB_WRITE_LOCK, connect_sqlite
 from farm_scanner import (
@@ -249,6 +250,7 @@ class FailoverAutopilot16:
         self.drip_engine = MicroDripAntiSpamEngine(self.db_path)
         self.drip_engine.backfill_micro_test_premiums()
         self.panel_tracker = OrderAttributionTracker(self.db_path, self.tg)
+        self.big5 = Big5AutopilotEngine(self.db_path, self.tg, self.panel_tracker)
         self._star_scan_cooldown_until: float = 0.0
         self._lock = DB_WRITE_LOCK
         self._init_db()
@@ -3345,8 +3347,11 @@ class FailoverAutopilot16:
     def handle_command(self, text: str, dry_run: bool = False) -> Optional[str]:
         parts = text.strip().split()
         cmd = parts[0].lower().split("@")[0] if parts else ""
-        if cmd == "/holat":
-            return self.format_holat_report(check_balances=True)
+        if cmd in ("/holat", "/status"):
+            return self.format_holat_report(check_balances=True) + "\n\n" + self.big5.format_status_block(live_members=self.tg.get_members())
+        big5_cmd_res = self.big5.handle_admin_command(cmd, parts[1:])
+        if big5_cmd_res is not None:
+            return big5_cmd_res
         if cmd == "/48h":
             return self.format_48h_pipeline()
         if cmd == "/proof":
@@ -3450,6 +3455,11 @@ class FailoverAutopilot16:
                     if np_alerts:
                         self.tg.send("\n\n".join(np_alerts))
                     self.panel_tracker.sync_panels_if_due(force=False)
+                    # BIG_5 Avtopilot: Circuit Breaker + Adaptive Scaling + 30D Tekin Refill + 2x Comp + Drip Tick + 30m Refund Watch
+                    self.big5.run_circuit_breaker_scaling_and_refill()
+                    self.big5.dispatch_2x_compensation_if_ready()
+                    self.big5.dispatch_big5_drip_tick(is_compensation=False)
+                    self.big5.run_refund_watch_if_due()
                     last_retry_ts = now_ts
 
                 if (now_ts - last_radar_ts) >= 900:

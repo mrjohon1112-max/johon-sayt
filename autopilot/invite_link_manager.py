@@ -76,6 +76,8 @@ def panel_short_code(farm_name: str, api_url: str = "") -> str:
         ("growfollows", "GF"),
         ("spiderpanel", "SP"),
         ("whalesmm", "WS"),
+        ("7panel", "7P"),
+        ("sevenpanel", "7P"),
         ("smmttop", "ST"),
         ("smmmain", "SM"),
         ("smmcloud", "SC"),
@@ -111,8 +113,8 @@ def format_invite_link_name(
     code = re.sub(r"[^A-Za-z0-9]", "", str(panel_code or "PM")).upper()[:4] or "PM"
     sid_str = str(int(service_id))
     qty_str = str(int(qty))
-    # SpiderPanel (SP167_<order_id>) va WhaleSmm (WS2339_<order_id>) maxsus formati
-    if code in ("SP", "WS"):
+    # BIG_5 (SP117_, SP167_, ST4443_, ST4424_, WS2339_, SM1091_, 7P21069_) maxsus formati <=32 belgi
+    if code in ("SP", "WS", "ST", "SM", "7P"):
         if order_id:
             oid_clean = re.sub(r"[^A-Za-z0-9]", "", str(order_id))
             return f"{code}{sid_str}_{oid_clean}"[:32]

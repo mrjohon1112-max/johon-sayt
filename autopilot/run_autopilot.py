@@ -318,37 +318,32 @@ def main() -> None:
             except Exception as exc:
                 print(f"[anti_raid] tick xato: {exc}", flush=True)
     threading.Thread(target=_cleaner_ticker, daemon=True).start()
-    def _verify_new_panels_ro() -> None:
+    def _boot_big5_and_drain() -> None:
         try:
             import json as _json
-            from smm_panel_clients import build_new_panel_clients
-            clients = build_new_panel_clients()
-            report = {}
-            for k in ("spiderpanel", "whalesmm"):
-                c = clients.get(k)
-                if not c or not c.is_configured:
-                    report[k] = {"configured": False}
-                    continue
-                bal, b_err = c.get_balance()
-                ok_s, s_msg = c.sync_service_meta()
-                ok_r, r_err = c.check_rate_guard()
-                dry_res = bot.panel_tracker.place_order_with_unique_link(k, int(c.meta.get("min", 500)), force_enable=True, dry_run=True)
-                report[k] = {
-                    "configured": True,
-                    "enabled": c.enabled,
-                    "api_url": c.api_url,
-                    "balance_usd": bal,
-                    "balance_err": b_err,
-                    "service_ok": ok_s,
-                    "service_meta": c.meta,
-                    "rate_guard_ok": ok_r,
-                    "rate_guard_err": r_err,
-                    "dry_run_test": dry_res,
-                }
-            print("SP_WS_VERIFY:" + _json.dumps(report, ensure_ascii=False), flush=True)
-        except Exception as ve:
-            print(f"[sp_ws_verify] xato: {ve}", flush=True)
-    threading.Thread(target=_verify_new_panels_ro, daemon=True).start()
+            synced_31 = bot.big5.sync_legacy_db_api_mismatches_once()
+            big5_sync = bot.big5.sync_all_big5_live()
+            legacy_res = bot.big5.scan_and_drain_legacy_panels(execute_orders=True)
+            first_big5_order = bot.big5.dispatch_big5_drip_tick(is_compensation=False)
+            payload = _json.dumps({
+                "synced_31": synced_31,
+                "autopilot_enabled": bot.big5.autopilot_enabled,
+                "dry_run": bot.big5.dry_run,
+                "big5_table": big5_sync["big5_table"],
+                "initial_blended_1k": big5_sync["initial_blended_1k"],
+                "conversion_services": big5_sync["conversion_services"],
+                "lordofpanels_choice": bot.big5.lordofpanels_choice,
+                "legacy_drain": legacy_res,
+                "first_big5_order": first_big5_order,
+                "failover_status": bot.big5.get_failover_status(),
+            }, ensure_ascii=False)
+            print("===BIG5_BOOT_START===", flush=True)
+            for idx in range(0, len(payload), 1500):
+                print(f"BIG5_BOOT_PART:{payload[idx:idx + 1500]}", flush=True)
+            print("===BIG5_BOOT_END===", flush=True)
+        except Exception as be:
+            print(f"[big5_boot] xato: {be}", flush=True)
+    threading.Thread(target=_boot_big5_and_drain, daemon=True).start()
     # SmmDevil #744 ($0.427) KARANTIN / PAUZA — faqat SMMDEVIL_744_DRIP_ENABLED=true bo'lganda yoqiladi
     if os.environ.get("SMMDEVIL_744_DRIP_ENABLED", "false").strip().lower() in ("1", "true", "yes"):
         start_smmdevil_744_drip(db_path=db_path, target_link=target_link, tg=tg, chunk_qty=750)
