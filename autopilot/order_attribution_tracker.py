@@ -686,33 +686,65 @@ class OrderAttributionTracker:
                 )
         return "\n".join(lines)
 
-    def format_hourly_newpanels_block(self) -> str:
-        """SOATLIK ANIQ HISOBOT ga qo'shiladigan qisqa blok (faqat sozlangan yoki zakazi bor yangi panellar uchun)."""
-        parts: List[str] = []
+    def get_service_stats(self, panel: str, service_id: int, hours: float = 24.0) -> Dict[str, Any]:
+        """Aniq (panel, service_id) bo'yicha real kirish, is_premium %, yetishmagan va real $/1K ko'rsatkichlari."""
+        cutoff = time.time() - hours * 3600
         with self._lock, self._connect() as conn:
-            for key in ("spiderpanel", "whalesmm", "smmttop", "smmmain"):
-                c = self.clients.get(key)
-                if not c:
-                    continue
-                agg = conn.execute(
-                    """
-                    SELECT COALESCE(SUM(qty), 0) AS ord_q, COALESCE(SUM(joins_total), 0) AS j_tot,
-                           COALESCE(SUM(joins_premium), 0) AS j_prem, COALESCE(SUM(missing_qty), 0) AS m_tot,
-                           COALESCE(SUM(charge), 0.0) AS ch_tot
-                    FROM panel_orders WHERE panel = ? AND created_at >= ? AND order_id NOT LIKE 'DRY_%'
-                    """,
-                    (key, time.time() - 24 * 3600),
-                ).fetchone()
-                ord_q = int(agg["ord_q"] or 0)
-                if not c.is_configured and ord_q == 0:
-                    continue
-                j_tot = int(agg["j_tot"] or 0)
-                prem_pct = (int(agg["j_prem"] or 0) / float(j_tot) * 100.0) if j_tot > 0 else 0.0
-                eff_1k = (float(agg["ch_tot"] or 0.0) / (j_tot / 1000.0)) if j_tot > 0 else float(c.meta.get("rate", 0.0))
-                bal_s = f"${c.last_balance_usd:.2f}" if c.last_balance_usd is not None else "N/A"
-                parts.append(
-                    f"• {c.display_name} #{c.service_id}: balans {bal_s} | zakaz {ord_q:,} | real {j_tot:,} (Prem {prem_pct:.1f}%) | yetishmagan {int(agg['m_tot'] or 0):,} | real 1K ${eff_1k:.3f}"
-                )
+            agg = conn.execute(
+                """
+                SELECT COUNT(*) AS cnt,
+                       COALESCE(SUM(qty), 0) AS ord_q,
+                       COALESCE(SUM(joins_total), 0) AS j_tot,
+                       COALESCE(SUM(joins_premium), 0) AS j_prem,
+                       COALESCE(SUM(missing_qty), 0) AS m_tot,
+                       COALESCE(SUM(charge), 0.0) AS ch_tot
+                FROM panel_orders
+                WHERE panel = ? AND service_id = ? AND created_at >= ? AND order_id NOT LIKE 'DRY_%'
+                """,
+                (str(panel).lower(), int(service_id), cutoff),
+            ).fetchone()
+        ord_q = int(agg["ord_q"] or 0)
+        j_tot = int(agg["j_tot"] or 0)
+        j_prem = int(agg["j_prem"] or 0)
+        m_tot = int(agg["m_tot"] or 0)
+        ch_tot = float(agg["ch_tot"] or 0.0)
+        prem_pct = round((j_prem / float(j_tot) * 100.0), 1) if j_tot > 0 else 0.0
+        eff_1k = round((ch_tot / (j_tot / 1000.0)), 4) if j_tot > 0 else 0.0
+        return {
+            "panel": str(panel).lower(),
+            "service_id": int(service_id),
+            "orders": int(agg["cnt"] or 0),
+            "ordered": ord_q,
+            "joins_total": j_tot,
+            "joins_premium": j_prem,
+            "premium_pct": prem_pct,
+            "missing_qty": m_tot,
+            "charge_usd": round(ch_tot, 4),
+            "real_rate_1k": eff_1k,
+        }
+
+    def format_hourly_newpanels_block(self) -> str:
+        """SOATLIK ANIQ HISOBOT ga qo'shiladigan qisqa blok (har bir service_id alohida, jumladan WhaleSmm #2399)."""
+        parts: List[str] = []
+        service_entries = [
+            ("spiderpanel", 167, "SpiderPanel", False),
+            ("whalesmm", 2339, "WhaleSmm", False),
+            ("whalesmm", 2399, "WhaleSmm", True),
+            ("smmttop", 4443, "SmmTTop", False),
+            ("smmmain", 1091, "SmmMain", False),
+        ]
+        for key, sid, label, shared_wallet in service_entries:
+            c = self.clients.get(key)
+            if not c:
+                continue
+            st = self.get_service_stats(key, sid, hours=24.0)
+            if not c.is_configured and st["ordered"] == 0:
+                continue
+            eff_1k = st["real_rate_1k"] if st["joins_total"] > 0 else (3.55 if sid == 2399 else float(c.meta.get("rate", 0.0)))
+            bal_s = "umumiy hamyon" if shared_wallet else (f"${c.last_balance_usd:.2f}" if c.last_balance_usd is not None else "N/A")
+            parts.append(
+                f"• {label} #{sid}: balans {bal_s} | zakaz {st['ordered']:,} | real {st['joins_total']:,} (Prem {st['premium_pct']:.1f}%) | yetishmagan {st['missing_qty']:,} | real 1K ${eff_1k:.3f}"
+            )
         if not parts:
             return ""
         return "🆕 YANGI PANELLAR (1:1 PRIVATE LINK):\n" + "\n".join(parts)

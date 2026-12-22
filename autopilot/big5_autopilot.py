@@ -115,6 +115,8 @@ class Big5ServiceSlot:
         fallback_max: int = 200_000,
         immutable_link_on_processing: bool = False,
         is_high_base: bool = False,
+        is_elastic_booster: bool = False,
+        daily_qty_cap: int = 0,
         post_fn: Optional[Callable[[str, Dict[str, Any], float], Any]] = None,
     ) -> None:
         self.slot_id = slot_id
@@ -123,6 +125,8 @@ class Big5ServiceSlot:
         self.short_code = short_code
         self.service_id = int(service_id)
         self.is_high_base = bool(is_high_base)
+        self.is_elastic_booster = bool(is_elastic_booster)
+        self.daily_qty_cap = max(0, int(daily_qty_cap))
         self.client = ManagedSmmPanelClient(
             panel_key=panel_key,
             display_name=display_name,
@@ -164,10 +168,10 @@ def build_big5_slots(
     post_fn: Optional[Callable[[str, Dict[str, Any], float], Any]] = None,
 ) -> Dict[str, Big5ServiceSlot]:
     """
-    STRICT_BALANCED_5_PANEL — 5 ta panel = 5 ta eng toza asosiy slot (1 panel = 1 toza ID):
+    STRICT_BALANCED_5_PANEL + WARM_ELASTIC_BOOSTER:
     - SpiderPanel: #167 (ENABLE_SPIDER_167=true; #117 o'chiq/zaxira)
     - SmmTTop: #4443 (ENABLE_SMMTTOP_4443=true; #4424 BUTUNLAY O'CHIRILGAN!)
-    - WhaleSmm: #2339 (ENABLE_WHALESMM_2339=true, processing da link immutable)
+    - WhaleSmm: #2339 (asosiy) + #2399 (WARM_ELASTIC_BOOSTER: Own Service 30-45D, $3.55/1K, min 50, max 100K, 20K/Day)
     - SmmMain: #1091 (ENABLE_SMMMAIN_1091=true)
     - 7Panel: #21069 (ENABLE_7PANEL_21069=true, max $4.60/1K, min 1000, max 400K)
     """
@@ -181,7 +185,7 @@ def build_big5_slots(
             os.environ.get("SPIDERPANEL_API_KEY", ""),
             [167],
             _env_bool("ENABLE_SPIDER_167", _env_bool("ENABLE_SPIDERPANEL", True)),
-            std_max, 2.70, 500, 200_000, False, False,
+            std_max, 2.70, 500, 200_000, False, False, False, 0,
         ),
         (
             "smmttop", "SmmTTop", "ST",
@@ -189,7 +193,7 @@ def build_big5_slots(
             os.environ.get("SMMTTOP_API_KEY", ""),
             [4443],
             _env_bool("ENABLE_SMMTTOP_4443", _env_bool("ENABLE_SMMTTOP", True)),
-            std_max, 2.52, 500, 200_000, False, False,
+            std_max, 2.52, 500, 200_000, False, False, False, 0,
         ),
         (
             "whalesmm", "WhaleSmm", "WS",
@@ -197,7 +201,15 @@ def build_big5_slots(
             os.environ.get("WHALESMM_API_KEY", ""),
             [2339],
             _env_bool("ENABLE_WHALESMM_2339", _env_bool("ENABLE_WHALESMM", True)),
-            std_max, 3.39, 500, 200_000, True, False,
+            std_max, 3.39, 500, 200_000, True, False, False, 0,
+        ),
+        (
+            "whalesmm", "WhaleSmm", "WS",
+            os.environ.get("WHALESMM_API_URL", "https://whalesmm.com/api/v2"),
+            os.environ.get("WHALESMM_API_KEY", ""),
+            [2399],
+            _env_bool("ENABLE_WHALESMM_2399", _env_bool("ENABLE_WHALESMM", True)),
+            std_max, 3.55, 50, 100_000, True, False, True, 20_000,
         ),
         (
             "smmmain", "SmmMain", "SM",
@@ -205,7 +217,7 @@ def build_big5_slots(
             os.environ.get("SMMMAIN_API_KEY", ""),
             [1091],
             _env_bool("ENABLE_SMMMAIN_1091", _env_bool("ENABLE_SMMMAIN", True)),
-            std_max, 2.99, 500, 100_000, False, False,
+            std_max, 2.99, 500, 100_000, False, False, False, 0,
         ),
         (
             "sevenpanel", "7Panel", "7P",
@@ -213,12 +225,12 @@ def build_big5_slots(
             os.environ.get("SEVENPANEL_API_KEY", ""),
             [21069],
             _env_bool("ENABLE_7PANEL_21069", _env_bool("ENABLE_SEVENPANEL", True)),
-            high_max, 4.50, 1000, 400_000, False, True,
+            high_max, 4.50, 1000, 400_000, False, True, False, 0,
         ),
     ]
 
     slots: Dict[str, Big5ServiceSlot] = {}
-    for pkey, dname, scode, url, key, sids, en, mrate, frate, fmin, fmax, imm, hbase in specs:
+    for pkey, dname, scode, url, key, sids, en, mrate, frate, fmin, fmax, imm, hbase, eboost, dcap in specs:
         for sid in sids:
             if (pkey, sid) in BANNED_BIG5_SLOTS:
                 continue
@@ -238,6 +250,8 @@ def build_big5_slots(
                 fallback_max=fmax,
                 immutable_link_on_processing=imm,
                 is_high_base=hbase,
+                is_elastic_booster=eboost,
+                daily_qty_cap=dcap,
                 post_fn=post_fn,
             )
     return slots
@@ -996,32 +1010,224 @@ class Big5AutopilotEngine:
             "total_charge_usd": round(ch, 4),
         }
 
+    SHARED_WALLET_MIN_USD = 5.00
+
+    def _is_shared_wallet_panel(self, panel_key: str) -> bool:
+        return sum(1 for s in self.slots.values() if s.panel_key == panel_key) > 1
+
+    def _wallet_allows_order(self, slot: Big5ServiceSlot, est_cost: float = 0.0) -> Tuple[bool, str]:
+        """Umumiy balans himoyasi (WhaleSmm Wallet Guard: #2339 va #2399 bitta balansni bo'lishadi)."""
+        bal = self.panel_balances.get(slot.panel_key)
+        if bal is None:
+            return False, "BALANS_NOMA'LUM"
+        need = max(slot.min_order_cost, float(est_cost or 0.0))
+        if self._is_shared_wallet_panel(slot.panel_key) and bal < self.SHARED_WALLET_MIN_USD:
+            return False, f"WALLET_GUARD (<${self.SHARED_WALLET_MIN_USD:.2f}: ${bal:.2f})"
+        if bal < need:
+            return False, f"LOW_BAL (${bal:.2f} < ${need:.2f})"
+        return True, ""
+
+    def _recent_slot_ordered_qty(self, panel_key: str, service_id: int, hours: float) -> Tuple[int, float]:
+        cutoff = time.time() - hours * 3600
+        with self._lock, self._connect() as conn:
+            r = conn.execute(
+                """
+                SELECT COALESCE(SUM(qty), 0) AS q, COALESCE(SUM(charge), 0.0) AS ch
+                FROM panel_orders
+                WHERE panel = ? AND service_id = ?
+                  AND created_at >= ? AND order_id NOT LIKE 'DRY_%'
+                  AND LOWER(status) NOT IN ('canceled', 'refunded')
+                """,
+                (panel_key, int(service_id), cutoff),
+            ).fetchone()
+            return int(r["q"] or 0), float(r["ch"] or 0.0)
+
     def get_failover_status(self) -> Dict[str, Any]:
         """Qaysi BIG_5 servislari faol, qaysilari to'xtagan va 2x Failover yoqilganmi."""
         healthy: List[str] = []
         stopped: List[Dict[str, str]] = []
+        primary_stopped: List[Dict[str, str]] = []
+        primary_total = 0
         with self._lock, self._connect() as conn:
             st_map = {r["slot_id"]: dict(r) for r in conn.execute("SELECT * FROM big5_service_state").fetchall()}
         for sid, slot in self.slots.items():
+            if not slot.is_elastic_booster:
+                primary_total += 1
             db_st = st_map.get(sid, {})
             st = str(db_st.get("status") or "ACTIVE")
             bal = self.panel_balances.get(slot.panel_key)
+            ok_w, w_reason = self._wallet_allows_order(slot)
             if not slot.client.is_configured:
-                stopped.append({"slot_id": sid, "reason": "NO_KEY"})
+                rec = {"slot_id": sid, "reason": "NO_KEY"}
+                stopped.append(rec)
+                if not slot.is_elastic_booster:
+                    primary_stopped.append(rec)
             elif st != "ACTIVE":
-                stopped.append({"slot_id": sid, "reason": f"{st}: {db_st.get('quarantine_reason', '')[:40]}"})
-            elif bal is None or bal < slot.min_order_cost:
-                stopped.append({"slot_id": sid, "reason": f"LOW_BAL (${bal or 0:.2f} < ${slot.min_order_cost:.2f})"})
+                rec = {"slot_id": sid, "reason": f"{st}: {db_st.get('quarantine_reason', '')[:40]}"}
+                stopped.append(rec)
+                if not slot.is_elastic_booster:
+                    primary_stopped.append(rec)
+            elif not ok_w:
+                rec = {"slot_id": sid, "reason": w_reason}
+                stopped.append(rec)
+                if not slot.is_elastic_booster:
+                    primary_stopped.append(rec)
             else:
+                if not slot.is_elastic_booster and bal is not None and bal < self.SHARED_WALLET_MIN_USD:
+                    primary_stopped.append({"slot_id": sid, "reason": f"BAL_UNDER_5 (${bal:.2f})"})
                 healthy.append(sid)
-        failover_active = (len(stopped) > 0 and len(healthy) > 0)
-        mult = min(self.failover_mult, max(1.0, len(self.slots) / float(len(healthy)))) if failover_active else 1.0
+        primary_healthy = [sid for sid in healthy if not self.slots[sid].is_elastic_booster]
+        failover_active = (len(primary_stopped) > 0 and len(healthy) > 0)
+        denom = max(1, len(primary_healthy) if primary_healthy else len(healthy))
+        mult = min(self.failover_mult, max(1.0, max(1, primary_total) / float(denom))) if failover_active else 1.0
         return {
             "healthy_slots": healthy,
             "stopped_slots": stopped,
+            "primary_stopped_slots": primary_stopped,
             "failover_active": failover_active,
             "effective_multiplier": round(mult, 2),
         }
+
+    def get_elastic_booster_mode(self, slot_id: str = "whalesmm:2399") -> Dict[str, Any]:
+        """
+        WhaleSmm #2399 WARM_ELASTIC_BOOSTER holat mashinasi:
+        - CANARY_TEST: dastlabki 500 talik sinov zakazi yakunlanmaguncha
+        - PAUSED_STUCK / QUARANTINED: Circuit Breaker to'xtatganda
+        - LOW_BAL: WhaleSmm umumiy balansi <$5.00 bo'lganda
+        - ELASTIC_BOOST: (a) biron BIG_5 asosiy panel pauza/sekin/<$5, (b) soatlik tezlik rejadan orqada,
+          yoki (c) #1 Ustuvor Auto-Qoplash navbati >= 200 bo'lganda -> 500-1,000 porsiya (kunlik 20K/Day ichida)
+        - WARM_LOW: hamma asosiy panellar sog'lom va reja joyida bo'lganda -> 50-150 porsiya (~5-10% ulush)
+        """
+        slot = self.slots.get(slot_id)
+        if not slot:
+            return {"mode": "DISABLED", "reasons": ["slot topilmadi"], "daily_ordered": 0, "daily_cap": 20_000}
+
+        with self._lock, self._connect() as conn:
+            st_r = conn.execute("SELECT status, quarantine_reason FROM big5_service_state WHERE slot_id = ?", (slot_id,)).fetchone()
+        db_st = str(st_r["status"]) if st_r else "ACTIVE"
+        q_reason = str(st_r["quarantine_reason"]) if st_r else ""
+
+        canary_st = self._get_meta(f"booster_canary_state_{slot_id}", "PENDING")
+        canary_oid = self._get_meta(f"booster_canary_order_{slot_id}", "")
+        day_ord, _ = self._recent_slot_ordered_qty(slot.panel_key, slot.service_id, 24.0)
+        day_cap = slot.daily_qty_cap or 20_000
+        bal = self.panel_balances.get(slot.panel_key)
+
+        if db_st in ("PAUSED_STUCK", "QUARANTINED", "DISABLED"):
+            return {
+                "mode": db_st,
+                "reasons": [q_reason or db_st],
+                "target_qty_range": (0, 0),
+                "share_pct": "0%",
+                "daily_ordered": day_ord,
+                "daily_cap": day_cap,
+                "canary_state": canary_st,
+                "canary_order_id": canary_oid,
+            }
+
+        if bal is not None and bal < self.SHARED_WALLET_MIN_USD:
+            return {
+                "mode": "LOW_BAL",
+                "reasons": [f"WhaleSmm umumiy balansi ${bal:.2f} < $5.00"],
+                "target_qty_range": (0, 0),
+                "share_pct": "0%",
+                "daily_ordered": day_ord,
+                "daily_cap": day_cap,
+                "canary_state": canary_st,
+                "canary_order_id": canary_oid,
+            }
+
+        if canary_st != "PASSED":
+            return {
+                "mode": "CANARY_TEST",
+                "reasons": [f"500 talik sinov ({canary_st}" + (f", Order #{canary_oid}" if canary_oid else "") + ")"],
+                "target_qty_range": (500, 500),
+                "share_pct": "CANARY",
+                "daily_ordered": day_ord,
+                "daily_cap": day_cap,
+                "canary_state": canary_st,
+                "canary_order_id": canary_oid,
+            }
+
+        reasons: List[str] = []
+        fo = self.get_failover_status()
+        if fo["primary_stopped_slots"]:
+            stopped_names = ", ".join(x["slot_id"] for x in fo["primary_stopped_slots"])
+            reasons.append(f"BIG_5 panel pauza/<$5 ({stopped_names})")
+
+        hr_qty, _ = self._recent_ordered_qty(1.0)
+        hr_plan_floor = max(500, int(self.safe_hourly_cap * 0.50))
+        if hr_qty < hr_plan_floor:
+            reasons.append(f"soatlik tezlik rejadan past ({hr_qty:,} < {hr_plan_floor:,}/soat)")
+
+        comp_q = self.get_unified_comp_queue_pending()
+        if comp_q >= 200:
+            reasons.append(f"Auto-Qoplash navbati {comp_q:,} ta")
+
+        if reasons:
+            return {
+                "mode": "ELASTIC_BOOST",
+                "reasons": reasons,
+                "target_qty_range": (500, 1000),
+                "share_pct": "20–25%",
+                "daily_ordered": day_ord,
+                "daily_cap": day_cap,
+                "canary_state": canary_st,
+                "canary_order_id": canary_oid,
+            }
+
+        return {
+            "mode": "WARM_LOW",
+            "reasons": ["Barcha BIG_5 asosiy panellar sog'lom"],
+            "target_qty_range": (50, 150),
+            "share_pct": "5–10%",
+            "daily_ordered": day_ord,
+            "daily_cap": day_cap,
+            "canary_state": canary_st,
+            "canary_order_id": canary_oid,
+        }
+
+    def dispatch_elastic_booster_canary_if_needed(
+        self, slot_id: str = "whalesmm:2399", qty: int = 500
+    ) -> Optional[Dict[str, Any]]:
+        """WhaleSmm #2399 uchun birinchi 500 talik CANARY sinov zakazini 1:1 private linkda yuboradi."""
+        if not self.autopilot_enabled:
+            return None
+        slot = self.slots.get(slot_id)
+        if not slot or not slot.is_elastic_booster or not slot.client.is_configured:
+            return None
+        canary_st = self._get_meta(f"booster_canary_state_{slot_id}", "PENDING")
+        if canary_st != "PENDING":
+            return None
+        if self._has_active_order(slot.panel_key, slot.service_id):
+            return None
+        with self._lock, self._connect() as conn:
+            st_r = conn.execute("SELECT status FROM big5_service_state WHERE slot_id = ?", (slot_id,)).fetchone()
+            if st_r and str(st_r["status"]) != "ACTIVE":
+                return None
+
+        bal, _ = slot.client.get_balance()
+        if bal is not None:
+            self.panel_balances[slot.panel_key] = bal
+            slot.client.last_balance_usd = bal
+        test_qty = max(slot.min_qty, min(int(qty), 500, slot.max_qty))
+        est_cost = round((test_qty / 1000.0) * slot.rate_per_1k, 4)
+        ok_w, w_err = self._wallet_allows_order(slot, est_cost=est_cost)
+        if not ok_w:
+            return {"ok": False, "slot_id": slot_id, "skipped": True, "error": w_err}
+
+        res = self._execute_slot_order(slot, test_qty, mult=1.0, is_compensation=False)
+        if res and res.get("ok"):
+            oid = str(res["order_id"])
+            self._set_meta(f"booster_canary_state_{slot_id}", "RUNNING")
+            self._set_meta(f"booster_canary_order_{slot_id}", oid)
+            res["canary"] = True
+            self._notify(
+                f"🧪 WhaleSmm #{slot.service_id} CANARY SINOV BOSHLANDI:\n"
+                f"• Order #{oid} | {test_qty} ta (~${est_cost:.2f}) | 1:1 link: {res.get('link_name', '')}\n"
+                f"• Sifat va Remains tasdiqlangach WARM_ELASTIC_BOOSTER avtomatik ochiladi."
+            )
+        return res
 
     def _has_active_order(self, panel_key: str, service_id: int) -> bool:
         with self._lock, self._connect() as conn:
@@ -1081,10 +1287,17 @@ class Big5AutopilotEngine:
                 if self.panel_tracker and hasattr(self.panel_tracker, "clients") and pkey in self.panel_tracker.clients:
                     self.panel_tracker.clients[pkey].last_balance_usd = bal
                 if prev_bal is not None and prev_bal < slot.min_order_cost and bal >= slot.min_order_cost:
-                    self._notify(f"💰 {slot.display_name} balansi to'ldirildi (${bal:.2f}) — 5 talik teng maromga avtomatik qaytdi!")
+                    self._notify(f"💰 {slot.display_name} balansi to'ldirildi (${bal:.2f}) — teng maromga avtomatik qaytdi!")
                 elif send_alerts and bal < 5.0 and (now_ts - self.last_balance_alert_ts.get(pkey, 0.0)) > 6 * 3600:
                     self.last_balance_alert_ts[pkey] = now_ts
-                    self._notify(f"⚠️ BIG_5 BALANS <$5.00: {slot.display_name} #{slot.service_id} — ${bal:.2f} qoldi. Uzluksiz oqim uchun to'ldiring.")
+                    if self._is_shared_wallet_panel(pkey):
+                        shared_ids = ", ".join(f"#{s.service_id}" for s in self.slots.values() if s.panel_key == pkey)
+                        self._notify(
+                            f"⚠️ WHALESMM UMUMIY BALANS <$5.00: {slot.display_name} ({shared_ids}) — ${bal:.2f} qoldi. "
+                            f"Ikkala ID ham xavfsiz cheklandi (`Not enough funds` oldini olish uchun)."
+                        )
+                    else:
+                        self._notify(f"⚠️ BIG_5 BALANS <$5.00: {slot.display_name} #{slot.service_id} — ${bal:.2f} qoldi. Uzluksiz oqim uchun to'ldiring.")
         self.last_balance_refresh_ts = now_ts
         return dict(self.panel_balances)
 
@@ -1102,17 +1315,25 @@ class Big5AutopilotEngine:
         return q_rem + d2x
 
     def format_live_big5_panels_block(self, refresh: bool = True) -> str:
-        """BARCHA 5 ta BIG_5 panel (jumladan 7Panel #21069) uchun JONLI API balans + 24h statistika bloki."""
+        """
+        BARCHA BIG_5 panellar + WhaleSmm #2399 WARM_ELASTIC_BOOSTER uchun JONLI API balans + 24h statistika bloki.
+        Umumiy hamyonli panellar (WhaleSmm #2339 + #2399) balansi jami yig'indida FAQAT BIR MARTA qo'shiladi!
+        """
         if refresh:
             self.refresh_big5_balances_if_due(force=True, send_alerts=False)
         lines: List[str] = []
         total_bal = 0.0
+        seen_bal_panels = set()
         cutoff = time.time() - 24 * 3600
         with self._lock, self._connect() as conn:
+            st_map = {r["slot_id"]: str(r["status"]) for r in conn.execute("SELECT slot_id, status FROM big5_service_state").fetchall()}
             for slot in self.slots.values():
                 bal = self.panel_balances.get(slot.panel_key)
-                if bal is not None:
-                    total_bal += bal
+                is_first_for_panel = slot.panel_key not in seen_bal_panels
+                if is_first_for_panel:
+                    seen_bal_panels.add(slot.panel_key)
+                    if bal is not None:
+                        total_bal += bal
                 bal_s = f"${bal:.2f}" if bal is not None else "N/A"
                 agg = conn.execute(
                     """
@@ -1128,28 +1349,47 @@ class Big5AutopilotEngine:
                 j_tot = int(agg["j_tot"] or 0)
                 prem_pct = (int(agg["j_prem"] or 0) / float(j_tot) * 100.0) if j_tot > 0 else 0.0
                 eff_1k = (float(agg["ch_tot"] or 0.0) / (j_tot / 1000.0)) if j_tot > 0 else slot.rate_per_1k
-                st_icon = "🟢" if (bal is not None and bal >= slot.min_order_cost) else "🟡"
-                lines.append(
-                    f"• {st_icon} {slot.display_name} #{slot.service_id}: balans {bal_s} | 24h zakaz {ord_q:,} | real {j_tot:,} (Prem {prem_pct:.1f}%) | real 1K ${eff_1k:.3f}"
-                )
-        return f"💰 BIG_5 PANELLAR (5/5 — JONLI BALANS | Jami: ${total_bal:.2f}):\n" + "\n".join(lines)
+                db_st = st_map.get(slot.slot_id, "ACTIVE")
+                ok_w, _ = self._wallet_allows_order(slot)
+
+                if slot.is_elastic_booster:
+                    bm_info = self.get_elastic_booster_mode(slot.slot_id)
+                    mode_lbl = bm_info["mode"]
+                    st_icon = "⚡" if mode_lbl == "ELASTIC_BOOST" else ("🧪" if mode_lbl == "CANARY_TEST" else ("🟢" if mode_lbl == "WARM_LOW" else "🟡"))
+                    wallet_note = "umumiy WhaleSmm hamyoni" if not is_first_for_panel else f"balans {bal_s}"
+                    lines.append(
+                        f"• {st_icon} {slot.display_name} #{slot.service_id} [{mode_lbl} | {wallet_note}]: "
+                        f"24h zakaz {ord_q:,}/{bm_info['daily_cap']:,} | real {j_tot:,} (Prem {prem_pct:.1f}%) | real 1K ${eff_1k:.3f}"
+                    )
+                else:
+                    st_icon = "🟢" if (db_st == "ACTIVE" and ok_w) else "🟡"
+                    shared_tag = " (umumiy hamyon)" if self._is_shared_wallet_panel(slot.panel_key) and is_first_for_panel else ""
+                    st_suffix = f" [{db_st}]" if db_st != "ACTIVE" else ""
+                    lines.append(
+                        f"• {st_icon} {slot.display_name} #{slot.service_id}{st_suffix}: balans {bal_s}{shared_tag} | 24h zakaz {ord_q:,} | real {j_tot:,} (Prem {prem_pct:.1f}%) | real 1K ${eff_1k:.3f}"
+                    )
+        return f"💰 BIG_5 PANELLAR (5/5 + #2399 Booster — JONLI BALANS | Jami: ${total_bal:.2f}):\n" + "\n".join(lines)
 
     def select_next_big5_slot(self) -> Optional[Tuple[Big5ServiceSlot, int, float]]:
         """
-        STRICT_BALANCED_5_PANEL (Teng navbat + Parallel + Narx tormozisiz):
-        - blended_price tormozi YO'Q: SmmMain ($2.99), WhaleSmm ($3.39), 7Panel ($4.50) hech qachon narx sabab bloklanmaydi!
-        - Balansi >= min_order_cost va aktiv zakazi yo'q BARCHA 5 ta panel faqat last_order_ts ASC (eng uzoq kutgani birinchi) bo'yicha teng navbat bilan uradi.
-        - Zakaz porsiyasi hammasida tekis: 500-1,000 (7Panel #21069 da 1,000), barqaror ketgach 1,000-2,000 gacha.
+        STRICT_BALANCED_5_PANEL + WARM_ELASTIC_BOOSTER:
+        - Asosiy 5 ta panel: blended_price tormozi YO'Q, last_order_ts ASC bo'yicha teng navbat bilan uradi.
+        - WhaleSmm #2399 (WARM_ELASTIC_BOOSTER):
+          * CANARY_TEST tugamaguncha asosiy navbatdan zakaz olmaydi (dastlabki 500 talik sinov alohida ketadi).
+          * WARM_LOW: 50-150 porsiya (~5-10% ulush).
+          * ELASTIC_BOOST: 500-1,000 porsiya (kunlik 20K/Day limit va WhaleSmm <$5.00 Wallet Guard ichida).
         """
         fo = self.get_failover_status()
         healthy_ids = fo["healthy_slots"]
         if not healthy_ids:
             return None
 
+        total_24h_qty, _ = self._recent_ordered_qty(24.0)
         with self._lock, self._connect() as conn:
             st_map = {r["slot_id"]: dict(r) for r in conn.execute("SELECT * FROM big5_service_state").fetchall()}
 
         candidates: List[Tuple[float, Big5ServiceSlot, int]] = []
+        now_ts = time.time()
         for sid in healthy_ids:
             slot = self.slots[sid]
             if self._has_active_order(slot.panel_key, slot.service_id):
@@ -1157,7 +1397,42 @@ class Big5AutopilotEngine:
 
             bal = self.panel_balances.get(slot.panel_key, 0.0)
             st_row = st_map.get(sid, {})
-            # Tekis porsiya: 500-1000 (7Panel #21069 da 1000), barqaror ketgach 2000 gacha
+            last_ts = float(st_row.get("last_order_ts") or 0.0)
+
+            if slot.is_elastic_booster:
+                bm = self.get_elastic_booster_mode(sid)
+                mode = bm["mode"]
+                if mode not in ("WARM_LOW", "ELASTIC_BOOST"):
+                    continue
+                rem_daily = max(0, bm["daily_cap"] - bm["daily_ordered"])
+                if rem_daily < slot.min_qty:
+                    continue
+                if mode == "WARM_LOW":
+                    # ~5-10% ulush chegarasi (yoki kamida 45 daqiqa kutish)
+                    share_ok = (total_24h_qty >= 500 and (bm["daily_ordered"] / float(max(1, total_24h_qty))) <= 0.09)
+                    cooldown_ok = (last_ts <= 0.0) or ((now_ts - last_ts) >= 2700.0)
+                    if not (share_ok or cooldown_ok):
+                        continue
+                    target_qty = min(150, max(50, slot.min_qty, 100), rem_daily)
+                else:
+                    # ELASTIC_BOOST: 500-1,000 porsiya, 20K/Day ichida
+                    base_boost = max(500, min(int(st_row.get("current_chunk_qty") or 500), 1000))
+                    target_qty = min(1000, max(500, base_boost), rem_daily)
+
+                max_by_bal = int((bal / max(0.01, slot.rate_per_1k)) * 1000 * 0.96)
+                qty = min(target_qty, max_by_bal, slot.max_qty)
+                if qty < slot.min_qty:
+                    continue
+                est_c = round((qty / 1000.0) * slot.rate_per_1k, 4)
+                ok_w, _ = self._wallet_allows_order(slot, est_cost=est_c)
+                if not ok_w:
+                    continue
+                # WARM_LOW da asosiy arzon panellarga ustunlik berish (faqat navbati yetganda kiradi)
+                sort_ts = last_ts + (600.0 if mode == "WARM_LOW" else 0.0)
+                candidates.append((sort_ts, slot, qty))
+                continue
+
+            # Asosiy 5 ta BIG_5 panel: tekis porsiya 500-1000 (7Panel #21069 da 1000), barqaror ketgach 2000 gacha
             default_chunk = 1000 if slot.is_high_base else max(500, slot.min_qty)
             base_chunk = max(default_chunk, min(int(st_row.get("current_chunk_qty") or default_chunk), 2000))
             scaled_qty = int(round(base_chunk * fo["effective_multiplier"] * self.pacing_throttle_mult))
@@ -1166,9 +1441,12 @@ class Big5AutopilotEngine:
             qty = min(scaled_qty, max_by_bal)
             if qty < slot.min_qty:
                 continue
+            est_c = round((qty / 1000.0) * slot.rate_per_1k, 4)
+            ok_w, _ = self._wallet_allows_order(slot, est_cost=est_c)
+            if not ok_w:
+                continue
 
             # QAT'IY TENG NAVBAT: faqat oxirgi zakaz vaqti (last_order_ts ASC) — narx bo'yicha ustunlik YO'Q!
-            last_ts = float(st_row.get("last_order_ts") or 0.0)
             candidates.append((last_ts, slot, qty))
 
         if not candidates:
@@ -1196,6 +1474,12 @@ class Big5AutopilotEngine:
         if not ok_l:
             self._notify(f"🚨 {err_l}")
             return {"ok": False, "panel": slot.display_name, "service_id": slot.service_id, "error": err_l}
+
+        est_pre = round((qty / 1000.0) * slot.rate_per_1k, 4)
+        if not self.dry_run and slot.panel_key in self.panel_balances:
+            ok_w, w_err = self._wallet_allows_order(slot, est_cost=est_pre)
+            if not ok_w:
+                return {"ok": False, "panel": slot.display_name, "service_id": slot.service_id, "error": w_err}
 
         res = slot.client.add_order(inv_url, qty, dry_run=self.dry_run)
         oid_raw = str(res.get("order") or "").strip() if isinstance(res, dict) else ""
@@ -1351,6 +1635,38 @@ class Big5AutopilotEngine:
             st_low = str(r["status"] or "").lower()
             age_h = (now_ts - float(r["created_at"])) / 3600.0
 
+            # 0) Elastic Booster CANARY sinovini baholash (masalan WhaleSmm #2399 500 talik sinov)
+            if slot.is_elastic_booster:
+                c_state = self._get_meta(f"booster_canary_state_{sid_key}", "PENDING")
+                c_oid = self._get_meta(f"booster_canary_order_{sid_key}", "")
+                if c_state == "RUNNING" and c_oid == oid:
+                    prem_r = (joins_p / float(joins)) if joins > 0 else 0.0
+                    if st_low in ("canceled", "cancelled", "refunded"):
+                        self._set_meta(f"booster_canary_state_{sid_key}", "FAILED")
+                        self._set_slot_status(sid_key, "PAUSED_STUCK", f"CANARY Canceled/Refunded (Order #{oid})")
+                        msg = f"🚨 CANARY BEKOR QILINDI ({slot.display_name} #{slot.service_id} | Order #{oid}): status={st_low} -> Circuit Breaker PAUZA"
+                        events.append(msg)
+                        self._notify(msg)
+                        continue
+                    # Ijobiy tasdiq: Remains <= 25% & real joins >= 75% & Prem >= 85% (yoki jonli jarayonda >=70% kirish & Prem >= 88%)
+                    canary_done_ok = (
+                        ("completed" in st_low or "partial" in st_low)
+                        and remains <= int(qty * 0.25)
+                        and joins >= int(qty * 0.75)
+                        and prem_r >= 0.85
+                    )
+                    canary_live_ok = (joins >= int(qty * 0.70) and prem_r >= 0.88)
+                    if canary_done_ok or canary_live_ok:
+                        self._set_meta(f"booster_canary_state_{sid_key}", "PASSED")
+                        bm_after = self.get_elastic_booster_mode(sid_key)
+                        msg = (
+                            f"✅ CANARY TASDIQLANDI ({slot.display_name} #{slot.service_id} | Order #{oid}):\n"
+                            f"• Real kirish: {joins:,}/{qty:,} | Prem: {prem_r*100:.1f}% | Remains: {remains:,}\n"
+                            f"• Avtomatik rejim ochildi: {bm_after['mode']} ({', '.join(bm_after['reasons'])})"
+                        )
+                        events.append(msg)
+                        self._notify(msg)
+
             # 1) 30D Refill: >5% drop bo'lsa avval tekin action=refill yuborish
             if slot.supports_refill and joins >= 20 and (left_tot / float(joins)) > 0.05:
                 with self._lock, self._connect() as conn:
@@ -1369,6 +1685,8 @@ class Big5AutopilotEngine:
 
             # 2) Past Premium sifati (<85%)
             if joins >= 50 and (joins_p / float(joins)) < 0.85:
+                if slot.is_elastic_booster and self._get_meta(f"booster_canary_order_{sid_key}", "") == oid:
+                    self._set_meta(f"booster_canary_state_{sid_key}", "FAILED")
                 self._set_slot_status(sid_key, "QUARANTINED", f"Past Premium: {joins_p}/{joins} ({100*joins_p/joins:.1f}% < 85%)")
                 msg = f"🚨 QUARANTINED (Past Premium): {slot.display_name} #{slot.service_id} | Order #{oid}: {100*joins_p/joins:.1f}% < 85%"
                 events.append(msg)
@@ -1379,6 +1697,8 @@ class Big5AutopilotEngine:
             if st_low in ("pending", "processing", "in progress"):
                 delivered_ratio = max(0.0, (qty - remains) / float(qty))
                 if (age_h >= 4.0 and joins == 0 and remains >= qty) or (age_h >= 8.0 and delivered_ratio < 0.30):
+                    if slot.is_elastic_booster and self._get_meta(f"booster_canary_order_{sid_key}", "") == oid:
+                        self._set_meta(f"booster_canary_state_{sid_key}", "FAILED")
                     self._set_slot_status(sid_key, "PAUSED_STUCK", f"STUCK {age_h:.1f}h (joins={joins}, remains={remains})")
                     msg = (
                         f"⏳ STUCK_TIMEOUT ({slot.display_name} #{slot.service_id}): Order #{oid} ({age_h:.1f} soat)\n"
@@ -1400,6 +1720,8 @@ class Big5AutopilotEngine:
                 with self._lock, self._connect() as conn:
                     st_row = dict(conn.execute("SELECT * FROM big5_service_state WHERE slot_id = ?", (sid_key,)).fetchone())
                     if ratio < 0.70:
+                        if slot.is_elastic_booster and self._get_meta(f"booster_canary_order_{sid_key}", "") == oid:
+                            self._set_meta(f"booster_canary_state_{sid_key}", "FAILED")
                         conn.execute("UPDATE big5_service_state SET status='QUARANTINED', quarantine_reason=?, current_chunk_qty=?, consecutive_good=0 WHERE slot_id=?",
                                      (f"FAKE_COMPLETE {ratio*100:.1f}% (<70%) Order #{oid}", slot.min_qty, sid_key))
                         proof = self.panel_tracker.format_proof_command(oid)

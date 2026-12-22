@@ -127,10 +127,12 @@ class TestBig5Autopilot(unittest.TestCase):
         clean_slots = build_big5_slots()
         self.assertEqual(
             set(clean_slots.keys()),
-            {"spiderpanel:167", "smmttop:4443", "whalesmm:2339", "smmmain:1091", "sevenpanel:21069"},
+            {"spiderpanel:167", "smmttop:4443", "whalesmm:2339", "whalesmm:2399", "smmmain:1091", "sevenpanel:21069"},
         )
         self.assertNotIn("smmttop:4424", clean_slots)
         self.assertNotIn("spiderpanel:117", clean_slots)
+        self.assertTrue(clean_slots["whalesmm:2399"].is_elastic_booster)
+        self.assertEqual(clean_slots["whalesmm:2399"].daily_qty_cap, 20_000)
 
         calls = []
         def fake_post(url, payload, timeout):
@@ -213,6 +215,67 @@ class TestBig5Autopilot(unittest.TestCase):
             st_txt = eng.format_status_block(live_members=106_000)
             self.assertIn("365D TRACKER", st_txt)
             self.assertIn("420 / 200,000", st_txt)
+
+    def test_whalesmm_2399_warm_elastic_booster_wallet_guard_and_canary(self) -> None:
+        calls = []
+
+        def fake_post(url, payload, timeout):
+            calls.append((url, payload))
+            if payload.get("action") == "balance":
+                return {"balance": "19.83", "currency": "USD"}
+            return {"order": f"WS_{len(calls)}"}
+
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "t_ws.db"
+            tg = _FakeTg()
+            tracker = OrderAttributionTracker(db, tg, clients={})
+            slots = {
+                "spiderpanel:167": Big5ServiceSlot("spiderpanel:167", "spiderpanel", "SpiderPanel", "SP", 167, "https://sp", "k1", True, fallback_rate=2.70, fallback_min=500, post_fn=fake_post),
+                "whalesmm:2339": Big5ServiceSlot("whalesmm:2339", "whalesmm", "WhaleSmm", "WS", 2339, "https://ws", "k2", True, fallback_rate=3.39, fallback_min=500, immutable_link_on_processing=True, post_fn=fake_post),
+                "whalesmm:2399": Big5ServiceSlot("whalesmm:2399", "whalesmm", "WhaleSmm", "WS", 2399, "https://ws", "k2", True, fallback_rate=3.55, fallback_min=50, fallback_max=100_000, immutable_link_on_processing=True, is_elastic_booster=True, daily_qty_cap=20_000, post_fn=fake_post),
+                "sevenpanel:21069": Big5ServiceSlot("sevenpanel:21069", "sevenpanel", "7Panel", "7P", 21069, "https://7p", "k3", True, max_rate_per_1k=4.60, fallback_rate=4.50, fallback_min=1000, is_high_base=True, post_fn=fake_post),
+            }
+            eng = Big5AutopilotEngine(db, tg, tracker, slots=slots, post_fn=fake_post)
+            eng.dry_run = False
+            eng.panel_balances = {"spiderpanel": 20.0, "whalesmm": 19.83, "sevenpanel": 25.49}
+
+            # 1) /holat balance block must NOT double-count WhaleSmm ($20 + $19.83 + $25.49 = $65.32)
+            holat_blk = eng.format_live_big5_panels_block(refresh=False)
+            self.assertIn("Jami: $65.32", holat_blk)
+            self.assertIn("WhaleSmm #2399 [CANARY_TEST | umumiy WhaleSmm hamyoni]", holat_blk)
+
+            # 2) First 500-member CANARY order on #2399 gets its own 1:1 private link
+            c_res = eng.dispatch_elastic_booster_canary_if_needed("whalesmm:2399", qty=500)
+            self.assertIsNotNone(c_res)
+            self.assertTrue(c_res["ok"] and c_res["canary"])
+            self.assertEqual(c_res["qty"], 500)
+            self.assertTrue(c_res["invite_link"].startswith("https://t.me/+"))
+            c_oid = c_res["order_id"]
+            self.assertEqual(eng.get_elastic_booster_mode("whalesmm:2399")["mode"], "CANARY_TEST")
+
+            # 3) Simulate canary passing (480/500 joined, 100% Premium) -> unlocks ELASTIC_BOOST when 7Panel is PAUSED_STUCK
+            eng._set_slot_status("sevenpanel:21069", "PAUSED_STUCK", "STUCK 4.1h")
+            with eng._connect() as conn:
+                conn.execute(
+                    "UPDATE panel_orders SET status='Completed', remains=0, joins_total=480, joins_premium=480, completed_at=? WHERE order_id=?",
+                    (time.time() - 3000, c_oid),
+                )
+            eng.run_circuit_breaker_scaling_and_refill()
+            bm_boost = eng.get_elastic_booster_mode("whalesmm:2399")
+            self.assertEqual(bm_boost["mode"], "ELASTIC_BOOST")
+
+            # 4) Once 7Panel recovers + hourly pace >= 50% + no comp queue -> auto-reverts to WARM_LOW (50-150 qty)
+            eng._set_slot_status("sevenpanel:21069", "ACTIVE", "")
+            tracker.record_external_panel_order("spiderpanel", 167, "PACE_1", "https://t.me/+Pace1", "SP167_PACE_1", 2500, 2.70, 6.75)
+            bm_warm = eng.get_elastic_booster_mode("whalesmm:2399")
+            self.assertEqual(bm_warm["mode"], "WARM_LOW")
+            self.assertEqual(bm_warm["target_qty_range"], (50, 150))
+
+            # 5) WhaleSmm Wallet Guard (<$5.00) safely restricts BOTH #2339 and #2399
+            eng.panel_balances["whalesmm"] = 4.20
+            self.assertFalse(eng._wallet_allows_order(slots["whalesmm:2339"])[0])
+            self.assertFalse(eng._wallet_allows_order(slots["whalesmm:2399"])[0])
+            self.assertEqual(eng.get_elastic_booster_mode("whalesmm:2399")["mode"], "LOW_BAL")
 
 
 if __name__ == "__main__":

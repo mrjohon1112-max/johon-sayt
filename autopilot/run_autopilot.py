@@ -324,6 +324,7 @@ def main() -> None:
             synced_31 = bot.big5.sync_legacy_db_api_mismatches_once()
             big5_sync = bot.big5.sync_all_big5_live()
             legacy_res = bot.big5.scan_and_drain_legacy_panels(execute_orders=True)
+            canary_2399 = bot.big5.dispatch_elastic_booster_canary_if_needed("whalesmm:2399", qty=500)
             comp_order = bot.big5.dispatch_2x_compensation_if_ready()
             first_big5_order = comp_order or bot.big5.dispatch_big5_drip_tick(is_compensation=False)
 
@@ -339,6 +340,8 @@ def main() -> None:
                 "tracker_365d": bot.big5.compute_365d_tracker(),
                 "unified_comp_pending": bot.big5.get_unified_comp_queue_pending(),
                 "legacy_views_drain_active": bot.big5.has_active_legacy_views_drain(),
+                "whalesmm_2399_canary": canary_2399,
+                "whalesmm_2399_mode": bot.big5.get_elastic_booster_mode("whalesmm:2399"),
                 "first_big5_order": first_big5_order,
                 "failover_status": bot.big5.get_failover_status(),
             }, ensure_ascii=False)
