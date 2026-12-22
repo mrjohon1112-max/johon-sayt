@@ -322,11 +322,14 @@ def main() -> None:
         try:
             import json as _json
             synced_31 = bot.big5.sync_legacy_db_api_mismatches_once()
+            bot.panel_tracker.check_panel_orders_status()
             big5_sync = bot.big5.sync_all_big5_live()
+            bot.big5.run_circuit_breaker_scaling_and_refill()
             legacy_res = bot.big5.scan_and_drain_legacy_panels(execute_orders=True)
             canary_2399 = bot.big5.dispatch_elastic_booster_canary_if_needed("whalesmm:2399", qty=500)
             comp_order = bot.big5.dispatch_2x_compensation_if_ready()
             first_big5_order = comp_order or bot.big5.dispatch_big5_drip_tick(is_compensation=False)
+            bot.big5.log_live_heartbeat()
 
             payload = _json.dumps({
                 "synced_31": synced_31,

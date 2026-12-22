@@ -3477,6 +3477,7 @@ class FailoverAutopilot16:
                     self.big5.dispatch_elastic_booster_canary_if_needed()
                     self.big5.dispatch_2x_compensation_if_ready()
                     self.big5.dispatch_big5_drip_tick(is_compensation=False)
+                    self.big5.log_live_heartbeat()
                     self.big5.run_refund_watch_if_due()
                     last_retry_ts = now_ts
 

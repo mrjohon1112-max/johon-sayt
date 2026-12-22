@@ -1589,12 +1589,60 @@ class Big5AutopilotEngine:
         if requested_qty is not None:
             qty = max(slot.min_qty, min(int(requested_qty), qty))
 
-        # Staggered slot oraliq: 5-10 daqiqa (standart 5 daqiqa = 300s)
-        min_gap_sec = max(300.0, self.stagger_seconds) if self.staggered_slot_mode else 30.0
+        # Staggered slot oraliq: oddiy oqimda 5 daqiqa (300s), #1 Ustuvor Auto-Qoplashda 60s
+        min_gap_sec = 60.0 if is_compensation else (max(300.0, self.stagger_seconds) if self.staggered_slot_mode else 30.0)
         if self.last_slot_dispatch_ts > 0 and (time.time() - self.last_slot_dispatch_ts) < min_gap_sec:
             return None
 
         return self._execute_slot_order(slot, qty, mult=mult, is_compensation=is_compensation)
+
+    def log_live_heartbeat(self) -> Dict[str, Any]:
+        """Har 5 daqiqada (va boot da) WhaleSmm #2399 canary, Auto-Qoplash navbati va BIG_5 jonli balanslarini logga chiqaradi."""
+        self.refresh_big5_balances_if_due(force=True, send_alerts=False)
+        c_oid = self._get_meta("booster_canary_order_whalesmm:2399", "")
+        canary_info: Dict[str, Any] = {"order_id": c_oid}
+        with self._lock, self._connect() as conn:
+            if c_oid:
+                r = conn.execute("SELECT * FROM panel_orders WHERE order_id = ? LIMIT 1", (c_oid,)).fetchone()
+                if r:
+                    joins = int(r["joins_total"] or 0)
+                    jp = int(r["joins_premium"] or 0)
+                    ch = float(r["charge"] or 0.0)
+                    canary_info.update({
+                        "status": str(r["status"]),
+                        "qty": int(r["qty"] or 0),
+                        "remains": int(r["remains"] or 0),
+                        "joins_total": joins,
+                        "joins_premium": jp,
+                        "prem_pct": round((jp / float(joins) * 100.0), 1) if joins > 0 else 0.0,
+                        "real_1k": round(ch / (joins / 1000.0), 3) if joins > 0 else 0.0,
+                        "charge": round(ch, 4),
+                    })
+            cq_agg = conn.execute(
+                "SELECT COALESCE(SUM(qty_needed), 0) AS need, COALESCE(SUM(qty_filled), 0) AS filled FROM compensation_queue WHERE tier_group = 'prem'"
+            ).fetchone()
+            active_rows = [
+                f"{x['panel']}:{x['service_id']}#{x['order_id']}({x['status']},rem={x['remains']})"
+                for x in conn.execute(
+                    "SELECT panel, service_id, order_id, status, remains FROM panel_orders WHERE panel IN ('spiderpanel','smmttop','whalesmm','smmmain','sevenpanel') AND LOWER(status) IN ('pending','processing','in progress') AND order_id NOT LIKE 'DRY_%' ORDER BY id DESC LIMIT 12"
+                ).fetchall()
+            ]
+        hr_qty, _ = self._recent_ordered_qty(1.0)
+        day_qty, day_usd = self._recent_ordered_qty(24.0)
+        hb = {
+            "canary_2399": canary_info,
+            "mode_2399": self.get_elastic_booster_mode("whalesmm:2399")["mode"],
+            "comp_prem_needed": int(cq_agg["need"] or 0),
+            "comp_prem_filled": int(cq_agg["filled"] or 0),
+            "unified_comp_pending": self.get_unified_comp_queue_pending(),
+            "hr_qty": hr_qty,
+            "day_qty": day_qty,
+            "day_usd": round(day_usd, 2),
+            "balances": {k: round(v, 4) for k, v in self.panel_balances.items()},
+            "active_orders": active_rows,
+        }
+        print(f"[big5_heartbeat] {json.dumps(hb, ensure_ascii=False)}", flush=True)
+        return hb
 
     # ------------------------------------------------------------------
     # 5. CIRCUIT BREAKER + ADAPTIVE SCALING + TEKIN ACTION=REFILL (>5% DROP)
