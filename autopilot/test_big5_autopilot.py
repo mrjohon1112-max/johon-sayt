@@ -277,6 +277,114 @@ class TestBig5Autopilot(unittest.TestCase):
             self.assertFalse(eng._wallet_allows_order(slots["whalesmm:2399"])[0])
             self.assertEqual(eng.get_elastic_booster_mode("whalesmm:2399")["mode"], "LOW_BAL")
 
+    def test_four_audit_fixes_star_scanner_pre_renew_2x_lock_and_1config(self) -> None:
+        from failover_autopilot import FailoverAutopilot16
+        from invite_link_manager import panel_short_code
+        from big5_autopilot import build_big5_slots
+
+        class _ScanTg(_FakeTg):
+            def __init__(self) -> None:
+                super().__init__()
+                self.group_id = "-100999"
+                self.calls = []
+                self.fail_uid = None
+
+            def get_chat_member(self, user_id: int):
+                self.calls.append(user_id)
+                if self.fail_uid == user_id:
+                    return {"ok": False, "error_code": 429, "parameters": {"retry_after": 12}}
+                # user 101 lost star, user 102 is pre_renewed and lost star, user 103 ok
+                if user_id in (101, 102):
+                    return {"ok": True, "result": {"status": "member", "user": {"id": user_id, "is_premium": False}}}
+                return {"ok": True, "result": {"status": "member", "user": {"id": user_id, "is_premium": True}}}
+
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "audit4.db"
+            farms_json = Path(td) / "farms.json"
+            farms_json.write_text("[]", encoding="utf-8")
+            tg = _ScanTg()
+            # Pre-create user_joins & member_leaves so _init_db migrates pre_renewed columns
+            import sqlite3
+            with sqlite3.connect(db) as c:
+                c.executescript(
+                    """
+                    CREATE TABLE user_joins (
+                        user_id INTEGER PRIMARY KEY,
+                        joined_ts REAL NOT NULL,
+                        is_premium INTEGER NOT NULL DEFAULT 1,
+                        status TEXT NOT NULL DEFAULT 'member',
+                        left_ts REAL NOT NULL DEFAULT 0.0
+                    );
+                    CREATE TABLE member_leaves (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        user_id INTEGER NOT NULL,
+                        is_premium INTEGER NOT NULL DEFAULT 1,
+                        left_ts REAL NOT NULL
+                    );
+                    """
+                )
+            bot = FailoverAutopilot16(db, farms_json, "https://t.me/+Main", tg=tg)
+            bot._star_scan_delay_sec = 0.0
+            now_ts = time.time()
+            d28 = now_ts - 28 * 86400
+            with bot._connect() as c:
+                # 3 users in 27-30d window
+                c.execute("INSERT INTO user_joins (user_id, joined_ts, is_premium, status) VALUES (101, ?, 1, 'member')", (d28,))
+                c.execute("INSERT INTO user_joins (user_id, joined_ts, is_premium, status) VALUES (102, ?, 1, 'member')", (d28 + 10,))
+                c.execute("INSERT INTO user_joins (user_id, joined_ts, is_premium, status) VALUES (103, ?, 1, 'member')", (d28 + 20,))
+
+            # 1) Mark user 102 as pre_renewed=1 via Order PR_1
+            with bot._connect() as c:
+                c.execute("UPDATE user_joins SET pre_renewed = 1, pre_renew_order_id = 'PR_1', pre_renewed_at = ? WHERE user_id = 102", (now_ts,))
+            # expiring_72h must exclude pre_renewed=1 (2 left: 101, 103)
+            self.assertEqual(bot.drip_engine.get_exact_ripen_stats()["expiring_72h"], 2)
+
+            # 2) Star scanner: user 101 queued at 2x GROWTH (+2), user 102 skipped (pre_renewed=1), no `reason` column error!
+            self.assertEqual(bot.get_comp_multiplier_mode(live_prem=150_000)["label"], "2× GROWTH")
+            self.assertEqual(bot.get_comp_multiplier_mode(live_prem=900_000)["label"], "1× HOLD")
+            sc = bot.scan_premium_star_loss_batch(max_checks=10, dry_run=False)
+            self.assertEqual(sc["star_lost"], 2)
+            self.assertEqual(sc["skipped_pre_renewed"], 1)
+            self.assertEqual(sc["queued"], 2)  # 1 unrenewed * 2x GROWTH
+
+            # 3) Edge-case rollback: Order PR_1 Canceled -> clears pre_renewed=0 on user 102 and re-enqueues +1!
+            bot.panel_tracker.record_external_panel_order("spiderpanel", 167, "PR_1", "https://t.me/+Pr1", "SP167_PR1", 500, 2.70, 1.35)
+            with bot._connect() as c:
+                c.execute("UPDATE panel_orders SET status = 'Canceled' WHERE order_id = 'PR_1'")
+            rb_ev = bot.big5.reconcile_failed_pre_renew_orders()
+            self.assertTrue(any("ROLLBACK" in e for e in rb_ev))
+            with bot._connect() as c:
+                pr_val = c.execute("SELECT pre_renewed FROM user_joins WHERE user_id = 102").fetchone()["pre_renewed"]
+            self.assertEqual(pr_val, 0)
+
+            # 4) FloodWait backoff preserves unchecked users
+            tg.fail_uid = 103
+            with bot._connect() as c:
+                c.execute("UPDATE user_joins SET last_star_check_ts = 0.0 WHERE user_id = 103")
+            sc_fw = bot.scan_premium_star_loss_batch(max_checks=10, dry_run=False)
+            self.assertTrue(sc_fw["flood_wait"])
+            self.assertGreater(bot._star_scan_cooldown_until, time.time())
+
+            # 5) 1-config extra 600K panel via BIG5_EXTRA_SLOTS_JSON
+            import json as _json
+            import os as _os
+            old_env = _os.environ.get("BIG5_EXTRA_SLOTS_JSON")
+            try:
+                _os.environ["BIG5_EXTRA_SLOTS_JSON"] = _json.dumps([
+                    {"panel_key": "megabaza600k", "display_name": "MegaBaza600K", "short_code": "MB", "api_url": "https://mega.test/api/v2", "api_key": "k_mega", "service_id": 7777, "rate": 2.85, "min": 500, "max": 600000}
+                ])
+                ext_slots = build_big5_slots()
+                self.assertIn("megabaza600k:7777", ext_slots)
+                self.assertEqual(panel_short_code("MegaBaza600K"), "MB")
+                eng2 = Big5AutopilotEngine(db, tg, bot.panel_tracker, slots=ext_slots)
+                self.assertIn("megabaza600k", eng2._active_panel_keys())
+                self.assertIn("megabaza600k", bot.panel_tracker.clients)
+            finally:
+                if old_env is None:
+                    _os.environ.pop("BIG5_EXTRA_SLOTS_JSON", None)
+                else:
+                    _os.environ["BIG5_EXTRA_SLOTS_JSON"] = old_env
+
 
 if __name__ == "__main__":
     unittest.main()

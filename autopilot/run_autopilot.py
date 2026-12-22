@@ -330,6 +330,7 @@ def main() -> None:
             comp_order = bot.big5.dispatch_2x_compensation_if_ready()
             first_big5_order = comp_order or bot.big5.dispatch_big5_drip_tick(is_compensation=False)
             bot.big5.log_live_heartbeat()
+            star_scan_1 = bot.scan_premium_star_loss_batch(dry_run=False)
 
             payload = _json.dumps({
                 "synced_31": synced_31,
@@ -342,6 +343,8 @@ def main() -> None:
                 "legacy_drain": legacy_res,
                 "tracker_365d": bot.big5.compute_365d_tracker(),
                 "unified_comp_pending": bot.big5.get_unified_comp_queue_pending(),
+                "comp_mode": bot.get_comp_multiplier_mode(),
+                "star_scan_first": star_scan_1,
                 "legacy_views_drain_active": bot.big5.has_active_legacy_views_drain(),
                 "whalesmm_2399_canary": canary_2399,
                 "whalesmm_2399_mode": bot.big5.get_elastic_booster_mode("whalesmm:2399"),
@@ -355,6 +358,16 @@ def main() -> None:
         except Exception as be:
             print(f"[big5_boot] xato: {be}", flush=True)
     threading.Thread(target=_boot_big5_and_drain, daemon=True).start()
+
+    def _adaptive_star_loss_scanner() -> None:
+        time.sleep(90)
+        while True:
+            try:
+                bot.scan_premium_star_loss_batch(dry_run=False)
+            except Exception as se:
+                print(f"[star_loss_scan] thread xato: {se}", flush=True)
+            time.sleep(60)
+    threading.Thread(target=_adaptive_star_loss_scanner, daemon=True).start()
     # SmmDevil #744 ($0.427) KARANTIN / PAUZA — faqat SMMDEVIL_744_DRIP_ENABLED=true bo'lganda yoqiladi
     if os.environ.get("SMMDEVIL_744_DRIP_ENABLED", "false").strip().lower() in ("1", "true", "yes"):
         start_smmdevil_744_drip(db_path=db_path, target_link=target_link, tg=tg, chunk_qty=750)

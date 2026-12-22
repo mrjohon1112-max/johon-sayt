@@ -252,6 +252,9 @@ class FailoverAutopilot16:
         self.panel_tracker = OrderAttributionTracker(self.db_path, self.tg)
         self.big5 = Big5AutopilotEngine(self.db_path, self.tg, self.panel_tracker)
         self._star_scan_cooldown_until: float = 0.0
+        self._star_scan_delay_sec: float = 1.2
+        self._star_scan_batch_size: int = 50
+        self._star_scan_cycles: int = 0
         self._lock = DB_WRITE_LOCK
         self._init_db()
 
@@ -430,6 +433,12 @@ class FailoverAutopilot16:
                     conn.execute("ALTER TABLE user_joins ADD COLUMN star_lost_ts REAL NOT NULL DEFAULT 0.0")
                 if "last_star_check_ts" not in uj_cols:
                     conn.execute("ALTER TABLE user_joins ADD COLUMN last_star_check_ts REAL NOT NULL DEFAULT 0.0")
+                if "pre_renewed" not in uj_cols:
+                    conn.execute("ALTER TABLE user_joins ADD COLUMN pre_renewed INTEGER NOT NULL DEFAULT 0")
+                if "pre_renew_order_id" not in uj_cols:
+                    conn.execute("ALTER TABLE user_joins ADD COLUMN pre_renew_order_id TEXT NOT NULL DEFAULT ''")
+                if "pre_renewed_at" not in uj_cols:
+                    conn.execute("ALTER TABLE user_joins ADD COLUMN pre_renewed_at REAL NOT NULL DEFAULT 0.0")
 
     def sync_farm_registry(self, slots: List[Dict[str, Any]]) -> None:
         """farms_active.json dagi ASOSIY (PRIMARY), NITRO ZAXIRA va TEST_ONLY kanallarni autopilot.db ga saqlaydi."""
@@ -1952,12 +1961,13 @@ class FailoverAutopilot16:
                 qty = min(qty, rem_safe_members)
             drop_pool = "MAIN"
             if tg_name == "pre_renew_prem":
-                # 27-kun / 72h oldindan o'rin yopish (48h pishirib qo'yish konveyeri) -> TO'G'RIDAN-TO'G'RI BIG_5 ORQALI!
+                # 27-kun / 72h oldindan o'rin yopish (1.05x) -> TO'G'RIDAN-TO'G'RI BIG_5 ORQALI + pre_renewed=1 belgilash!
                 if hasattr(self, "big5") and self.big5 is not None and not dry_run:
                     b_res = self.big5.dispatch_big5_drip_tick(is_compensation=True, requested_qty=qty)
                     if b_res and b_res.get("ok"):
+                        marked = self.mark_users_pre_renewed(str(b_res["order_id"]), int(b_res["qty"]))
                         all_logs.append(
-                            f"♻️ [BIG_5 72h Pre-Renewal] {b_res['panel']} #{b_res['service_id']}: {b_res['qty']:,} ta -> #{b_res['order_id']} (${b_res['charge']:.3f})"
+                            f"♻️ [BIG_5 72h Pre-Renewal] {b_res['panel']} #{b_res['service_id']}: {b_res['qty']:,} ta -> #{b_res['order_id']} (${b_res['charge']:.3f} | pre_renewed={marked})"
                         )
                         spent += float(b_res.get("charge") or 0.0)
                         continue
@@ -2223,16 +2233,17 @@ class FailoverAutopilot16:
         big5_live_blk = self.big5.format_live_big5_panels_block(refresh=bool(check_balances))
         _, big5_day_usd = self.big5._recent_ordered_qty(24.0)
         unified_pending = self.big5.get_unified_comp_queue_pending()
+        comp_mode = self.get_comp_multiplier_mode(live_prem=live_prem_now)
         lr = self.panel_tracker.link_manager.get_rate_stats()
 
         return "\n".join([
             f"📊 JONLI AVTOPILOT HOLATI — 900K REAL PREMIUM ({now_tashkent()})",
             f"• Holat: {paused_txt} | Real (Net) 900K Premium ⭐: {live_prem_now:,} / {prem_goal_now:,} (qoldi: {net_900k_rem:,}) | Oddiy baza: alohida",
-            f"• Rejim: STRICT_BALANCED_5_PANEL (5 ta BIG_5 panel teng navbatda) | Private Link 1:1: {lr['hourly_created']}/{lr['hourly_limit']}/h, {lr['daily_created']}/{lr['daily_limit']}/kun",
+            f"• Rejim: STRICT_BALANCED_5_PANEL | Qoplash qulfi: {comp_mode['label']} (27-kun: 1.05×) | Private Link 1:1: {lr['hourly_created']}/{lr['hourly_limit']}/h, {lr['daily_created']}/{lr['daily_limit']}/kun",
             f"• TOP-1 Qulf: {rank1_line} | Qalqon: {shield_line}",
             f"• {self.get_global_search_timer_line()}",
             f"• 📉 Oxirgi soat chiqib ketdi: {leave_stats['left_total']:,} ta (Premium: {leave_stats['left_premium']:,} ta) | Yulduzi o'chgan (getChatMember): {real_v.get('star_lost_total', 0):,} ta",
-            f"• ♻️ #1 Ustuvor Auto-Qoplash (BIG_5 yagona navbat): -{comp_sum['minus_total']:,} -> +{comp_sum['plus_total']:,} (Premium: -{comp_sum['minus_prem']:,} / +{comp_sum['plus_prem']:,} | Navbatda: {unified_pending:,})",
+            f"• ♻️ #1 Ustuvor Auto-Qoplash [{comp_mode['label']}] (BIG_5 yagona navbat): -{comp_sum['minus_total']:,} -> +{comp_sum['plus_total']:,} (Premium: -{comp_sum['minus_prem']:,} / +{comp_sum['plus_prem']:,} | Navbatda: {unified_pending:,})",
             *high_drop_lines,
             f"• Kunlik BIG_5 byudjet: ${big5_day_usd:.2f} / ${self.big5.daily_budget_usd:.2f} | Raqib/Radar: {eff_raqib_mult:.2f}x ({eff_raqib_who})",
             "",
@@ -2516,39 +2527,120 @@ class FailoverAutopilot16:
             f"• Sarf: ${sp:.3f} | Sof tirik: {net_live_pool + disp:,} / {self.MINI_POOL_TARGET_TOTAL:,} | Kunlik xavfsiz qoldiq: {max(0, rem_safe - disp):,}",
         ])
 
-    # ── NET-GROWTH AUTO-COMPENSATION (minus -> + qoplash) ──
+    # ── NET-GROWTH AUTO-COMPENSATION (2x GROWTH -> 1x HOLD maqsad qulfi + pre_renewed=1 dublikat himoyasi) ──
+    def get_comp_multiplier_mode(self, live_prem: Optional[int] = None) -> Dict[str, Any]:
+        """
+        Real (Net) Premium < target (500K / 900K) bo'lganda 2x GROWTH,
+        maqsadga yetishi bilan avtomatik 1x HOLD ga tushadigan qulf.
+        (pre_renew_prem 27-kun doimo 1.05x da qoladi.)
+        """
+        if live_prem is None:
+            ripen = self.drip_engine.get_exact_ripen_stats()
+            live_prem = int(ripen["ripe_48h_plus"]) + int(ripen["ripening_in_progress"])
+        target = max(100_000, int(getattr(self.big5, "target_members", 900_000)))
+        if int(live_prem) < target:
+            return {"mult": 2, "label": "2× GROWTH", "live_prem": int(live_prem), "target": target}
+        return {"mult": 1, "label": "1× HOLD", "live_prem": int(live_prem), "target": target}
+
+    def mark_users_pre_renewed(self, order_id: str, qty: int) -> int:
+        """27-kunlik pre_renew_prem buyurtmasi yuborilganda mos a'zolarga pre_renewed=1 belgisini qo'yadi."""
+        if not order_id or int(qty) <= 0:
+            return 0
+        now_ts = time.time()
+        day27_cutoff = now_ts - 27 * 86400
+        day30_cutoff = now_ts - 30 * 86400
+        with self._lock, self._connect() as conn:
+            has_uj = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='user_joins'").fetchone()
+            if not has_uj:
+                return 0
+            cols = {c["name"] for c in conn.execute("PRAGMA table_info(user_joins)").fetchall()}
+            if "pre_renewed" not in cols:
+                return 0
+            rows = conn.execute(
+                """
+                SELECT user_id FROM user_joins
+                WHERE is_premium = 1
+                  AND LOWER(COALESCE(status, 'member')) != 'left'
+                  AND COALESCE(star_lost, 0) = 0
+                  AND COALESCE(pre_renewed, 0) = 0
+                  AND joined_ts <= ? AND joined_ts > ?
+                ORDER BY joined_ts ASC
+                LIMIT ?
+                """,
+                (day27_cutoff, day30_cutoff, int(qty)),
+            ).fetchall()
+            if not rows:
+                return 0
+            uids = [int(r["user_id"]) for r in rows]
+            ph = ",".join("?" for _ in uids)
+            conn.execute(
+                f"UPDATE user_joins SET pre_renewed = 1, pre_renew_order_id = ?, pre_renewed_at = ? WHERE user_id IN ({ph})",
+                (str(order_id), now_ts, *uids),
+            )
+            return len(uids)
+
     def enqueue_hourly_drop_compensation(self) -> Dict[str, int]:
         """
         Oxirgi tekshiruvdan beri chiqib ketgan a'zolarni (dropped_premium va dropped_base)
-        hisoblab, compensation_queue ga qo'shadi (takroran hisoblamasdan).
+        hisoblab, compensation_queue ga qo'shadi:
+        - pre_renewed=1 bo'lgan (27-kunda allaqachon o'rni yopilgan) a'zolar qayta qo'shilmaydi (dublikat himoyasi);
+        - Real (Net) Premium < target bo'lganda 2x GROWTH, target ga yetganda 1x HOLD.
         """
         now_ts = time.time()
         today = today_str()
         t_win = now_tashkent()
+        comp_mode = self.get_comp_multiplier_mode()
+        mult = int(comp_mode["mult"])
         dropped_prem = 0
         dropped_base = 0
+        skipped_pre_renewed = 0
         with self._lock, self._connect() as conn:
             has_ml = conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name='member_leaves'"
             ).fetchone()
+            has_uj = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='user_joins'"
+            ).fetchone()
+            has_pr_col = False
+            if has_uj:
+                uj_cols = {c["name"] for c in conn.execute("PRAGMA table_info(user_joins)").fetchall()}
+                has_pr_col = "pre_renewed" in uj_cols
             st_row = conn.execute("SELECT last_comp_check_ts FROM autopilot_state WHERE id = 1").fetchone()
             last_ts = float(st_row["last_comp_check_ts"]) if (st_row and st_row["last_comp_check_ts"]) else 0.0
             since_ts = last_ts if last_ts > 0 else (now_ts - 3600.0)
             if has_ml:
-                row = conn.execute(
-                    """
-                    SELECT COUNT(*) AS tot, COALESCE(SUM(is_premium), 0) AS prem
-                    FROM member_leaves WHERE left_ts > ? AND left_ts <= ?
-                    """,
-                    (since_ts, now_ts),
-                ).fetchone()
-                tot_left = int(row["tot"]) if row else 0
-                dropped_prem = int(row["prem"]) if row else 0
-                dropped_base = max(0, tot_left - dropped_prem)
+                if has_pr_col:
+                    row = conn.execute(
+                        """
+                        SELECT COUNT(*) AS tot,
+                               COALESCE(SUM(CASE WHEN ml.is_premium = 1 AND COALESCE(uj.pre_renewed, 0) = 0 THEN 1 ELSE 0 END), 0) AS prem_unrenewed,
+                               COALESCE(SUM(CASE WHEN ml.is_premium = 1 AND COALESCE(uj.pre_renewed, 0) = 1 THEN 1 ELSE 0 END), 0) AS prem_skipped,
+                               COALESCE(SUM(CASE WHEN ml.is_premium = 0 THEN 1 ELSE 0 END), 0) AS base_cnt
+                        FROM member_leaves ml
+                        LEFT JOIN user_joins uj ON uj.user_id = ml.user_id
+                        WHERE ml.left_ts > ? AND ml.left_ts <= ?
+                        """,
+                        (since_ts, now_ts),
+                    ).fetchone()
+                    dropped_prem = int(row["prem_unrenewed"]) if row else 0
+                    skipped_pre_renewed = int(row["prem_skipped"]) if row else 0
+                    dropped_base = int(row["base_cnt"]) if row else 0
+                else:
+                    row = conn.execute(
+                        """
+                        SELECT COUNT(*) AS tot, COALESCE(SUM(is_premium), 0) AS prem
+                        FROM member_leaves WHERE left_ts > ? AND left_ts <= ?
+                        """,
+                        (since_ts, now_ts),
+                    ).fetchone()
+                    tot_left = int(row["tot"]) if row else 0
+                    dropped_prem = int(row["prem"]) if row else 0
+                    dropped_base = max(0, tot_left - dropped_prem)
             if dropped_prem > 0:
+                qty_to_queue = dropped_prem * mult
                 conn.execute(
                     "INSERT INTO compensation_queue (date_str, tier_group, qty_needed, qty_filled, source_window, created_ts) VALUES (?, 'prem', ?, 0, ?, ?)",
-                    (today, dropped_prem, t_win, now_ts),
+                    (today, qty_to_queue, f"{t_win} [{comp_mode['label']}]", now_ts),
                 )
             if dropped_base > 0:
                 conn.execute(
@@ -2556,7 +2648,13 @@ class FailoverAutopilot16:
                     (today, dropped_base, t_win, now_ts),
                 )
             conn.execute("UPDATE autopilot_state SET last_comp_check_ts = ? WHERE id = 1", (now_ts,))
-        return {"dropped_premium": dropped_prem, "dropped_base": dropped_base}
+        return {
+            "dropped_premium": dropped_prem,
+            "queued_premium": dropped_prem * mult,
+            "skipped_pre_renewed": skipped_pre_renewed,
+            "dropped_base": dropped_base,
+            "mult": mult,
+        }
 
     def get_today_compensation_summary(self) -> Dict[str, int]:
         today = today_str()
@@ -3263,50 +3361,67 @@ class FailoverAutopilot16:
 
         return blocked_events
 
-    def scan_premium_star_loss_batch(self, max_checks: int = 20, dry_run: bool = False) -> Dict[str, int]:
+    def scan_premium_star_loss_batch(self, max_checks: Optional[int] = None, dry_run: bool = False) -> Dict[str, Any]:
         """
-        Guruh ichida turib yulduzi o'chgan (is_premium=True -> False) Premium akkauntlarni
-        FloodWait'ga tushmaydigan xavfsiz tezlikda (getChatMember, 0.35s oraliq) tekshiradi:
-        - 25–30 kunlik bo'lgan (joined_ts <= now - 25d) Premium user_id lar
-        - yoki oldin yuqori drop bergan eski partiyalar.
-        Yulduzi o'chgan bo'lsa darhol star_lost=1, is_premium=0 qilib real Premium hisobidan ayiradi
-        va 1-ustuvor Auto-Qoplash (compensation_queue) ga yozadi!
+        Adaptiv getChatMember yulduz o'chish skaneri (~40-60 a'zo/daqiqa, ~57K-86K/kun):
+        - 25-30 kunlik oynaga #1 ustuvorlik beradi (keyin >30 kunliklar);
+        - FloodWait (429) kelsa retry_after ga amal qilib tezlikni vaqtincha pasaytiradi, keyin sekin tiklaydi
+          va tekshirilmay qolgan a'zolarning last_star_check_ts ni o'zgartirmasdan keyingi siklga saqlab qoladi;
+        - pre_renewed=1 bo'lgan a'zolar (27-kunda allaqachon o'rni yopilgan) compensation_queue ga qayta qo'shilmaydi;
+        - Real (Net) Premium < target bo'lganda 2x GROWTH, maqsadga yetganda 1x HOLD bilan compensation_queue (source_window) ga yozadi!
         """
         now_ts = time.time()
         if dry_run or not self.tg.group_id or now_ts < self._star_scan_cooldown_until:
-            return {"checked": 0, "star_lost": 0, "left": 0}
+            return {"checked": 0, "star_lost": 0, "left": 0, "queued": 0, "flood_wait": False}
 
+        batch_limit = int(max_checks) if max_checks is not None else int(self._star_scan_batch_size)
         day25_cutoff = now_ts - 25 * 86400
+        day30_cutoff = now_ts - 30 * 86400
         recheck_cutoff = now_ts - 12 * 3600
         with self._lock, self._connect() as conn:
             has_uj = conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name='user_joins'"
             ).fetchone()
             if not has_uj:
-                return {"checked": 0, "star_lost": 0, "left": 0}
+                return {"checked": 0, "star_lost": 0, "left": 0, "queued": 0, "flood_wait": False}
+            uj_cols = {c["name"] for c in conn.execute("PRAGMA table_info(user_joins)").fetchall()}
+            pr_expr = "COALESCE(pre_renewed, 0)" if "pre_renewed" in uj_cols else "0"
             candidates = [dict(r) for r in conn.execute(
-                """
-                SELECT user_id, joined_ts
+                f"""
+                SELECT user_id, joined_ts, {pr_expr} AS pre_renewed
                 FROM user_joins
                 WHERE is_premium = 1
                   AND LOWER(COALESCE(status, 'member')) != 'left'
                   AND COALESCE(star_lost, 0) = 0
                   AND COALESCE(last_star_check_ts, 0.0) <= ?
                   AND joined_ts <= ?
-                ORDER BY COALESCE(last_star_check_ts, 0.0) ASC, joined_ts ASC
+                ORDER BY CASE WHEN joined_ts > ? THEN 0 ELSE 1 END ASC,
+                         COALESCE(last_star_check_ts, 0.0) ASC,
+                         joined_ts ASC
                 LIMIT ?
                 """,
-                (recheck_cutoff, day25_cutoff, int(max_checks)),
+                (recheck_cutoff, day25_cutoff, day30_cutoff, batch_limit),
             ).fetchall()]
 
+        self._star_scan_cycles += 1
         if not candidates:
-            return {"checked": 0, "star_lost": 0, "left": 0}
+            if self._star_scan_cycles == 1:
+                print(
+                    f"[star_loss_scan] 1-sikl OK: 25+ kunlik tekshirishga nomzod=0 | delay={self._star_scan_delay_sec:.2f}s | batch={batch_limit} | FloodWait=False",
+                    flush=True,
+                )
+            return {"checked": 0, "star_lost": 0, "left": 0, "queued": 0, "flood_wait": False}
 
         checked = 0
         star_lost_cnt = 0
         left_cnt = 0
+        comp_need_unrenewed = 0
+        skipped_pre_renewed = 0
+        hit_flood_wait = False
+
         for row in candidates:
             uid = int(row["user_id"])
+            is_pre_ren = int(row.get("pre_renewed") or 0) == 1
             res = self.tg.get_chat_member(uid)
             if not res.get("ok"):
                 err_code = int(res.get("error_code") or 0)
@@ -3314,7 +3429,13 @@ class FailoverAutopilot16:
                 if retry_after is not None or err_code == 429:
                     wait_s = float(retry_after or 30.0) + 5.0
                     self._star_scan_cooldown_until = time.time() + wait_s
-                    print(f"[star_loss_scan] FloodWait ({wait_s:.0f}s) — keyingi siklda davom etadi.", flush=True)
+                    self._star_scan_delay_sec = min(5.0, round(self._star_scan_delay_sec * 1.6, 2))
+                    self._star_scan_batch_size = max(15, int(self._star_scan_batch_size * 0.6))
+                    hit_flood_wait = True
+                    print(
+                        f"[star_loss_scan] FloodWait ({wait_s:.0f}s) -> delay={self._star_scan_delay_sec:.2f}s, batch={self._star_scan_batch_size}; qolgan {len(candidates) - checked} ta saqlab qolindi.",
+                        flush=True,
+                    )
                     break
                 continue
             checked += 1
@@ -3329,36 +3450,61 @@ class FailoverAutopilot16:
                         (now_ts, now_ts, uid),
                     )
                     left_cnt += 1
+                    if is_pre_ren:
+                        skipped_pre_renewed += 1
+                    else:
+                        comp_need_unrenewed += 1
                 elif not still_prem:
                     conn.execute(
                         "UPDATE user_joins SET is_premium = 0, star_lost = 1, star_lost_ts = ?, last_star_check_ts = ? WHERE user_id = ?",
                         (now_ts, now_ts, uid),
                     )
                     star_lost_cnt += 1
+                    if is_pre_ren:
+                        skipped_pre_renewed += 1
+                    else:
+                        comp_need_unrenewed += 1
                 else:
                     conn.execute(
                         "UPDATE user_joins SET last_star_check_ts = ? WHERE user_id = ?",
                         (now_ts, uid),
                     )
-            time.sleep(0.35)
+            if self._star_scan_delay_sec > 0:
+                time.sleep(self._star_scan_delay_sec)
 
-        total_need = star_lost_cnt + left_cnt
-        if total_need > 0:
+        # FloodWait bo'lmasa tezlikni sekin normaga (~45-55/daq) tiklash
+        if not hit_flood_wait and checked > 0:
+            self._star_scan_delay_sec = max(1.05, round(self._star_scan_delay_sec * 0.90, 2))
+            self._star_scan_batch_size = min(55, self._star_scan_batch_size + 5)
+
+        queued_qty = 0
+        if comp_need_unrenewed > 0:
+            comp_mode = self.get_comp_multiplier_mode()
+            queued_qty = comp_need_unrenewed * int(comp_mode["mult"])
             t_win = now_tashkent()
             today = today_str()
             with self._lock, self._connect() as conn:
                 conn.execute(
                     """
-                    INSERT INTO compensation_queue (date_str, tier_group, qty_needed, qty_filled, created_ts, reason)
+                    INSERT INTO compensation_queue (date_str, tier_group, qty_needed, qty_filled, source_window, created_ts)
                     VALUES (?, 'prem', ?, 0, ?, ?)
                     """,
-                    (today, total_need, now_ts, f"getChatMember yulduz o'chdi={star_lost_cnt}, left={left_cnt} ({t_win})"),
+                    (today, queued_qty, f"getChatMember [{comp_mode['label']}] star_lost={star_lost_cnt}, left={left_cnt}, skip_pr={skipped_pre_renewed} ({t_win})", now_ts),
                 )
+
+        if self._star_scan_cycles == 1 or queued_qty > 0 or hit_flood_wait:
             print(
-                f"[star_loss_scan] Tekshirildi={checked} | Yulduzi o'chgan={star_lost_cnt} | Left={left_cnt} -> +{total_need} Auto-Qoplash (#1 ustuvorlik)",
+                f"[star_loss_scan] Sikl #{self._star_scan_cycles}: tekshirildi={checked} | star_lost={star_lost_cnt} | left={left_cnt} | skip_pre_renewed={skipped_pre_renewed} | queued=+{queued_qty} | delay={self._star_scan_delay_sec:.2f}s | FloodWait={hit_flood_wait}",
                 flush=True,
             )
-        return {"checked": checked, "star_lost": star_lost_cnt, "left": left_cnt}
+        return {
+            "checked": checked,
+            "star_lost": star_lost_cnt,
+            "left": left_cnt,
+            "skipped_pre_renewed": skipped_pre_renewed,
+            "queued": queued_qty,
+            "flood_wait": hit_flood_wait,
+        }
 
     def handle_command(self, text: str, dry_run: bool = False) -> Optional[str]:
         parts = text.strip().split()
@@ -3466,7 +3612,6 @@ class FailoverAutopilot16:
                     self.audit_and_block_fake_premium_waves(
                         lookback_sec=1800, min_age_sec=600, min_joins=15, min_prem_pct=70.0, send_alerts=True
                     )
-                    self.scan_premium_star_loss_batch(max_checks=20, dry_run=False)
                     np_alerts = self.panel_tracker.check_panel_orders_status()
                     if np_alerts:
                         self.tg.send("\n\n".join(np_alerts))

@@ -527,10 +527,11 @@ class MicroDripAntiSpamEngine:
             if has_uj:
                 cols = {c["name"] for c in conn.execute("PRAGMA table_info(user_joins)").fetchall()}
                 sl_cond = "AND COALESCE(star_lost, 0) = 0" if "star_lost" in cols else ""
+                pr_cond = "AND COALESCE(pre_renewed, 0) = 0" if "pre_renewed" in cols else ""
                 exp_72h_ts = int(conn.execute(
                     f"""
                     SELECT COUNT(*) AS c FROM user_joins
-                    WHERE is_premium = 1 AND LOWER(COALESCE(status, 'member')) != 'left' {sl_cond}
+                    WHERE is_premium = 1 AND LOWER(COALESCE(status, 'member')) != 'left' {sl_cond} {pr_cond}
                       AND joined_ts <= ? AND joined_ts > ?
                     """,
                     (day27_cutoff, day30_cutoff),

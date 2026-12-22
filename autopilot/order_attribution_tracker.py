@@ -723,16 +723,34 @@ class OrderAttributionTracker:
             "real_rate_1k": eff_1k,
         }
 
+    def register_panel_client(self, panel_key: str, client: Any, service_id: Optional[int] = None, display_name: str = "") -> None:
+        """1-config yangi panel/ID qo'shilganda status polling va hisobotlarga avtomatik ulaydi."""
+        pkey = str(panel_key or "").strip().lower()
+        if not pkey or client is None:
+            return
+        if pkey not in self.clients:
+            self.clients[pkey] = client
+        if not hasattr(self, "registered_service_entries"):
+            self.registered_service_entries: List[Tuple[str, int, str, bool]] = []
+        if service_id is not None:
+            sid = int(service_id)
+            if not any(x[0] == pkey and x[1] == sid for x in self.registered_service_entries):
+                shared = any(x[0] == pkey for x in self.registered_service_entries)
+                self.registered_service_entries.append((pkey, sid, display_name or getattr(client, "display_name", pkey), shared))
+
     def format_hourly_newpanels_block(self) -> str:
-        """SOATLIK ANIQ HISOBOT ga qo'shiladigan qisqa blok (har bir service_id alohida, jumladan WhaleSmm #2399)."""
+        """SOATLIK ANIQ HISOBOT ga qo'shiladigan qisqa blok (1-config barcha ro'yxatdagi panellar/ID lar)."""
         parts: List[str] = []
-        service_entries = [
-            ("spiderpanel", 167, "SpiderPanel", False),
-            ("whalesmm", 2339, "WhaleSmm", False),
-            ("whalesmm", 2399, "WhaleSmm", True),
-            ("smmttop", 4443, "SmmTTop", False),
-            ("smmmain", 1091, "SmmMain", False),
-        ]
+        service_entries = list(getattr(self, "registered_service_entries", []) or [])
+        if not service_entries:
+            service_entries = [
+                ("spiderpanel", 167, "SpiderPanel", False),
+                ("whalesmm", 2339, "WhaleSmm", False),
+                ("whalesmm", 2399, "WhaleSmm", True),
+                ("smmttop", 4443, "SmmTTop", False),
+                ("smmmain", 1091, "SmmMain", False),
+                ("sevenpanel", 21069, "7Panel", False),
+            ]
         for key, sid, label, shared_wallet in service_entries:
             c = self.clients.get(key)
             if not c:
@@ -740,7 +758,7 @@ class OrderAttributionTracker:
             st = self.get_service_stats(key, sid, hours=24.0)
             if not c.is_configured and st["ordered"] == 0:
                 continue
-            eff_1k = st["real_rate_1k"] if st["joins_total"] > 0 else (3.55 if sid == 2399 else float(c.meta.get("rate", 0.0)))
+            eff_1k = st["real_rate_1k"] if st["joins_total"] > 0 else float(c.meta.get("rate", 0.0))
             bal_s = "umumiy hamyon" if shared_wallet else (f"${c.last_balance_usd:.2f}" if c.last_balance_usd is not None else "N/A")
             parts.append(
                 f"• {label} #{sid}: balans {bal_s} | zakaz {st['ordered']:,} | real {st['joins_total']:,} (Prem {st['premium_pct']:.1f}%) | yetishmagan {st['missing_qty']:,} | real 1K ${eff_1k:.3f}"

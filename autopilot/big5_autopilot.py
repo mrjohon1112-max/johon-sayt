@@ -13,7 +13,12 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from db_utils import DB_WRITE_LOCK, connect_sqlite
 from farm_scanner import load_configured_farms, to_usd
-from invite_link_manager import PrivateInviteLinkManager, assert_private_invite_link, panel_short_code
+from invite_link_manager import (
+    PrivateInviteLinkManager,
+    assert_private_invite_link,
+    panel_short_code,
+    register_panel_short_code,
+)
 from smm_panel_clients import ManagedSmmPanelClient, mask_secret
 
 try:
@@ -231,6 +236,7 @@ def build_big5_slots(
 
     slots: Dict[str, Big5ServiceSlot] = {}
     for pkey, dname, scode, url, key, sids, en, mrate, frate, fmin, fmax, imm, hbase, eboost, dcap in specs:
+        register_panel_short_code(pkey, scode)
         for sid in sids:
             if (pkey, sid) in BANNED_BIG5_SLOTS:
                 continue
@@ -254,6 +260,48 @@ def build_big5_slots(
                 daily_qty_cap=dcap,
                 post_fn=post_fn,
             )
+
+    # 1-CONFIG SHABLON: BIG5_EXTRA_SLOTS_JSON env orqali yangi sayt (masalan 600K baza) yoki ID ni kodga tegmasdan ulash
+    extra_raw = os.environ.get("BIG5_EXTRA_SLOTS_JSON", "").strip()
+    if extra_raw:
+        try:
+            extra_items = json.loads(extra_raw)
+            if isinstance(extra_items, list):
+                for item in extra_items:
+                    if not isinstance(item, dict):
+                        continue
+                    pkey = _norm_panel_key(str(item.get("panel_key") or item.get("display_name") or ""), str(item.get("api_url") or ""))
+                    sid = int(item.get("service_id") or 0)
+                    if not pkey or sid <= 0 or (pkey, sid) in BANNED_BIG5_SLOTS:
+                        continue
+                    dname = str(item.get("display_name") or pkey.title())
+                    scode = str(item.get("short_code") or panel_short_code(dname, str(item.get("api_url") or "")))
+                    register_panel_short_code(pkey, scode)
+                    api_url = str(item.get("api_url") or os.environ.get(str(item.get("api_url_env") or ""), "")).strip()
+                    api_key = str(item.get("api_key") or os.environ.get(str(item.get("api_key_env") or ""), "")).strip()
+                    slot_id = f"{pkey}:{sid}"
+                    slots[slot_id] = Big5ServiceSlot(
+                        slot_id=slot_id,
+                        panel_key=pkey,
+                        display_name=dname,
+                        short_code=scode,
+                        service_id=sid,
+                        api_url=api_url,
+                        api_key=api_key,
+                        enabled=bool(item.get("enabled", True)),
+                        max_rate_per_1k=float(item.get("max_rate_per_1k", std_max)),
+                        fallback_rate=float(item.get("rate", 3.00)),
+                        fallback_min=int(item.get("min", 500)),
+                        fallback_max=int(item.get("max", 200_000)),
+                        immutable_link_on_processing=bool(item.get("immutable_link_on_processing", False)),
+                        is_high_base=bool(item.get("is_high_base", False)),
+                        is_elastic_booster=bool(item.get("is_elastic_booster", False)),
+                        daily_qty_cap=int(item.get("daily_qty_cap", 0)),
+                        post_fn=post_fn,
+                    )
+        except Exception as exc:
+            print(f"[big5_config] BIG5_EXTRA_SLOTS_JSON parse xato: {exc}", flush=True)
+
     return slots
 
 
@@ -319,7 +367,19 @@ class Big5AutopilotEngine:
         self.pacing_throttle_mult: float = 1.0
         self.last_star_scan_result: Dict[str, Any] = {}
 
+        # 1-config avtomatik ulanish: barcha BIG_5/extra slotlarni panel_tracker va short_code registriga ulash
+        for slot in self.slots.values():
+            register_panel_short_code(slot.panel_key, slot.short_code)
+            if self.panel_tracker is not None and hasattr(self.panel_tracker, "register_panel_client"):
+                self.panel_tracker.register_panel_client(
+                    slot.panel_key, slot.client, service_id=slot.service_id, display_name=slot.display_name
+                )
+
         self._init_db()
+
+    def _active_panel_keys(self) -> List[str]:
+        keys = sorted({s.panel_key for s in self.slots.values()})
+        return keys or ["spiderpanel", "smmttop", "whalesmm", "smmmain", "sevenpanel"]
 
     def _connect(self) -> sqlite3.Connection:
         return connect_sqlite(self.db_path)
@@ -714,13 +774,14 @@ class Big5AutopilotEngine:
         farms = load_configured_farms()
         seen_panels = set()
 
+        active_big5_keys = set(self._active_panel_keys())
         for f in farms:
             key = str(f.get("key") or "")
             url = str(f.get("url") or "")
             if not url or not key or key.startswith("API_KEY_"):
                 continue
             pkey = _norm_panel_key(f["name"], url)
-            if pkey in ("spiderpanel", "smmttop", "whalesmm", "smmmain", "sevenpanel") or pkey in seen_panels:
+            if pkey in active_big5_keys or pkey in seen_panels:
                 continue
             seen_panels.add(pkey)
 
@@ -974,16 +1035,19 @@ class Big5AutopilotEngine:
     # 4. BLENDED PRICE + 2x FAILOVER + DRIP PACING + DISPATCH
     # ------------------------------------------------------------------
     def compute_blended_metrics(self) -> Dict[str, Any]:
+        pkeys = self._active_panel_keys()
+        ph = ",".join("?" for _ in pkeys)
         with self._lock, self._connect() as conn:
             r = conn.execute(
-                """
+                f"""
                 SELECT COALESCE(SUM(qty), 0) AS q, COALESCE(SUM(joins_total), 0) AS j,
                        COALESCE(SUM(charge), 0.0) AS ch
                 FROM panel_orders
-                WHERE panel IN ('spiderpanel', 'smmttop', 'whalesmm', 'smmmain', 'sevenpanel')
+                WHERE panel IN ({ph})
                   AND order_id NOT LIKE 'DRY_%'
                   AND LOWER(status) NOT IN ('canceled', 'refunded')
-                """
+                """,
+                tuple(pkeys),
             ).fetchone()
             q = int(r["q"] or 0)
             j = int(r["j"] or 0)
@@ -1621,10 +1685,13 @@ class Big5AutopilotEngine:
             cq_agg = conn.execute(
                 "SELECT COALESCE(SUM(qty_needed), 0) AS need, COALESCE(SUM(qty_filled), 0) AS filled FROM compensation_queue WHERE tier_group = 'prem'"
             ).fetchone()
+            pkeys = self._active_panel_keys()
+            ph = ",".join("?" for _ in pkeys)
             active_rows = [
                 f"{x['panel']}:{x['service_id']}#{x['order_id']}({x['status']},rem={x['remains']})"
                 for x in conn.execute(
-                    "SELECT panel, service_id, order_id, status, remains FROM panel_orders WHERE panel IN ('spiderpanel','smmttop','whalesmm','smmmain','sevenpanel') AND LOWER(status) IN ('pending','processing','in progress') AND order_id NOT LIKE 'DRY_%' ORDER BY id DESC LIMIT 12"
+                    f"SELECT panel, service_id, order_id, status, remains FROM panel_orders WHERE panel IN ({ph}) AND LOWER(status) IN ('pending','processing','in progress') AND order_id NOT LIKE 'DRY_%' ORDER BY id DESC LIMIT 12",
+                    tuple(pkeys),
                 ).fetchall()
             ]
         hr_qty, _ = self._recent_ordered_qty(1.0)
@@ -1657,16 +1724,18 @@ class Big5AutopilotEngine:
         """
         now_ts = time.time()
         events: List[str] = []
+        pkeys = self._active_panel_keys()
+        ph = ",".join("?" for _ in pkeys)
         with self._lock, self._connect() as conn:
             rows = [dict(r) for r in conn.execute(
-                """
+                f"""
                 SELECT * FROM panel_orders
-                WHERE panel IN ('spiderpanel', 'smmttop', 'whalesmm', 'smmmain', 'sevenpanel')
+                WHERE panel IN ({ph})
                   AND order_id NOT LIKE 'DRY_%'
                   AND created_at >= ?
                 ORDER BY id DESC LIMIT 100
                 """,
-                (now_ts - 30 * 86400,),
+                (*pkeys, now_ts - 30 * 86400),
             ).fetchall()]
 
         for r in rows:
@@ -1793,14 +1862,109 @@ class Big5AutopilotEngine:
                             cg = 0
                         conn.execute("UPDATE big5_service_state SET current_chunk_qty=?, consecutive_good=?, consecutive_warn=0 WHERE slot_id=?",
                                      (max(slot.min_qty, next_q), cg, sid_key))
+        events.extend(self.reconcile_failed_pre_renew_orders())
+        return events
+
+    def reconcile_failed_pre_renew_orders(self) -> List[str]:
+        """
+        EDGE-CASE HIMOYA: agar 27-kunlik pre_renew_prem buyurtmasi Canceled / 0 kirish / Partial bo'lib qolsa,
+        user_joins.pre_renewed=1 belgisini avtomatik yechadi va allaqachon chiqib ketgan/yulduzi o'chganlarni
+        compensation_queue ga qaytaradi!
+        """
+        now_ts = time.time()
+        events: List[str] = []
+        with self._lock, self._connect() as conn:
+            has_uj = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='user_joins'").fetchone()
+            if not has_uj:
+                return events
+            uj_cols = {c["name"] for c in conn.execute("PRAGMA table_info(user_joins)").fetchall()}
+            if "pre_renewed" not in uj_cols or "pre_renew_order_id" not in uj_cols:
+                return events
+            tagged = conn.execute(
+                """
+                SELECT pre_renew_order_id AS oid, COUNT(*) AS cnt
+                FROM user_joins
+                WHERE COALESCE(pre_renewed, 0) = 1 AND COALESCE(pre_renew_order_id, '') != ''
+                GROUP BY pre_renew_order_id
+                """
+            ).fetchall()
+            if not tagged:
+                return events
+            has_cq = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='compensation_queue'").fetchone()
+            today = datetime.now(TASHKENT_TZ).strftime("%Y-%m-%d")
+
+            for tr in tagged:
+                oid = str(tr["oid"])
+                cnt_tagged = int(tr["cnt"] or 0)
+                po = conn.execute("SELECT * FROM panel_orders WHERE order_id = ? LIMIT 1", (oid,)).fetchone()
+                if not po:
+                    continue
+                st_low = str(po["status"] or "").lower()
+                qty = max(1, int(po["qty"] or 0))
+                joins = int(po["joins_total"] or 0)
+                remains = int(po["remains"] or 0)
+                comp_at = float(po["completed_at"] or 0.0)
+                grace_passed = comp_at > 0 and ((now_ts - comp_at) / 60.0) >= self.grace_minutes
+
+                release_n = 0
+                reason_tag = ""
+                if st_low in ("canceled", "cancelled", "refunded"):
+                    release_n = cnt_tagged
+                    reason_tag = f"Canceled/Refunded"
+                elif "completed" in st_low and grace_passed and joins == 0:
+                    release_n = cnt_tagged
+                    reason_tag = "0 kirish (Completed)"
+                elif "partial" in st_low or ("completed" in st_low and grace_passed and joins < int(qty * 0.85)):
+                    shortfall = max(remains, max(0, qty - joins))
+                    release_n = min(cnt_tagged, shortfall)
+                    reason_tag = f"Partial/kam berish ({joins}/{qty})"
+
+                if release_n <= 0:
+                    continue
+
+                rel_rows = conn.execute(
+                    """
+                    SELECT user_id, status, COALESCE(star_lost, 0) AS star_lost
+                    FROM user_joins
+                    WHERE pre_renew_order_id = ? AND COALESCE(pre_renewed, 0) = 1
+                    ORDER BY pre_renewed_at DESC, joined_ts DESC
+                    LIMIT ?
+                    """,
+                    (oid, release_n),
+                ).fetchall()
+                if not rel_rows:
+                    continue
+                rel_uids = [int(x["user_id"]) for x in rel_rows]
+                already_lost = sum(
+                    1 for x in rel_rows
+                    if str(x["status"] or "").lower() == "left" or int(x["star_lost"] or 0) == 1
+                )
+                ph_u = ",".join("?" for _ in rel_uids)
+                conn.execute(
+                    f"UPDATE user_joins SET pre_renewed = 0, pre_renew_order_id = '', pre_renewed_at = 0.0 WHERE user_id IN ({ph_u})",
+                    tuple(rel_uids),
+                )
+                if already_lost > 0 and has_cq:
+                    conn.execute(
+                        "INSERT INTO compensation_queue (date_str, tier_group, qty_needed, qty_filled, source_window, created_ts) VALUES (?, 'prem', ?, 0, ?, ?)",
+                        (today, already_lost, f"pre_renew_rollback #{oid} ({reason_tag})", now_ts),
+                    )
+                msg = (
+                    f"↩️ pre_renewed ROLLBACK (Order #{oid}, {reason_tag}): "
+                    f"{len(rel_uids)} ta a'zodan belgi yechildi"
+                    + (f", {already_lost} ta qoplash navbatiga qaytarildi" if already_lost > 0 else "")
+                )
+                events.append(msg)
+                print(f"[pre_renew_rollback] {msg}", flush=True)
         return events
 
     # ------------------------------------------------------------------
-    # 6. 2x DROP QOPLASH (100 -> 200) VA ADMIN BUYRUQLARI
+    # 6. 2x -> 1x DROP QOPLASH VA ADMIN BUYRUQLARI
     # ------------------------------------------------------------------
-    def add_drop_compensation_2x(self, left_count: int = 1) -> int:
+    def add_drop_compensation_2x(self, left_count: int = 1, live_prem: Optional[int] = None) -> int:
+        mult = 1 if (live_prem is not None and int(live_prem) >= self.target_members) else 2
         cur = int(self._get_meta("comp_deficit_2x", "0") or 0)
-        new_val = cur + (int(left_count) * 2)
+        new_val = cur + (int(left_count) * mult)
         self._set_meta("comp_deficit_2x", str(new_val))
         return new_val
 

@@ -67,9 +67,23 @@ def assert_private_invite_link(link: str, context_label: str = "") -> Tuple[bool
     )
 
 
+EXTRA_PANEL_SHORT_CODES: Dict[str, str] = {}
+
+
+def register_panel_short_code(panel_key: str, short_code: str) -> None:
+    """Yangi panel qo'shilganda 1-config orqali qisqa kodini dinamik ro'yxatdan o'tkazadi."""
+    norm = re.sub(r"[^a-z0-9]", "", str(panel_key or "").lower())
+    code = re.sub(r"[^A-Za-z0-9]", "", str(short_code or "")).upper()[:4]
+    if norm and code:
+        EXTRA_PANEL_SHORT_CODES[norm] = code
+
+
 def panel_short_code(farm_name: str, api_url: str = "") -> str:
     """Har bir SMM panel uchun qisqa 2 belgili kod (link name <= 32 belgi uchun)."""
     blob = f"{farm_name} {api_url}".lower().replace(" ", "").replace("-", "").replace("_", "")
+    for key, code in EXTRA_PANEL_SHORT_CODES.items():
+        if key in blob:
+            return code
     mapping = [
         ("1xpanel", "1X"),
         ("smmserver", "SS"),
