@@ -344,7 +344,7 @@ class Big5AutopilotEngine:
         self.target_blended_1k = float(os.environ.get("TARGET_BLENDED_RATE_1K", "3.40"))
         self.failover_mult = float(os.environ.get("FAILOVER_MULTIPLIER", "2.0"))
         self.safe_hourly_cap = int(os.environ.get("SAFE_HOURLY_CAP", "4000"))
-        self.safe_daily_cap = int(os.environ.get("SAFE_DAILY_CAP", "76000"))
+        self.safe_daily_cap = int(os.environ.get("SAFE_DAILY_CAP", "95000"))
         self.grace_minutes = int(os.environ.get("GRACE_MINUTES", "40"))
         self.staggered_slot_mode = _env_bool("STAGGERED_SLOT_MODE", True)
         self.stagger_seconds = float(os.environ.get("BIG5_STAGGER_SECONDS", "300"))
@@ -490,6 +490,14 @@ class Big5AutopilotEngine:
                     "UPDATE big5_service_state SET status = 'ACTIVE', quarantine_reason = '', consecutive_warn = 0 WHERE slot_id = 'whalesmm:2339'"
                 )
                 conn.execute("INSERT OR REPLACE INTO big5_runtime_meta (k, v) VALUES ('unpause_whalesmm_2339_v1', '1')")
+
+            # 7Panel #21069 ni (Order #7971793 real 1,037 kirish bilan to'liq yopilgach) PAUSED_STUCK dan bir marta avto-unpause qilish
+            unp7 = conn.execute("SELECT v FROM big5_runtime_meta WHERE k = 'unpause_sevenpanel_21069_v1'").fetchone()
+            if not unp7:
+                conn.execute(
+                    "UPDATE big5_service_state SET status = 'ACTIVE', quarantine_reason = '', consecutive_warn = 0 WHERE slot_id = 'sevenpanel:21069'"
+                )
+                conn.execute("INSERT OR REPLACE INTO big5_runtime_meta (k, v) VALUES ('unpause_sevenpanel_21069_v1', '1')")
 
     def _set_meta(self, k: str, v: str) -> None:
         with self._lock, self._connect() as conn:
@@ -1309,15 +1317,18 @@ class Big5AutopilotEngine:
 
     def _recent_ordered_qty(self, hours: float) -> Tuple[int, float]:
         cutoff = time.time() - hours * 3600
+        pkeys = self._active_panel_keys()
+        ph = ",".join("?" for _ in pkeys)
         with self._lock, self._connect() as conn:
             r = conn.execute(
-                """
+                f"""
                 SELECT COALESCE(SUM(qty), 0) AS q, COALESCE(SUM(charge), 0.0) AS ch
                 FROM panel_orders
-                WHERE created_at >= ? AND order_id NOT LIKE 'DRY_%'
+                WHERE panel IN ({ph})
+                  AND created_at >= ? AND order_id NOT LIKE 'DRY_%'
                   AND LOWER(status) NOT IN ('canceled', 'refunded')
                 """,
-                (cutoff,),
+                (*pkeys, cutoff),
             ).fetchone()
             return int(r["q"] or 0), float(r["ch"] or 0.0)
 
@@ -1641,9 +1652,9 @@ class Big5AutopilotEngine:
         eff_hr_cap = int(self.safe_hourly_cap * self.pacing_throttle_mult)
         eff_day_cap = int(self.safe_daily_cap * self.pacing_throttle_mult)
 
-        if hr_qty >= eff_hr_cap or day_qty >= eff_day_cap:
+        if hr_qty >= eff_hr_cap:
             return None
-        if not is_compensation and day_usd >= self.daily_budget_usd:
+        if not is_compensation and (day_qty >= eff_day_cap or day_usd >= self.daily_budget_usd):
             return None
 
         pick = self.select_next_big5_slot()
