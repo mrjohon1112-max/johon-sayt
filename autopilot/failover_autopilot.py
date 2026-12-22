@@ -2176,86 +2176,50 @@ class FailoverAutopilot16:
         return f"🌐 Global Search (oxirgi: {last_rot}) | {w1} | {w2}"
 
     def format_holat_report(self, check_balances: bool = True) -> str:
-        slots = self._load_slots()
-        cap_info = self.get_2m_capacity_summary(slots)
         ripen = self.drip_engine.get_exact_ripen_stats()
-        upcoming = self.drip_engine.get_upcoming_drops(limit=6)
-        comp_boost, comp_who = self.comp_spy.get_competitor_boost()
-        bal = self.check_low_balances(send_alerts=False) if check_balances else {"checked": 0, "total_usd": 0.0, "low_farms": []}
-
         with self._lock, self._connect() as conn:
             st = dict(conn.execute("SELECT * FROM autopilot_state WHERE id = 1").fetchone())
-            spent_today = float(conn.execute(
-                "SELECT COALESCE(SUM(cost_usd), 0.0) AS s FROM failover_orders WHERE date_str = ?",
-                (today_str(),),
-            ).fetchone()["s"])
 
-        now_ts = time.time()
         paused_txt = "⏸️ PAUZA (/start_auto bilan yoqing)" if bool(st.get("paused", 0)) else "▶️ FAOL"
-        shield_active = float(st["shield_until_ts"]) > now_ts
-        shield_line = f"🚨 FAOL ({float(st['shield_mult']):.2f}x | {st['shield_reason']})" if shield_active else "🛡️ Tinch (1.00x)"
-        rank1_line = "👑 YOQILGAN (MONOPOLY_RANK1_LOCK 1.15x)" if bool(st["monopoly_mode"]) else "📈 Ramp rejimi"
-
-        p5_bal_str = self.get_primary_5_balances_str(bal)
-        eff_budget, budget_label = self.get_effective_daily_budget(int(st.get("target_prem_total", 500_000)))
-        flow_st = self.get_safe_daily_member_flow_status()
-        comp_sum = self.get_today_compensation_summary()
-        flow_status_tag = (
-            f"🟢 Zaxira: {flow_st['remaining_safe']:,} ta qoldi"
-            if flow_st["remaining_safe"] > 0
-            else "⏸️ LIMITGA YETDI (kutish rejimi)"
-        )
-        drop_lines = [f"• +{u['in_minutes']:04.1f} daq -> {u['tier_group']}: {u['qty']:,} ta" for u in upcoming] or ["• Navbat bo'sh"]
-        leave_stats = self.get_hourly_leave_and_drop_stats(3600)
-        high_drop_lines = [
-            f"• ⚠️ DROP >5%: {f['farm_name']} — {f['drop_pct']:.1f}% ({f['dropped']}/{f['ordered']})"
-            for f in leave_stats["high_drop_farms"][:5]
-        ]
-
-        nitro_stage = int(st.get("nitro_stage") or 0)
-        if bool(int(st.get("allow_expensive_backup") or 0)):
-            nitro_stage = max(nitro_stage, 2)
-        nitro_line = self.nitro_stage_label(nitro_stage)
-        gs_boost = float(st.get("global_search_boost") or 1.0) if float(st.get("global_search_boost_until") or 0.0) > now_ts else 1.0
-        gs_reason = str(st.get("global_search_boost_reason") or "NORMAL") if gs_boost > 1.0 else "NORMAL"
-        eff_raqib_mult = max(comp_boost, gs_boost)
-        eff_raqib_who = comp_who if comp_boost >= gs_boost else gs_reason
-
         live_prem_now = int(ripen["ripe_48h_plus"]) + int(ripen["ripening_in_progress"])
         prem_goal_now = max(900_000, int(st.get("target_prem_total", 900_000)))
         net_900k_rem = max(0, prem_goal_now - live_prem_now)
         real_v = self.drip_engine.get_real_verified_premium_stats()
-        daily_lines = [
-            f"• {d['date']}: ⭐ Pishgan(48h+): {d['prem_ripe']:,} | ⏳ Pishmoqda(<48h): {d['prem_ripening']:,} | 👤 Oddiy: {d['regular']:,}"
-            for d in real_v["daily_breakdown"][-7:]
-        ] or ["• Hali jonli kirishlar qayd etilmagan"]
-        # Jonli BIG_5 balanslari (keshsiz, real vaqtda API dan) + 5/5 panel bloki (7Panel #21069 bilan!)
+
+        # Jonli BIG_5 + WhaleSmm #2399 balanslari va 24h statistikasi
         big5_live_blk = self.big5.format_live_big5_panels_block(refresh=bool(check_balances))
-        _, big5_day_usd = self.big5._recent_ordered_qty(24.0)
+        hr_qty, _ = self.big5._recent_ordered_qty(1.0)
+        day_qty, _ = self.big5._recent_ordered_qty(24.0)
+        bm = self.big5.compute_blended_metrics()
         unified_pending = self.big5.get_unified_comp_queue_pending()
         comp_mode = self.get_comp_multiplier_mode(live_prem=live_prem_now)
-        lr = self.panel_tracker.link_manager.get_rate_stats()
 
         return "\n".join([
-            f"📊 JONLI AVTOPILOT HOLATI — 900K REAL PREMIUM ({now_tashkent()})",
-            f"• Holat: {paused_txt} | Real (Net) 900K Premium ⭐: {live_prem_now:,} / {prem_goal_now:,} (qoldi: {net_900k_rem:,}) | Oddiy baza: alohida",
-            f"• Rejim: STRICT_BALANCED_5_PANEL | Qoplash qulfi: {comp_mode['label']} (27-kun: 1.05×) | Private Link 1:1: {lr['hourly_created']}/{lr['hourly_limit']}/h, {lr['daily_created']}/{lr['daily_limit']}/kun",
-            f"• TOP-1 Qulf: {rank1_line} | Qalqon: {shield_line}",
-            f"• {self.get_global_search_timer_line()}",
-            f"• 📉 Oxirgi soat chiqib ketdi: {leave_stats['left_total']:,} ta (Premium: {leave_stats['left_premium']:,} ta) | Yulduzi o'chgan (getChatMember): {real_v.get('star_lost_total', 0):,} ta",
-            f"• ♻️ #1 Ustuvor Auto-Qoplash [{comp_mode['label']}] (BIG_5 yagona navbat): -{comp_sum['minus_total']:,} -> +{comp_sum['plus_total']:,} (Premium: -{comp_sum['minus_prem']:,} / +{comp_sum['plus_prem']:,} | Navbatda: {unified_pending:,})",
-            *high_drop_lines,
-            f"• Kunlik BIG_5 byudjet: ${big5_day_usd:.2f} / ${self.big5.daily_budget_usd:.2f} | Raqib/Radar: {eff_raqib_mult:.2f}x ({eff_raqib_who})",
-            "",
-            f"🚦 XAVFSIZ KUNLIK OQIM ({flow_st['band_label']} | A'zolar: {flow_st['members']:,}):",
-            f"• Bugun real Premium: {flow_st['sent_total_today']:,} / {flow_st['safe_daily_cap']:,} ta (tomchi limiti: 500–1,000)",
-            f"• Holat: {flow_status_tag}",
-            "",
-            "⭐ HAQIQIY TELEGRAM PREMIUM (user.is_premium=True | /48h batafsil):",
-            f"• ✅ Pishgan (48h+): {real_v['ripe_48h_plus']:,} | ⏳ Pishmoqda (<48h): {real_v['ripening_in_progress']:,} | ♻️ 72h (27-kun): {ripen['expiring_72h']:,}",
-            *daily_lines,
+            f"📊 JONLI HOLAT — 900K REAL PREMIUM ({now_tashkent()})",
+            f"• Holat: {paused_txt} | Real Premium ⭐: {live_prem_now:,} / {prem_goal_now:,} (qoldi: {net_900k_rem:,})",
+            f"• Rejim: {comp_mode['label']} (27-kun: 1.05×) | ✅ 48h+ pishgan: {real_v['ripe_48h_plus']:,} | ⏳ <48h pishmoqda: {real_v['ripening_in_progress']:,}",
+            f"• Kunlik oqim: {day_qty:,} / {self.big5.safe_daily_cap:,} ta ({hr_qty:,}/soat) | Blended real $/1K: ${bm['real_joined_1k']:.3f}",
             "",
             big5_live_blk,
+            "",
+            f"• ♻️ Auto-Qoplash navbatda: {unified_pending:,} ta (eski panellardan tushgan drop'lar ham BIG_5 orqali qoplanadi | /eski)",
+        ])
+
+    def format_eski_report(self) -> str:
+        leave_stats = self.get_hourly_leave_and_drop_stats(3600)
+        unified_pending = self.big5.get_unified_comp_queue_pending()
+        high_drop_lines = [
+            f"• ⚠️ DROP >5%: {f['farm_name']} — {f['drop_pct']:.1f}% ({f['dropped']}/{f['ordered']})"
+            for f in leave_stats["high_drop_farms"]
+        ] or ["• Hozircha DROP >5% eski panellar yo'q"]
+
+        return "\n".join([
+            f"🗂️ ESKI PANELLAR VA 365D HISOBOTI ({now_tashkent()})",
+            f"• ♻️ Umumiy Auto-Qoplash navbatda (eski panellar + yulduz o'chgan -> BIG_5): {unified_pending:,} ta",
+            f"• 📉 Oxirgi soat chiqib ketdi: {leave_stats['left_total']:,} ta (Premium: {leave_stats['left_premium']:,} ta)",
+            *high_drop_lines,
+            "",
+            self.big5.format_legacy_365d_block(),
         ])
 
     # ── MINI_POOL_165K (HOZIROQ faol — 21-dekabr qulfi yechildi, 8 kanal / 6 panel) ──
@@ -3510,7 +3474,9 @@ class FailoverAutopilot16:
         parts = text.strip().split()
         cmd = parts[0].lower().split("@")[0] if parts else ""
         if cmd in ("/holat", "/status"):
-            return self.format_holat_report(check_balances=True) + "\n\n" + self.big5.format_status_block(live_members=self.tg.get_members())
+            return self.format_holat_report(check_balances=True)
+        if cmd in ("/eski", "/365d"):
+            return self.format_eski_report()
         big5_cmd_res = self.big5.handle_admin_command(cmd, parts[1:])
         if big5_cmd_res is not None:
             return big5_cmd_res

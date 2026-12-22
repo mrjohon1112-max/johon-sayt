@@ -95,7 +95,9 @@ def start_command_listener(bot: FailoverAutopilot16, cleaner: AntiRaidCleaner, t
 
     # Bot menyusiga komandalarni ro'yxatdan o'tkazish
     cmds = [
-        {"command": "holat", "description": "900K real Premium, balanslar, Qalqon va maqsad holati"},
+        {"command": "holat", "description": "900K real Premium, BIG_5 balanslar va Auto-Qoplash"},
+        {"command": "eski", "description": "Eski panellar DROP >5%, 365D Tracker va views/click"},
+        {"command": "365d", "description": "365D Tracker va eski panellar batafsil hisoboti"},
         {"command": "48h", "description": "48 soatlik pishish konveyeri va 72h zaxira"},
         {"command": "newpanels", "description": "SmmTTop #4443 va SmmMain #1091 jonli holati"},
         {"command": "proof", "description": "Bitta zakaz uchun support dalili (/proof <order_id>)"},

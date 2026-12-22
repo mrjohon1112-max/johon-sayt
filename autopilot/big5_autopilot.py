@@ -2074,6 +2074,35 @@ class Big5AutopilotEngine:
 
         return None
 
+    def format_legacy_365d_block(self) -> str:
+        tr365 = self.compute_365d_tracker()
+        leg_views_active = self.has_active_legacy_views_drain()
+        conv_line = (
+            "♻️ Eski panellar views/click drain qilmoqda (7Panel #4473 & WhaleSmm #480 dublikatsiz kutishda)"
+            if leg_views_active
+            else "🟢 7Panel #4473 & WhaleSmm #480 konversiya views/reactions faol"
+        )
+        leg_lines: List[str] = []
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT display_name, status, last_balance_usd, note FROM legacy_panel_state ORDER BY last_balance_usd DESC"
+            ).fetchall()
+            for r in rows:
+                leg_lines.append(
+                    f"• {r['display_name']} [{r['status']}]: ${float(r['last_balance_usd'] or 0.0):.2f} ({r['note'] or '-'})"
+                )
+        lines = [
+            f"🛡️ 365D TRACKER (Maqsad: {tr365['target_365d']:,}):",
+            f"• Real kirgan (365D): {tr365['joined_365d']:,} / {tr365['target_365d']:,} | Qoldi: {tr365['remaining_365d']:,} | Zakaz: {tr365['ordered_365d']:,} | Sarf: ${tr365['spent_usd_365d']:.2f}",
+            f"• Eski panellar 365D zaxirasi: ${tr365['legacy_365d_balance_usd']:.2f} (~{tr365['est_legacy_365d_capacity']:,} ta) | Asosiy panellardan kerak qism: ~{tr365['shortfall_after_legacy']:,} ta",
+            f"• Konversiya (Views/Click): {conv_line}",
+        ]
+        if leg_lines:
+            lines.append("")
+            lines.append("📦 ESKI PANELLAR DRAIN HOLATI:")
+            lines.extend(leg_lines)
+        return "\n".join(lines)
+
     def format_status_block(self, live_members: Optional[int] = None) -> str:
         bm = self.compute_blended_metrics()
         fo = self.get_failover_status()
