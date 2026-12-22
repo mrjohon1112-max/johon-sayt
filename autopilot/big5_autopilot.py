@@ -1058,10 +1058,11 @@ class Big5AutopilotEngine:
                 (status, reason[:180], time.time(), slot_id),
             )
 
-    def refresh_big5_balances_if_due(self, force: bool = False) -> Dict[str, float]:
+    def refresh_big5_balances_if_due(self, force: bool = False, send_alerts: bool = True) -> Dict[str, float]:
         """
-        Har 5 daqiqada barcha 5 ta BIG_5 panelning jonli balansini tekshiradi.
-        Pul tugagan panelga (SpiderPanel, SmmTTop va b.) yangi pul tushsa, avtomatik 5 talik maromga qaytadi!
+        Har 5 daqiqada (yoki /holat da force=True bilan) barcha 5 ta BIG_5 panelning JONLI API balansini oladi.
+        - panel_tracker.clients[pkey].last_balance_usd ni ham yangilaydi (kesh qotib qolmasligi uchun).
+        - Faqat BIG_5 ning 5 ta paneli uchun <$5.00 ogohlantirish yuboradi (eski panellar uchun HECH QACHON yubormaydi).
         """
         now_ts = time.time()
         if not force and (now_ts - self.last_balance_refresh_ts) < 280:
@@ -1077,10 +1078,61 @@ class Big5AutopilotEngine:
             if bal is not None:
                 self.panel_balances[pkey] = bal
                 slot.client.last_balance_usd = bal
+                if self.panel_tracker and hasattr(self.panel_tracker, "clients") and pkey in self.panel_tracker.clients:
+                    self.panel_tracker.clients[pkey].last_balance_usd = bal
                 if prev_bal is not None and prev_bal < slot.min_order_cost and bal >= slot.min_order_cost:
                     self._notify(f"💰 {slot.display_name} balansi to'ldirildi (${bal:.2f}) — 5 talik teng maromga avtomatik qaytdi!")
+                elif send_alerts and bal < 5.0 and (now_ts - self.last_balance_alert_ts.get(pkey, 0.0)) > 6 * 3600:
+                    self.last_balance_alert_ts[pkey] = now_ts
+                    self._notify(f"⚠️ BIG_5 BALANS <$5.00: {slot.display_name} #{slot.service_id} — ${bal:.2f} qoldi. Uzluksiz oqim uchun to'ldiring.")
         self.last_balance_refresh_ts = now_ts
         return dict(self.panel_balances)
+
+    def get_unified_comp_queue_pending(self) -> int:
+        """compensation_queue (tier_group='prem') + comp_deficit_2x yig'indisini qaytaradi."""
+        q_rem = 0
+        with self._lock, self._connect() as conn:
+            has_cq = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='compensation_queue'").fetchone()
+            if has_cq:
+                r = conn.execute(
+                    "SELECT COALESCE(SUM(MAX(0, qty_needed - qty_filled)), 0) AS s FROM compensation_queue WHERE tier_group = 'prem' AND qty_needed > qty_filled"
+                ).fetchone()
+                q_rem = int(r["s"] or 0)
+        d2x = int(self._get_meta("comp_deficit_2x", "0") or 0)
+        return q_rem + d2x
+
+    def format_live_big5_panels_block(self, refresh: bool = True) -> str:
+        """BARCHA 5 ta BIG_5 panel (jumladan 7Panel #21069) uchun JONLI API balans + 24h statistika bloki."""
+        if refresh:
+            self.refresh_big5_balances_if_due(force=True, send_alerts=False)
+        lines: List[str] = []
+        total_bal = 0.0
+        cutoff = time.time() - 24 * 3600
+        with self._lock, self._connect() as conn:
+            for slot in self.slots.values():
+                bal = self.panel_balances.get(slot.panel_key)
+                if bal is not None:
+                    total_bal += bal
+                bal_s = f"${bal:.2f}" if bal is not None else "N/A"
+                agg = conn.execute(
+                    """
+                    SELECT COALESCE(SUM(qty), 0) AS ord_q, COALESCE(SUM(joins_total), 0) AS j_tot,
+                           COALESCE(SUM(joins_premium), 0) AS j_prem, COALESCE(SUM(missing_qty), 0) AS m_tot,
+                           COALESCE(SUM(charge), 0.0) AS ch_tot
+                    FROM panel_orders
+                    WHERE panel = ? AND service_id = ? AND created_at >= ? AND order_id NOT LIKE 'DRY_%'
+                    """,
+                    (slot.panel_key, slot.service_id, cutoff),
+                ).fetchone()
+                ord_q = int(agg["ord_q"] or 0)
+                j_tot = int(agg["j_tot"] or 0)
+                prem_pct = (int(agg["j_prem"] or 0) / float(j_tot) * 100.0) if j_tot > 0 else 0.0
+                eff_1k = (float(agg["ch_tot"] or 0.0) / (j_tot / 1000.0)) if j_tot > 0 else slot.rate_per_1k
+                st_icon = "🟢" if (bal is not None and bal >= slot.min_order_cost) else "🟡"
+                lines.append(
+                    f"• {st_icon} {slot.display_name} #{slot.service_id}: balans {bal_s} | 24h zakaz {ord_q:,} | real {j_tot:,} (Prem {prem_pct:.1f}%) | real 1K ${eff_1k:.3f}"
+                )
+        return f"💰 BIG_5 PANELLAR (5/5 — JONLI BALANS | Jami: ${total_bal:.2f}):\n" + "\n".join(lines)
 
     def select_next_big5_slot(self) -> Optional[Tuple[Big5ServiceSlot, int, float]]:
         """
@@ -1383,14 +1435,30 @@ class Big5AutopilotEngine:
         return new_val
 
     def dispatch_2x_compensation_if_ready(self) -> Optional[Dict[str, Any]]:
-        deficit = int(self._get_meta("comp_deficit_2x", "0") or 0)
-        if deficit <= 0:
+        """
+        Yagona BIG_5 Auto-Qoplash:
+        - compensation_queue (real-time chiqishlar + 27-kun/72h + getChatMember yulduzi o'chganlar)
+        - hamda comp_deficit_2x qarzini HAMMASINI to'g'ridan-to'g'ri aktiv BIG_5 panellari orqali qoplaydi!
+        """
+        deficit_2x = int(self._get_meta("comp_deficit_2x", "0") or 0)
+        cq_rows: List[Dict[str, Any]] = []
+        cq_pending = 0
+        with self._lock, self._connect() as conn:
+            has_cq = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='compensation_queue'").fetchone()
+            if has_cq:
+                cq_rows = [dict(r) for r in conn.execute(
+                    "SELECT id, qty_needed, qty_filled FROM compensation_queue WHERE tier_group = 'prem' AND qty_needed > qty_filled ORDER BY id ASC LIMIT 30"
+                ).fetchall()]
+                cq_pending = sum(max(0, int(r["qty_needed"]) - int(r["qty_filled"])) for r in cq_rows)
+
+        total_need = deficit_2x + cq_pending
+        if total_need <= 0:
             return None
         pick = self.select_next_big5_slot()
         if not pick:
             return None
         slot, _, _ = pick
-        if deficit < slot.min_qty:
+        if total_need < slot.min_qty:
             return None
         # Kunlik MAX_DAILY_COMP_USD himoyasi
         today = datetime.now(TASHKENT_TZ).strftime("%Y-%m-%d")
@@ -1398,10 +1466,24 @@ class Big5AutopilotEngine:
         spent_today = float(self._get_meta(spent_key, "0.0") or 0.0)
         if spent_today >= self.max_daily_comp_usd:
             return None
-        qty = min(deficit, 1000)
+        qty = min(total_need, 1000)
         res = self.dispatch_big5_drip_tick(is_compensation=True, requested_qty=qty)
         if res and res.get("ok"):
-            self._set_meta("comp_deficit_2x", str(max(0, deficit - int(res["qty"]))))
+            filled = int(res["qty"])
+            # Avval compensation_queue dagi (eski panellardan chiqqan/27-kun/yulduzi o'chgan) navbatni yopamiz
+            left_to_credit = filled
+            if cq_rows and left_to_credit > 0:
+                with self._lock, self._connect() as conn:
+                    for r in cq_rows:
+                        if left_to_credit <= 0:
+                            break
+                        gap = max(0, int(r["qty_needed"]) - int(r["qty_filled"]))
+                        add = min(gap, left_to_credit)
+                        if add > 0:
+                            conn.execute("UPDATE compensation_queue SET qty_filled = qty_filled + ? WHERE id = ?", (add, int(r["id"])))
+                            left_to_credit -= add
+            if left_to_credit > 0 and deficit_2x > 0:
+                self._set_meta("comp_deficit_2x", str(max(0, deficit_2x - left_to_credit)))
             self._set_meta(spent_key, str(round(spent_today + float(res["charge"]), 4)))
         return res
 
@@ -1477,7 +1559,7 @@ class Big5AutopilotEngine:
             f"• Tomchilab tezlik: {hr_qty:,}/soat | {day_qty:,}/kun (${day_usd:.2f} / ${self.daily_budget_usd:.2f})",
             f"• Reja: 500K gacha {rem_500k:,} ({eta_500}) | {self.target_members:,} gacha {rem_900k:,} ({eta_900})",
             f"• Failover: {fo_line}",
-            f"• 2× Drop Qoplash qarzi: {self._get_meta('comp_deficit_2x', '0')} ta",
+            f"• Yagona Auto-Qoplash navbati (drop + 27-kun/72h + yulduz o'chgan -> BIG_5): {self.get_unified_comp_queue_pending():,} ta",
             "",
             f"🛡️ 365D TRACKER (Maqsad: {tr365['target_365d']:,}):",
             f"• Real kirgan (365D): {tr365['joined_365d']:,} / {tr365['target_365d']:,} | Qoldi: {tr365['remaining_365d']:,} | Zakaz: {tr365['ordered_365d']:,} | Sarf: ${tr365['spent_usd_365d']:.2f}",

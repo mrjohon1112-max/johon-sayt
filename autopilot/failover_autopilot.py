@@ -1099,14 +1099,11 @@ class FailoverAutopilot16:
                     (r["id"], r["name"], usd, last_alert_ts, t_str),
                 )
 
+        # ESKI PANELLAR UCHUN "BALANS TUGADI / PUL SOLING" ALERTLARI BUTUNLAY O'CHIRILGAN!
+        # Balans ogohlantirishlari FAQAT BIG_5 ning 5 ta asosiy paneli (<$5.00) uchun ishlaydi.
         alerts_sent: List[str] = []
-        if send_alerts and due_alert_lines:
-            combined_msg = "\n".join([
-                f"⚠️ DIQQAT: Faol fermalar balansi ${self.LOW_BALANCE_THRESHOLD_USD:.2f} dan tushdi (yoki tugadi)! Uzluksiz oqim uchun to'ldiring:",
-                *due_alert_lines,
-            ])
-            self.tg.send(combined_msg)
-            alerts_sent.append(combined_msg)
+        if hasattr(self, "big5") and self.big5 is not None:
+            self.big5.refresh_big5_balances_if_due(force=True, send_alerts=send_alerts)
 
         out = {
             "checked": len(results),
@@ -1726,14 +1723,8 @@ class FailoverAutopilot16:
                         )
                     self._put_farm_on_cooldown(c_write, slot["farm_id"], 120, err)
                 if is_oof:
-                    p_key = str(slot.get("parent_farm") or slot["farm_id"].split("_")[0])
-                    short_n = str(slot["name"]).split(" [", 1)[0].split(". ", 1)[-1]
-                    dom = _extract_domain(str(slot.get("api_url", "")))
-                    need_usd = self._estimate_farm_daily_need_usd(p_key, slot["name"], str(slot.get("api_url", "")), 4)
-                    self.tg.send(
-                        f"🚨 BALANS TUGADI: {short_n} ({dom}) — $0.00 qoldi -> Kunlik oqim uchun ${need_usd:.2f} soling!\n"
-                        f"⚡ Zero-Stall: keyingi toza fermaga darhol o'tkazilmoqda."
-                    )
+                    # Eski panellar uchun "BALANS TUGADI / pul soling" Telegram alerti o'chirilgan (faqat BIG_5 da <$5.00 alert bor)
+                    pass
                 failover_notes.append(f"⚡ {slot['name']} to'xtadi ({err}) -> Keyingi toza fermaga o'tkazildi!")
 
         return logs, failover_notes, spent, dispatched_total
@@ -1961,6 +1952,15 @@ class FailoverAutopilot16:
                 qty = min(qty, rem_safe_members)
             drop_pool = "MAIN"
             if tg_name == "pre_renew_prem":
+                # 27-kun / 72h oldindan o'rin yopish (48h pishirib qo'yish konveyeri) -> TO'G'RIDAN-TO'G'RI BIG_5 ORQALI!
+                if hasattr(self, "big5") and self.big5 is not None and not dry_run:
+                    b_res = self.big5.dispatch_big5_drip_tick(is_compensation=True, requested_qty=qty)
+                    if b_res and b_res.get("ok"):
+                        all_logs.append(
+                            f"♻️ [BIG_5 72h Pre-Renewal] {b_res['panel']} #{b_res['service_id']}: {b_res['qty']:,} ta -> #{b_res['order_id']} (${b_res['charge']:.3f})"
+                        )
+                        spent += float(b_res.get("charge") or 0.0)
+                        continue
                 cands = [s for s in slots if s["tier"] in ("30d", "45d") and s.get("refill")]
                 is_p = 1
                 drop_budget = rem_budget - spent
@@ -2219,19 +2219,22 @@ class FailoverAutopilot16:
             f"• {d['date']}: ⭐ Pishgan(48h+): {d['prem_ripe']:,} | ⏳ Pishmoqda(<48h): {d['prem_ripening']:,} | 👤 Oddiy: {d['regular']:,}"
             for d in real_v["daily_breakdown"][-7:]
         ] or ["• Hali jonli kirishlar qayd etilmagan"]
-        new_panels_blk = self.panel_tracker.format_hourly_newpanels_block()
+        # Jonli BIG_5 balanslari (keshsiz, real vaqtda API dan) + 5/5 panel bloki (7Panel #21069 bilan!)
+        big5_live_blk = self.big5.format_live_big5_panels_block(refresh=bool(check_balances))
+        _, big5_day_usd = self.big5._recent_ordered_qty(24.0)
+        unified_pending = self.big5.get_unified_comp_queue_pending()
         lr = self.panel_tracker.link_manager.get_rate_stats()
 
         return "\n".join([
             f"📊 JONLI AVTOPILOT HOLATI — 900K REAL PREMIUM ({now_tashkent()})",
             f"• Holat: {paused_txt} | Real (Net) 900K Premium ⭐: {live_prem_now:,} / {prem_goal_now:,} (qoldi: {net_900k_rem:,}) | Oddiy baza: alohida",
-            f"• Premium rejimi: FAQAT 3 ta yirik server (<$1.90/1K, 1,050,000 sig'im) | Private Link 1:1: {lr['hourly_created']}/{lr['hourly_limit']}/h, {lr['daily_created']}/{lr['daily_limit']}/kun",
+            f"• Rejim: STRICT_BALANCED_5_PANEL (5 ta BIG_5 panel teng navbatda) | Private Link 1:1: {lr['hourly_created']}/{lr['hourly_limit']}/h, {lr['daily_created']}/{lr['daily_limit']}/kun",
             f"• TOP-1 Qulf: {rank1_line} | Qalqon: {shield_line}",
             f"• {self.get_global_search_timer_line()}",
             f"• 📉 Oxirgi soat chiqib ketdi: {leave_stats['left_total']:,} ta (Premium: {leave_stats['left_premium']:,} ta) | Yulduzi o'chgan (getChatMember): {real_v.get('star_lost_total', 0):,} ta",
-            f"• ♻️ #1 Ustuvor Auto-Qoplash: -{comp_sum['minus_total']:,} -> +{comp_sum['plus_total']:,} (Premium: -{comp_sum['minus_prem']:,} / +{comp_sum['plus_prem']:,} | Navbatda: {comp_sum['pending_total']:,})",
+            f"• ♻️ #1 Ustuvor Auto-Qoplash (BIG_5 yagona navbat): -{comp_sum['minus_total']:,} -> +{comp_sum['plus_total']:,} (Premium: -{comp_sum['minus_prem']:,} / +{comp_sum['plus_prem']:,} | Navbatda: {unified_pending:,})",
             *high_drop_lines,
-            f"• Byudjet [{budget_label}]: ${spent_today:.2f} / ${eff_budget:.2f} | Raqib/Radar: {eff_raqib_mult:.2f}x ({eff_raqib_who})",
+            f"• Kunlik BIG_5 byudjet: ${big5_day_usd:.2f} / ${self.big5.daily_budget_usd:.2f} | Raqib/Radar: {eff_raqib_mult:.2f}x ({eff_raqib_who})",
             "",
             f"🚦 XAVFSIZ KUNLIK OQIM ({flow_st['band_label']} | A'zolar: {flow_st['members']:,}):",
             f"• Bugun real Premium: {flow_st['sent_total_today']:,} / {flow_st['safe_daily_cap']:,} ta (tomchi limiti: 500–1,000)",
@@ -2241,15 +2244,7 @@ class FailoverAutopilot16:
             f"• ✅ Pishgan (48h+): {real_v['ripe_48h_plus']:,} | ⏳ Pishmoqda (<48h): {real_v['ripening_in_progress']:,} | ♻️ 72h (27-kun): {ripen['expiring_72h']:,}",
             *daily_lines,
             "",
-            f"📦 SIG'IM (3 ta yirik Premium server | Blacklist: {cap_info['blacklisted_count']} ta):",
-            f"• Bo'sh Premium sig'im: {cap_info['prem_available_cap']:,} | Umumiy: {cap_info['total_available_cap']:,}",
-            "",
-            f"💰 3 TA YIRIK PREMIUM SERVER BALANSI (Jami: ${bal.get('total_usd', 0.0):.2f} | <$5.00: {len(bal.get('low_farms', []))} ta):",
-            f"• {p5_bal_str}",
-            "",
-            "💧 KEYINGI TOMCHILAR (har biri <= 1,000):",
-            *drop_lines,
-            *(["", new_panels_blk] if new_panels_blk else []),
+            big5_live_blk,
         ])
 
     # ── MINI_POOL_165K (HOZIROQ faol — 21-dekabr qulfi yechildi, 8 kanal / 6 panel) ──
@@ -2650,7 +2645,28 @@ class FailoverAutopilot16:
             # Qoplash (replacement) kunlik safe flow throttle dan to'liq ozod (bypass) va har tomchi <= 1,000
             qty_to_fill = min(need_total, self.MAX_PREM_DROP_QTY if tg_name == "prem" else 500)
             if tg_name == "prem":
-                # Barcha toza faol 30d/45d Refill Premium panellar (eng arzonidan boshlab)
+                # BARCHA Premium o'rin yopish (drop + 27-kun/72h + yulduzi o'chgan) -> TO'G'RIDAN-TO'G'RI BIG_5 ORQALI!
+                if hasattr(self, "big5") and self.big5 is not None:
+                    b_res = self.big5.dispatch_big5_drip_tick(is_compensation=True, requested_qty=qty_to_fill)
+                    if b_res and b_res.get("ok"):
+                        disp = int(b_res["qty"])
+                        sp = float(b_res.get("charge") or 0.0)
+                        left_to_credit = disp
+                        with self._lock, self._connect() as conn:
+                            for r in group_rows:
+                                if left_to_credit <= 0:
+                                    break
+                                gap = max(0, int(r["qty_needed"]) - int(r["qty_filled"]))
+                                add = min(gap, left_to_credit)
+                                if add > 0:
+                                    conn.execute("UPDATE compensation_queue SET qty_filled = qty_filled + ? WHERE id = ?", (add, int(r["id"])))
+                                    left_to_credit -= add
+                        total_spent += sp
+                        total_disp += disp
+                        logs.append(
+                            f"♻️ Auto-Qoplash [BIG_5] (+{disp:,} prem | {b_res['panel']} #{b_res['service_id']} -> #{b_res['order_id']}, ${sp:.3f})"
+                        )
+                        continue
                 cands = [
                     s for s in slots
                     if s["tier"] in ("30d", "45d")

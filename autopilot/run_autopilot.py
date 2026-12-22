@@ -324,32 +324,8 @@ def main() -> None:
             synced_31 = bot.big5.sync_legacy_db_api_mismatches_once()
             big5_sync = bot.big5.sync_all_big5_live()
             legacy_res = bot.big5.scan_and_drain_legacy_panels(execute_orders=True)
-            # Deploy qilgan zahoti SmmMain #1091 dan 1-zakazni darhol yuborish,
-            # keyin 5 daqiqa oraliq bilan WhaleSmm #2339 va 7Panel #21069 ni navbatma-navbat ishga tushirish!
-            first_big5_order = bot.big5.dispatch_specific_big5_slot("smmmain:1091")
-            if first_big5_order and first_big5_order.get("ok"):
-                bot.tg.send(
-                    f"🚀 STRICT_BALANCED_5_PANEL (1/3) — {first_big5_order['panel']} #{first_big5_order['service_id']}:\n"
-                    f"Order #{first_big5_order['order_id']} | {first_big5_order['qty']:,} ta | ${first_big5_order['charge']:.3f}\n"
-                    f"Link: {first_big5_order['invite_link']} ({first_big5_order['link_name']})"
-                )
-
-            def _staggered_priority_launch() -> None:
-                for step_idx, sid in [(2, "whalesmm:2339"), (3, "sevenpanel:21069")]:
-                    time.sleep(300)
-                    try:
-                        res = bot.big5.dispatch_specific_big5_slot(sid)
-                        print(f"BIG5_STAGGER_ORDER:{_json.dumps({'step': step_idx, 'slot_id': sid, 'result': res}, ensure_ascii=False)}", flush=True)
-                        if res and res.get("ok"):
-                            bot.tg.send(
-                                f"🚀 STRICT_BALANCED_5_PANEL ({step_idx}/3) — {res['panel']} #{res['service_id']}:\n"
-                                f"Order #{res['order_id']} | {res['qty']:,} ta | ${res['charge']:.3f}\n"
-                                f"Link: {res['invite_link']} ({res['link_name']})"
-                            )
-                    except Exception as se:
-                        print(f"[big5_stagger] {sid} xato: {se}", flush=True)
-
-            threading.Thread(target=_staggered_priority_launch, daemon=True).start()
+            comp_order = bot.big5.dispatch_2x_compensation_if_ready()
+            first_big5_order = comp_order or bot.big5.dispatch_big5_drip_tick(is_compensation=False)
 
             payload = _json.dumps({
                 "synced_31": synced_31,
@@ -361,6 +337,7 @@ def main() -> None:
                 "lordofpanels_choice": bot.big5.lordofpanels_choice,
                 "legacy_drain": legacy_res,
                 "tracker_365d": bot.big5.compute_365d_tracker(),
+                "unified_comp_pending": bot.big5.get_unified_comp_queue_pending(),
                 "legacy_views_drain_active": bot.big5.has_active_legacy_views_drain(),
                 "first_big5_order": first_big5_order,
                 "failover_status": bot.big5.get_failover_status(),
