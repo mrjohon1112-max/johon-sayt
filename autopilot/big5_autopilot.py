@@ -44,7 +44,12 @@ LEGACY_DRAIN_SERVICES: Dict[str, List[int]] = {
     "global-smm": [],
 }
 
-ADAPTIVE_STEP_LADDER = [500, 1000, 2000, 3000, 5000]
+ADAPTIVE_STEP_LADDER = [500, 1000, 1500, 2000]
+
+BANNED_BIG5_SLOTS = {
+    ("smmttop", 4424),      # Ketma-ket 5 marta Partial — BUTUNLAY O'CHIRILGAN
+    ("spiderpanel", 117),   # Zaxira/o'chiq — faqat #167 faol
+}
 
 
 def _env_bool(name: str, default: bool = False) -> bool:
@@ -159,12 +164,12 @@ def build_big5_slots(
     post_fn: Optional[Callable[[str, Dict[str, Any], float], Any]] = None,
 ) -> Dict[str, Big5ServiceSlot]:
     """
-    Zaxira yo'q — BARCHA 5 ta yangi panel (7 ta Service ID) birinchi kundan teng AKTIV!
-    - SpiderPanel: #117, #167 (max $4.00/1K)
-    - SmmTTop: #4443, #4424 (max $4.00/1K)
-    - WhaleSmm: #2339 (max $4.00/1K, processing da link immutable)
-    - SmmMain: #1091 (max $4.00/1K)
-    - 7Panel: #21069 (HIGH_BASE_NITRO, max $4.60/1K, min 1000, max 400K)
+    STRICT_BALANCED_5_PANEL — 5 ta panel = 5 ta eng toza asosiy slot (1 panel = 1 toza ID):
+    - SpiderPanel: #167 (ENABLE_SPIDER_167=true; #117 o'chiq/zaxira)
+    - SmmTTop: #4443 (ENABLE_SMMTTOP_4443=true; #4424 BUTUNLAY O'CHIRILGAN!)
+    - WhaleSmm: #2339 (ENABLE_WHALESMM_2339=true, processing da link immutable)
+    - SmmMain: #1091 (ENABLE_SMMMAIN_1091=true)
+    - 7Panel: #21069 (ENABLE_7PANEL_21069=true, max $4.60/1K, min 1000, max 400K)
     """
     std_max = float(os.environ.get("MAX_PANEL_RATE_PER_1K", "4.00"))
     high_max = float(os.environ.get("SEVENPANEL_MAX_RATE_PER_1K", "4.60"))
@@ -174,40 +179,40 @@ def build_big5_slots(
             "spiderpanel", "SpiderPanel", "SP",
             os.environ.get("SPIDERPANEL_API_URL", "https://spiderpanel.com/api/v2"),
             os.environ.get("SPIDERPANEL_API_KEY", ""),
-            _parse_int_list(os.environ.get("SPIDERPANEL_SERVICE_IDS", "117,167"), [117, 167]),
-            _env_bool("ENABLE_SPIDERPANEL", True),
+            [167],
+            _env_bool("ENABLE_SPIDER_167", _env_bool("ENABLE_SPIDERPANEL", True)),
             std_max, 2.70, 500, 200_000, False, False,
         ),
         (
             "smmttop", "SmmTTop", "ST",
             os.environ.get("SMMTTOP_API_URL", "https://smmttop.com/api/v2"),
             os.environ.get("SMMTTOP_API_KEY", ""),
-            _parse_int_list(os.environ.get("SMMTTOP_SERVICE_IDS", "4443,4424"), [4443, 4424]),
-            _env_bool("ENABLE_SMMTTOP", True),
+            [4443],
+            _env_bool("ENABLE_SMMTTOP_4443", _env_bool("ENABLE_SMMTTOP", True)),
             std_max, 2.52, 500, 200_000, False, False,
         ),
         (
             "whalesmm", "WhaleSmm", "WS",
             os.environ.get("WHALESMM_API_URL", "https://whalesmm.com/api/v2"),
             os.environ.get("WHALESMM_API_KEY", ""),
-            _parse_int_list(os.environ.get("WHALESMM_SERVICE_IDS", "2339"), [2339]),
-            _env_bool("ENABLE_WHALESMM", True),
+            [2339],
+            _env_bool("ENABLE_WHALESMM_2339", _env_bool("ENABLE_WHALESMM", True)),
             std_max, 3.39, 500, 200_000, True, False,
         ),
         (
             "smmmain", "SmmMain", "SM",
             os.environ.get("SMMMAIN_API_URL", "https://smmmain.com/api/v2"),
             os.environ.get("SMMMAIN_API_KEY", ""),
-            _parse_int_list(os.environ.get("SMMMAIN_SERVICE_IDS", "1091"), [1091]),
-            _env_bool("ENABLE_SMMMAIN", True),
-            std_max, 2.99, 100, 100_000, False, False,
+            [1091],
+            _env_bool("ENABLE_SMMMAIN_1091", _env_bool("ENABLE_SMMMAIN", True)),
+            std_max, 2.99, 500, 100_000, False, False,
         ),
         (
             "sevenpanel", "7Panel", "7P",
             os.environ.get("SEVENPANEL_API_URL", "https://7panel.net/api/v2"),
             os.environ.get("SEVENPANEL_API_KEY", ""),
-            _parse_int_list(os.environ.get("SEVENPANEL_SERVICE_IDS", "21069"), [21069]),
-            _env_bool("ENABLE_SEVENPANEL", True),
+            [21069],
+            _env_bool("ENABLE_7PANEL_21069", _env_bool("ENABLE_SEVENPANEL", True)),
             high_max, 4.50, 1000, 400_000, False, True,
         ),
     ]
@@ -215,6 +220,8 @@ def build_big5_slots(
     slots: Dict[str, Big5ServiceSlot] = {}
     for pkey, dname, scode, url, key, sids, en, mrate, frate, fmin, fmax, imm, hbase in specs:
         for sid in sids:
+            if (pkey, sid) in BANNED_BIG5_SLOTS:
+                continue
             slot_id = f"{pkey}:{sid}"
             slots[slot_id] = Big5ServiceSlot(
                 slot_id=slot_id,
@@ -269,6 +276,7 @@ class Big5AutopilotEngine:
         self.autopilot_enabled = _env_bool("AUTOPILOT_ENABLED", True)
         self.dry_run = _env_bool("DRY_RUN", False)
         self.target_members = int(os.environ.get("TARGET_MEMBERS", "900000"))
+        self.target_365d = int(os.environ.get("TARGET_365D", "200000"))
         self.daily_budget_usd = float(os.environ.get("DAILY_BUDGET_USD", "160.0"))
         self.max_daily_comp_usd = float(os.environ.get("MAX_DAILY_COMP_USD", "120.0"))
         self.target_blended_1k = float(os.environ.get("TARGET_BLENDED_RATE_1K", "3.40"))
@@ -277,12 +285,20 @@ class Big5AutopilotEngine:
         self.safe_daily_cap = int(os.environ.get("SAFE_DAILY_CAP", "76000"))
         self.grace_minutes = int(os.environ.get("GRACE_MINUTES", "40"))
         self.staggered_slot_mode = _env_bool("STAGGERED_SLOT_MODE", True)
+        self.stagger_seconds = float(os.environ.get("BIG5_STAGGER_SECONDS", "300"))
+        self.target_post_link = (
+            os.environ.get("TARGET_POST_LINK")
+            or os.environ.get("TARGET_LINK")
+            or os.environ.get("TARGET_GROUP_LINK")
+            or ""
+        ).strip()
 
         self.panel_balances: Dict[str, float] = {}
         self.conversion_services: Dict[str, Dict[str, Any]] = {}
         self.legacy_panels: Dict[str, Dict[str, Any]] = {}
         self.lordofpanels_choice: Dict[str, Any] = {}
         self.last_slot_dispatch_ts: float = 0.0
+        self.last_balance_refresh_ts: float = 0.0
         self.last_refund_watch_ts: float = 0.0
         self.last_star_scan_ts: float = 0.0
         self.last_balance_alert_ts: Dict[str, float] = {}
@@ -337,6 +353,33 @@ class Big5AutopilotEngine:
                     last_refill_ts REAL NOT NULL DEFAULT 0.0,
                     refill_count INTEGER NOT NULL DEFAULT 0
                 );
+
+                CREATE TABLE IF NOT EXISTS legacy_365d_orders (
+                    order_id TEXT PRIMARY KEY,
+                    panel_key TEXT NOT NULL,
+                    display_name TEXT NOT NULL,
+                    service_id INTEGER NOT NULL,
+                    service_name TEXT NOT NULL DEFAULT '',
+                    qty INTEGER NOT NULL,
+                    rate_per_1k REAL NOT NULL DEFAULT 0.0,
+                    charge_usd REAL NOT NULL DEFAULT 0.0,
+                    invite_link TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL DEFAULT 0.0
+                );
+
+                CREATE TABLE IF NOT EXISTS legacy_views_drain_orders (
+                    order_id TEXT PRIMARY KEY,
+                    panel_key TEXT NOT NULL,
+                    display_name TEXT NOT NULL,
+                    service_id INTEGER NOT NULL,
+                    kind TEXT NOT NULL DEFAULT 'views',
+                    service_name TEXT NOT NULL DEFAULT '',
+                    qty INTEGER NOT NULL,
+                    rate_per_1k REAL NOT NULL DEFAULT 0.0,
+                    charge_usd REAL NOT NULL DEFAULT 0.0,
+                    target_link TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL DEFAULT 0.0
+                );
                 """
             )
             # Runtime sozlamalarni DB dan tiklash (agar admin /set_target yoki /set_budget qilgan bo'lsa)
@@ -349,6 +392,13 @@ class Big5AutopilotEngine:
                 if r:
                     setattr(self, attr, cast(r["v"]))
 
+            # Chala/o'chirilgan slotlarni DB da DISABLED qilish (#4424 va #117)
+            for bp, bsid in BANNED_BIG5_SLOTS:
+                conn.execute(
+                    "UPDATE big5_service_state SET status = 'DISABLED', quarantine_reason = 'Chala/o''chiq slot' WHERE slot_id = ?",
+                    (f"{bp}:{bsid}",),
+                )
+
             for sid, slot in self.slots.items():
                 conn.execute(
                     """
@@ -356,8 +406,16 @@ class Big5AutopilotEngine:
                         slot_id, panel_key, service_id, status, current_chunk_qty, updated_at
                     ) VALUES (?, ?, ?, 'ACTIVE', ?, ?)
                     """,
-                    (sid, slot.panel_key, slot.service_id, slot.min_qty, time.time()),
+                    (sid, slot.panel_key, slot.service_id, max(500, slot.min_qty), time.time()),
                 )
+
+            # WhaleSmm #2339 ni STRICT_BALANCED_5_PANEL ga o'tishda bir marta avto-unpause qilish
+            unp = conn.execute("SELECT v FROM big5_runtime_meta WHERE k = 'unpause_whalesmm_2339_v1'").fetchone()
+            if not unp:
+                conn.execute(
+                    "UPDATE big5_service_state SET status = 'ACTIVE', quarantine_reason = '', consecutive_warn = 0 WHERE slot_id = 'whalesmm:2339'"
+                )
+                conn.execute("INSERT OR REPLACE INTO big5_runtime_meta (k, v) VALUES ('unpause_whalesmm_2339_v1', '1')")
 
     def _set_meta(self, k: str, v: str) -> None:
         with self._lock, self._connect() as conn:
@@ -536,14 +594,108 @@ class Big5AutopilotEngine:
             self.conversion_services["reactions"] = best_react
 
     # ------------------------------------------------------------------
-    # 3. ESKI PANELLARNI DRAIN_AND_RETIRE + REFUND_WATCH
+    # 3. ESKI PANELLARNI DRAIN_AND_RETIRE (365D -> VIEWS/CLICK) + REFUND_WATCH
     # ------------------------------------------------------------------
+    @staticmethod
+    def _find_legacy_365d_service(
+        panel_key: str, svc_list: List[Dict[str, Any]], balance_usd: float
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+        non_member_kw = (
+            "view", "reaction", "story", "vote", "poll", "comment",
+            "share", "boost", "star", "bot start", "click", "search",
+        )
+        member_kw = ("member", "subscriber", "channel", "group")
+        re_365 = re.compile(r"(?:\b365\s*d(?:ay)?s?\b|\b365d\b|\b1\s*year\b|\b1year\b|non[\s\-]?drop\s*365)", re.I)
+
+        cands: List[Dict[str, Any]] = []
+        for item in svc_list:
+            try:
+                sid = int(item.get("service"))
+                rate = round(float(item.get("rate") or 0.0), 4)
+                mn = max(1, int(float(item.get("min") or 100)))
+                mx = max(mn, int(float(item.get("max") or 0)))
+            except Exception:
+                continue
+            if (panel_key, sid) in BLOCKED_LEGACY_SERVICES:
+                continue
+            if rate <= 0.0 or rate > 4.00:
+                continue
+            nm = str(item.get("name") or "")
+            cat = str(item.get("category") or "")
+            blob = f"{nm} {cat}".lower()
+            if "telegram" not in blob:
+                continue
+            if any(k in blob for k in non_member_kw):
+                continue
+            if not any(k in blob for k in member_kw):
+                continue
+            if not re_365.search(blob):
+                continue
+            min_cost = round((mn / 1000.0) * rate, 4)
+            is_nondrop = ("non drop" in blob or "non-drop" in blob or "no drop" in blob or "refill" in blob or bool(item.get("refill")))
+            cands.append({
+                "service_id": sid, "name": nm[:80], "rate": rate,
+                "min": mn, "max": mx, "min_order_cost": min_cost, "is_nondrop": is_nondrop,
+            })
+
+        if not cands:
+            return None, None
+        cands.sort(key=lambda x: (0 if x["is_nondrop"] else 1, x["rate"], x["min_order_cost"]))
+        cheapest_any = cands[0]
+        affordable = [c for c in cands if balance_usd >= c["min_order_cost"]]
+        return (affordable[0] if affordable else None), cheapest_any
+
+    @staticmethod
+    def _find_legacy_views_click_service(
+        panel_key: str, svc_list: List[Dict[str, Any]], balance_usd: float
+    ) -> Optional[Dict[str, Any]]:
+        cands: List[Dict[str, Any]] = []
+        for item in svc_list:
+            try:
+                sid = int(item.get("service"))
+                rate = round(float(item.get("rate") or 0.0), 5)
+                mn = max(1, int(float(item.get("min") or 10)))
+                mx = max(mn, int(float(item.get("max") or 0)))
+            except Exception:
+                continue
+            if (panel_key, sid) in BLOCKED_LEGACY_SERVICES:
+                continue
+            if rate <= 0.0 or rate > 1.00:
+                continue
+            nm = str(item.get("name") or "")
+            cat = str(item.get("category") or "")
+            blob = f"{nm} {cat}".lower()
+            if "telegram" not in blob:
+                continue
+            if any(bad in blob for bad in ("story", "live", "auto view", "auto-view", "subscription", "member", "subscriber")):
+                continue
+            kind = None
+            prio = 9
+            if "view" in blob and "reaction" not in blob:
+                kind = "views"
+                prio = 0 if "post" in blob else 1
+            elif "search" in blob or "click" in blob:
+                kind = "search_click"
+                prio = 2
+            elif "reaction" in blob and ("positive" in blob or "mix" in blob or "👍" in nm or "🔥" in nm or "❤️" in nm):
+                kind = "reactions"
+                prio = 3
+            if not kind:
+                continue
+            min_cost = round((mn / 1000.0) * rate, 5)
+            if balance_usd < min_cost:
+                continue
+            cands.append({
+                "service_id": sid, "kind": kind, "prio": prio, "name": nm[:80],
+                "rate": rate, "min": mn, "max": mx, "min_order_cost": min_cost,
+            })
+
+        if not cands:
+            return None
+        cands.sort(key=lambda x: (x["prio"], x["rate"], x["min_order_cost"]))
+        return cands[0]
+
     def scan_and_drain_legacy_panels(self, execute_orders: bool = True) -> List[Dict[str, Any]]:
-        """
-        Barcha eski panellarni (1xPanel, GrowFollows, SmmServer, MINI_POOL_165K, LordOfPanels $16.46 va b.)
-        tekshiradi: balans >= min_order_cost bo'lsa 1:1 private linkda 30D Premium urib 0 gacha tugatadi,
-        aks holda RETIRED_DRAINED qiladi.
-        """
         results: List[Dict[str, Any]] = []
         farms = load_configured_farms()
         seen_panels = set()
@@ -567,75 +719,68 @@ class Big5AutopilotEngine:
                 results.append({"panel": f["name"], "panel_key": pkey, "status": "API_ERR", "balance_usd": None, "note": b_err})
                 continue
 
-            # LordOfPanels ($16.46, #3938 BLOKDA!) uchun toza 30D Premium qidirish
             chosen_sid = 0
             chosen_rate = 0.0
-            chosen_min = 500
+            chosen_min = 100
             chosen_name = ""
-            candidates = LEGACY_DRAIN_SERVICES.get(pkey, [])
+            drain_mode = "none"
+            min_cost = 999.0
+            status = "RETIRED_DRAINED"
+            note = "balans < $0.01"
+            order_placed = None
 
-            if pkey == "lordofpanels" and bal >= 0.50:
+            if bal >= 0.01:
                 svc_raw = tmp_client._raw_post({"action": "services"})
                 svc_list = svc_raw if isinstance(svc_raw, list) else []
-                clean_cands = []
-                for item in svc_list:
-                    try:
-                        sid = int(item.get("service"))
-                        rate = float(item.get("rate") or 99.0)
-                        mn = int(float(item.get("min") or 100))
-                        mx = int(float(item.get("max") or 0))
-                    except Exception:
-                        continue
-                    if (pkey, sid) in BLOCKED_LEGACY_SERVICES:
-                        continue
-                    nm = str(item.get("name") or "")
-                    low = nm.lower()
-                    has_refill = bool(item.get("refill")) or "refill" in low or "non drop" in low or "non-drop" in low or "guarantee" in low
-                    if "telegram" in low and "premium" in low and ("30" in low or "30d" in low) and rate <= 4.00 and mx >= 10000 and has_refill:
-                        clean_cands.append({"service_id": sid, "rate": rate, "min": mn, "max": mx, "name": nm[:80]})
-                clean_cands.sort(key=lambda x: x["rate"])
-                if clean_cands:
-                    best = clean_cands[0]
-                    chosen_sid, chosen_rate, chosen_min, chosen_name = best["service_id"], best["rate"], best["min"], best["name"]
-                    self.lordofpanels_choice = {"found": True, "chosen": best, "total_candidates": len(clean_cands)}
+
+                best_365, any_365 = self._find_legacy_365d_service(pkey, svc_list, bal)
+                if best_365 is not None:
+                    chosen_sid = int(best_365["service_id"])
+                    chosen_rate = float(best_365["rate"])
+                    chosen_min = int(best_365["min"])
+                    chosen_name = str(best_365["name"])
+                    min_cost = float(best_365["min_order_cost"])
+                    drain_mode = "365d"
+                    status = "DRAINING_365D"
+                    note = f"365D #{chosen_sid} (${chosen_rate:.3f}/1K, min {chosen_min}, min_cost ${min_cost:.2f})"
+
+                    if execute_orders and self.autopilot_enabled and not self.dry_run:
+                        if not self._has_active_order(pkey, chosen_sid):
+                            max_affordable = int((bal / max(0.01, chosen_rate)) * 1000 * 0.98)
+                            qty = min(max_affordable, 1000, int(best_365["max"]))
+                            if qty >= chosen_min:
+                                order_placed = self._place_legacy_365d_order(
+                                    pkey, f["name"], url, key, chosen_sid, chosen_rate, qty, chosen_name
+                                )
+                                if order_placed and order_placed.get("ok"):
+                                    self._notify(
+                                        f"♻️ ESKI PANEL 365D DRAIN ({f['name']} ${bal:.2f}): "
+                                        f"#{chosen_sid} ({chosen_name[:45]}) -> Order #{order_placed['order_id']} ({qty:,} ta, 1:1 private link)"
+                                    )
                 else:
-                    self.lordofpanels_choice = {"found": False, "balance_usd": bal, "note": "Toza 30D Premium (<=$4/1K, refill/non-drop) topilmadi — pul saqlandi"}
-                    self._notify(f"⚠️ LordOfPanels (${bal:.2f}): #3938 blokda, toza 30D Premium (<=$4/1K, refill/non-drop) topilmadi. Pul kuydirilmadi!")
-            elif candidates:
-                # Birinchi bloklanmagan nomzodning jonli rate/min ini olish
-                svc_raw = tmp_client._raw_post({"action": "services"})
-                svc_map = {}
-                if isinstance(svc_raw, list):
-                    for item in svc_raw:
-                        try:
-                            svc_map[int(item.get("service"))] = item
-                        except Exception:
-                            pass
-                for sid in candidates:
-                    if (pkey, sid) in BLOCKED_LEGACY_SERVICES:
-                        continue
-                    it = svc_map.get(sid)
-                    if it:
-                        chosen_sid = sid
-                        chosen_rate = round(float(it.get("rate") or 1.85), 4)
-                        chosen_min = max(1, int(float(it.get("min") or 100)))
-                        chosen_name = str(it.get("name") or "")[:60]
-                        break
+                    best_vc = self._find_legacy_views_click_service(pkey, svc_list, bal)
+                    if best_vc is not None:
+                        chosen_sid = int(best_vc["service_id"])
+                        chosen_rate = float(best_vc["rate"])
+                        chosen_min = int(best_vc["min"])
+                        chosen_name = str(best_vc["name"])
+                        min_cost = float(best_vc["min_order_cost"])
+                        drain_mode = str(best_vc["kind"])
+                        status = "DRAINING_VIEWS"
+                        note = f"{drain_mode.upper()} #{chosen_sid} (${chosen_rate:.4f}/1K, min {chosen_min}, min_cost ${min_cost:.4f})"
 
-            min_cost = round((chosen_min / 1000.0) * chosen_rate, 4) if (chosen_sid and chosen_rate > 0) else 999.0
-            status = "DRAINING" if (chosen_sid and bal >= min_cost) else "RETIRED_DRAINED"
-            note = f"#{chosen_sid} (${chosen_rate:.2f}/1K, min {chosen_min}, min_cost ${min_cost:.2f})" if chosen_sid else "mos 30D servis yo'q yoki balans yetarli emas"
-
-            order_placed = None
-            if status == "DRAINING" and execute_orders and self.autopilot_enabled and not self.dry_run:
-                # Bir vaqtda max 1 aktiv zakaz tekshiruvi
-                if not self._has_active_order(pkey, chosen_sid):
-                    max_affordable = int((bal / max(0.01, chosen_rate)) * 1000 * 0.98)
-                    qty = min(max_affordable, 1000)
-                    if qty >= chosen_min:
-                        order_placed = self._place_legacy_drain_order(pkey, f["name"], url, key, chosen_sid, chosen_rate, qty)
-                        if order_placed and order_placed.get("ok") and pkey == "lordofpanels":
-                            self._notify(f"♻️ LordOfPanels (${bal:.2f}) drain: toza 30D Premium #{chosen_sid} ({chosen_name}) tanlandi -> Order #{order_placed['order_id']} ({qty} ta)")
+                        if execute_orders and self.autopilot_enabled and not self.dry_run and self.target_post_link:
+                            max_affordable = int((bal / max(0.0001, chosen_rate)) * 1000 * 0.96)
+                            qty = min(max_affordable, int(best_vc["max"]), 50_000)
+                            if qty >= chosen_min:
+                                order_placed = self._place_legacy_views_drain_order(
+                                    pkey, f["name"], url, key, chosen_sid, drain_mode, chosen_rate, qty, chosen_name
+                                )
+                    else:
+                        if any_365 is not None:
+                            note = f"365D #{any_365['service_id']} min_cost ${any_365['min_order_cost']:.2f} > balans ${bal:.2f}, mos views/click topilmadi"
+                        else:
+                            note = f"balans ${bal:.2f}: mos 365D yoki views/click servis topilmadi"
 
             with self._lock, self._connect() as conn:
                 conn.execute(
@@ -649,26 +794,31 @@ class Big5AutopilotEngine:
                 )
             results.append({
                 "panel": f["name"], "panel_key": pkey, "balance_usd": bal,
-                "service_id": chosen_sid, "rate": chosen_rate, "min_qty": chosen_min,
+                "drain_mode": drain_mode, "service_id": chosen_sid, "service_name": chosen_name,
+                "rate": chosen_rate, "min_qty": chosen_min,
                 "min_order_cost": min_cost if chosen_sid else None, "status": status,
                 "order_placed": order_placed, "note": note,
             })
         self.last_refund_watch_ts = time.time()
         return results
 
-    def _place_legacy_drain_order(
-        self, panel_key: str, display_name: str, api_url: str, api_key: str, service_id: int, rate: float, qty: int
+    def _place_legacy_365d_order(
+        self, panel_key: str, display_name: str, api_url: str, api_key: str,
+        service_id: int, rate: float, qty: int, service_name: str = ""
     ) -> Dict[str, Any]:
         p_code = panel_short_code(display_name, api_url)
         link_info = self.panel_tracker.link_manager.create_order_link(p_code, service_id, qty)
         if not link_info:
             return {"ok": False, "error": "private link yaratilmadi"}
         inv_url = link_info["invite_link"]
-        ok_l, err_l = assert_private_invite_link(inv_url, f"DRAIN {display_name} #{service_id}")
+        ok_l, err_l = assert_private_invite_link(inv_url, f"DRAIN-365D {display_name} #{service_id}")
         if not ok_l:
             self._notify(f"🚨 {err_l}")
             return {"ok": False, "error": err_l}
-        c = ManagedSmmPanelClient(panel_key, display_name, p_code, api_url, api_key, service_id, enabled=True, fallback_rate=rate, fallback_min=10, max_rate_per_1k=4.00, post_fn=self._post_fn)
+        c = ManagedSmmPanelClient(
+            panel_key, display_name, p_code, api_url, api_key, service_id,
+            enabled=True, fallback_rate=rate, fallback_min=10, max_rate_per_1k=4.00, post_fn=self._post_fn
+        )
         res = c.add_order(inv_url, qty, dry_run=self.dry_run)
         if "order" not in res:
             return {"ok": False, "error": str(res.get("error", "API xato"))}
@@ -676,10 +826,132 @@ class Big5AutopilotEngine:
         lname = self.panel_tracker.link_manager.rename_order_link(inv_url, p_code, service_id, oid, qty)
         est_chg = round((qty / 1000.0) * rate, 4)
         self.panel_tracker.record_external_panel_order(panel_key, service_id, oid, inv_url, lname, qty, rate, est_chg)
-        return {"ok": True, "order_id": oid, "invite_link": inv_url, "link_name": lname, "qty": qty, "charge": est_chg}
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO legacy_365d_orders (
+                    order_id, panel_key, display_name, service_id, service_name,
+                    qty, rate_per_1k, charge_usd, invite_link, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (oid, panel_key, display_name, int(service_id), service_name[:120], int(qty), float(rate), est_chg, inv_url, time.time()),
+            )
+        return {"ok": True, "mode": "365d", "order_id": oid, "invite_link": inv_url, "link_name": lname, "qty": qty, "charge": est_chg}
+
+    def _place_legacy_views_drain_order(
+        self, panel_key: str, display_name: str, api_url: str, api_key: str,
+        service_id: int, kind: str, rate: float, qty: int, service_name: str = ""
+    ) -> Dict[str, Any]:
+        target_url = self.target_post_link
+        if not target_url:
+            return {"ok": False, "error": "TARGET_POST_LINK / TARGET_LINK sozlanmagan"}
+        p_code = panel_short_code(display_name, api_url)
+        c = ManagedSmmPanelClient(
+            panel_key, display_name, p_code, api_url, api_key, service_id,
+            enabled=True, fallback_rate=rate, fallback_min=1, max_rate_per_1k=4.00, post_fn=self._post_fn
+        )
+        if self.dry_run:
+            res = {"order": f"DRY_V_{p_code}_{int(time.time())}", "dry_run": True}
+        else:
+            res = c._raw_post({"action": "add", "service": int(service_id), "link": target_url, "quantity": int(qty)})
+        if not isinstance(res, dict) or "order" not in res:
+            return {"ok": False, "error": str(res.get("error", "API xato") if isinstance(res, dict) else res)}
+        oid = str(res["order"])
+        est_chg = round((qty / 1000.0) * rate, 5)
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO legacy_views_drain_orders (
+                    order_id, panel_key, display_name, service_id, kind, service_name,
+                    qty, rate_per_1k, charge_usd, target_link, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (oid, panel_key, display_name, int(service_id), kind, service_name[:120], int(qty), float(rate), est_chg, target_url, time.time()),
+            )
+        return {"ok": True, "mode": kind, "order_id": oid, "target_link": target_url, "qty": qty, "charge": est_chg}
+
+    def compute_365d_tracker(self) -> Dict[str, Any]:
+        with self._lock, self._connect() as conn:
+            r = conn.execute(
+                """
+                SELECT COALESCE(SUM(o.qty), 0) AS ord_qty,
+                       COALESCE(SUM(o.charge_usd), 0.0) AS spent,
+                       COALESCE(SUM(COALESCE(p.joins_total, 0)), 0) AS joined
+                FROM legacy_365d_orders o
+                LEFT JOIN panel_orders p ON p.order_id = o.order_id AND p.panel = o.panel_key
+                WHERE o.order_id NOT LIKE 'DRY_%'
+                  AND COALESCE(LOWER(p.status), '') NOT IN ('canceled', 'refunded')
+                """
+            ).fetchone()
+            ord_qty = int(r["ord_qty"] or 0)
+            spent = round(float(r["spent"] or 0.0), 4)
+            joined = int(r["joined"] or 0)
+
+            leg_rows = conn.execute(
+                "SELECT last_balance_usd, rate_per_1k FROM legacy_panel_state WHERE status = 'DRAINING_365D'"
+            ).fetchall()
+            leg_bal = round(sum(float(x["last_balance_usd"] or 0.0) for x in leg_rows), 4)
+            est_cap = sum(
+                int((float(x["last_balance_usd"] or 0.0) / max(0.01, float(x["rate_per_1k"] or 1.0))) * 1000)
+                for x in leg_rows
+                if float(x["rate_per_1k"] or 0.0) > 0
+            )
+        rem = max(0, self.target_365d - joined)
+        shortfall = max(0, rem - est_cap)
+        return {
+            "target_365d": self.target_365d,
+            "ordered_365d": ord_qty,
+            "joined_365d": joined,
+            "remaining_365d": rem,
+            "spent_usd_365d": spent,
+            "legacy_365d_balance_usd": leg_bal,
+            "est_legacy_365d_capacity": est_cap,
+            "shortfall_after_legacy": shortfall,
+        }
+
+    def has_active_legacy_views_drain(self) -> bool:
+        cutoff = time.time() - 1800.0
+        with self._lock, self._connect() as conn:
+            r1 = conn.execute(
+                "SELECT 1 FROM legacy_panel_state WHERE status = 'DRAINING_VIEWS' AND last_balance_usd >= 0.01 LIMIT 1"
+            ).fetchone()
+            if r1 is not None:
+                return True
+            r2 = conn.execute(
+                "SELECT 1 FROM legacy_views_drain_orders WHERE created_at >= ? LIMIT 1",
+                (cutoff,),
+            ).fetchone()
+            return r2 is not None
+
+    def should_use_big5_conversion_views(self) -> bool:
+        return not self.has_active_legacy_views_drain()
+
+    def dispatch_conversion_views_if_allowed(self, post_link: str, qty: int = 200) -> Optional[Dict[str, Any]]:
+        if not self.should_use_big5_conversion_views():
+            return {"ok": False, "skipped": True, "reason": "legacy_views_drain_active"}
+        svc = self.conversion_services.get("views")
+        if not svc or not post_link:
+            return None
+        pkey = str(svc["panel_key"])
+        sid = int(svc["service_id"])
+        slot = next((s for s in self.slots.values() if s.panel_key == pkey), None)
+        if not slot:
+            return None
+        q = max(int(svc.get("min", 10)), int(qty))
+        c = ManagedSmmPanelClient(
+            pkey, slot.display_name, slot.short_code, slot.client.api_url, slot.client.api_key, sid,
+            enabled=True, fallback_rate=float(svc["rate"]), fallback_min=int(svc.get("min", 10)),
+            max_rate_per_1k=1.00, post_fn=self._post_fn
+        )
+        if self.dry_run:
+            res = {"order": f"DRY_CV_{slot.short_code}_{int(time.time())}", "dry_run": True}
+        else:
+            res = c._raw_post({"action": "add", "service": int(sid), "link": post_link, "quantity": int(q)})
+        if not isinstance(res, dict) or "order" not in res:
+            return {"ok": False, "error": str(res.get("error", "API xato") if isinstance(res, dict) else res)}
+        return {"ok": True, "panel": slot.display_name, "service_id": sid, "order_id": str(res["order"]), "qty": q}
 
     def run_refund_watch_if_due(self) -> List[Dict[str, Any]]:
-        """Har 30 daqiqada RETIRED_DRAINED panellarda faqat action=balance tekshiradi; pul qaytsa uyg'otadi."""
         if (time.time() - self.last_refund_watch_ts) < 1800:
             return []
         return self.scan_and_drain_legacy_panels(execute_orders=True)
@@ -786,19 +1058,41 @@ class Big5AutopilotEngine:
                 (status, reason[:180], time.time(), slot_id),
             )
 
+    def refresh_big5_balances_if_due(self, force: bool = False) -> Dict[str, float]:
+        """
+        Har 5 daqiqada barcha 5 ta BIG_5 panelning jonli balansini tekshiradi.
+        Pul tugagan panelga (SpiderPanel, SmmTTop va b.) yangi pul tushsa, avtomatik 5 talik maromga qaytadi!
+        """
+        now_ts = time.time()
+        if not force and (now_ts - self.last_balance_refresh_ts) < 280:
+            return dict(self.panel_balances)
+        seen = set()
+        for slot in self.slots.values():
+            pkey = slot.panel_key
+            if pkey in seen or not slot.client.is_configured:
+                continue
+            seen.add(pkey)
+            prev_bal = self.panel_balances.get(pkey)
+            bal, _ = slot.client.get_balance()
+            if bal is not None:
+                self.panel_balances[pkey] = bal
+                slot.client.last_balance_usd = bal
+                if prev_bal is not None and prev_bal < slot.min_order_cost and bal >= slot.min_order_cost:
+                    self._notify(f"💰 {slot.display_name} balansi to'ldirildi (${bal:.2f}) — 5 talik teng maromga avtomatik qaytdi!")
+        self.last_balance_refresh_ts = now_ts
+        return dict(self.panel_balances)
+
     def select_next_big5_slot(self) -> Optional[Tuple[Big5ServiceSlot, int, float]]:
         """
-        Blended Price Controller + Balance-Aware + 2x Failover + MAX_CONCURRENT_PER_SERVICE=1:
-        Eng mos keyingi BIG_5 (panel, service_id) va xavfsiz porsiya (qty) ni tanlaydi.
+        STRICT_BALANCED_5_PANEL (Teng navbat + Parallel + Narx tormozisiz):
+        - blended_price tormozi YO'Q: SmmMain ($2.99), WhaleSmm ($3.39), 7Panel ($4.50) hech qachon narx sabab bloklanmaydi!
+        - Balansi >= min_order_cost va aktiv zakazi yo'q BARCHA 5 ta panel faqat last_order_ts ASC (eng uzoq kutgani birinchi) bo'yicha teng navbat bilan uradi.
+        - Zakaz porsiyasi hammasida tekis: 500-1,000 (7Panel #21069 da 1,000), barqaror ketgach 1,000-2,000 gacha.
         """
         fo = self.get_failover_status()
         healthy_ids = fo["healthy_slots"]
         if not healthy_ids:
             return None
-
-        bm = self.compute_blended_metrics()
-        cur_blended = bm["nominal_paid_1k"] or bm["est_weighted_blended_1k"]
-        cheap_healthy = [sid for sid in healthy_ids if not self.slots[sid].is_high_base]
 
         with self._lock, self._connect() as conn:
             st_map = {r["slot_id"]: dict(r) for r in conn.execute("SELECT * FROM big5_service_state").fetchall()}
@@ -808,38 +1102,122 @@ class Big5AutopilotEngine:
             slot = self.slots[sid]
             if self._has_active_order(slot.panel_key, slot.service_id):
                 continue
-            # Blended price himoyasi: agar arzon panellar sog'lom bo'lsa va joriy blended > $3.40 bo'lsa,
-            # 7Panel ($4.50) ga faqat failover holatida to'liq quvvat beramiz
-            if slot.is_high_base and cheap_healthy and cur_blended > self.target_blended_1k:
-                continue
 
             bal = self.panel_balances.get(slot.panel_key, 0.0)
             st_row = st_map.get(sid, {})
-            base_chunk = max(slot.min_qty, int(st_row.get("current_chunk_qty") or slot.min_qty))
-            # 2x Failover + Anti-spam throttle qo'llash
+            # Tekis porsiya: 500-1000 (7Panel #21069 da 1000), barqaror ketgach 2000 gacha
+            default_chunk = 1000 if slot.is_high_base else max(500, slot.min_qty)
+            base_chunk = max(default_chunk, min(int(st_row.get("current_chunk_qty") or default_chunk), 2000))
             scaled_qty = int(round(base_chunk * fo["effective_multiplier"] * self.pacing_throttle_mult))
-            scaled_qty = max(slot.min_qty, min(scaled_qty, 5000, slot.max_qty))
+            scaled_qty = max(slot.min_qty, min(scaled_qty, 2000, slot.max_qty))
             max_by_bal = int((bal / max(0.01, slot.rate_per_1k)) * 1000 * 0.96)
             qty = min(scaled_qty, max_by_bal)
             if qty < slot.min_qty:
                 continue
 
-            # Prioritet: kamroq narx + oxirgi urilganidan uzoqroq vaqt (tekis rotatsiya)
-            age_min = (time.time() - float(st_row.get("last_order_ts") or 0.0)) / 60.0
-            score = slot.rate_per_1k - min(age_min / 30.0, 2.0)
-            candidates.append((score, slot, qty))
+            # QAT'IY TENG NAVBAT: faqat oxirgi zakaz vaqti (last_order_ts ASC) — narx bo'yicha ustunlik YO'Q!
+            last_ts = float(st_row.get("last_order_ts") or 0.0)
+            candidates.append((last_ts, slot, qty))
 
         if not candidates:
             return None
-        candidates.sort(key=lambda x: x[0])
+        candidates.sort(key=lambda x: (x[0], x[1].slot_id))
         _, chosen_slot, chosen_qty = candidates[0]
         return chosen_slot, chosen_qty, fo["effective_multiplier"]
 
+    def _execute_slot_order(
+        self, slot: Big5ServiceSlot, qty: int, mult: float = 1.0, is_compensation: bool = False
+    ) -> Dict[str, Any]:
+        """Bitta BIG_5 sloti uchun 1:1 alohida private linkda zakaz yuboradi va DB ga yozadi."""
+        if self.dry_run:
+            hhmm = datetime.now(TASHKENT_TZ).strftime("%H%M")
+            inv_url = f"https://t.me/+DRY_{slot.short_code}{slot.service_id}_{int(time.time())}"
+            lname = f"{slot.short_code}{slot.service_id}_{qty}_{hhmm}"[:32]
+        else:
+            link_info = self.panel_tracker.link_manager.create_order_link(slot.short_code, slot.service_id, qty)
+            if not link_info:
+                return {"ok": False, "panel": slot.display_name, "service_id": slot.service_id, "error": "private link yaratilmadi"}
+            inv_url = link_info["invite_link"]
+            lname = link_info["link_name"]
+
+        ok_l, err_l = assert_private_invite_link(inv_url, f"{slot.display_name} #{slot.service_id}")
+        if not ok_l:
+            self._notify(f"🚨 {err_l}")
+            return {"ok": False, "panel": slot.display_name, "service_id": slot.service_id, "error": err_l}
+
+        res = slot.client.add_order(inv_url, qty, dry_run=self.dry_run)
+        if "order" not in res:
+            err = str(res.get("error", "API xato"))
+            if "balance" in err.lower() or "fund" in err.lower():
+                self.panel_balances[slot.panel_key] = 0.0
+            return {"ok": False, "panel": slot.display_name, "service_id": slot.service_id, "error": err}
+
+        oid = str(res["order"])
+        if self.dry_run:
+            lname = f"{slot.short_code}{slot.service_id}_{oid}"[:32]
+        else:
+            lname = self.panel_tracker.link_manager.rename_order_link(inv_url, slot.short_code, slot.service_id, oid, qty)
+
+        est_chg = round((qty / 1000.0) * slot.rate_per_1k, 4)
+        self.panel_tracker.record_external_panel_order(
+            slot.panel_key, slot.service_id, oid, inv_url, lname, qty, slot.rate_per_1k, est_chg
+        )
+        now_ts = time.time()
+        self.last_slot_dispatch_ts = now_ts
+        if slot.panel_key in self.panel_balances:
+            self.panel_balances[slot.panel_key] = max(0.0, round(self.panel_balances[slot.panel_key] - est_chg, 4))
+        with self._lock, self._connect() as conn:
+            conn.execute("UPDATE big5_service_state SET last_order_ts = ? WHERE slot_id = ?", (now_ts, slot.slot_id))
+
+        print(
+            f"[big5_order] ✅ {slot.display_name} #{slot.service_id} | Order #{oid} | {qty:,} ta | ${est_chg:.3f} | {lname} | {inv_url}",
+            flush=True,
+        )
+        return {
+            "ok": True,
+            "slot_id": slot.slot_id,
+            "panel": slot.display_name,
+            "service_id": slot.service_id,
+            "order_id": oid,
+            "invite_link": inv_url,
+            "link_name": lname,
+            "qty": qty,
+            "charge": est_chg,
+            "failover_mult": mult,
+            "is_compensation": is_compensation,
+            "dry_run": self.dry_run,
+        }
+
+    def dispatch_specific_big5_slot(self, slot_id: str, requested_qty: Optional[int] = None) -> Optional[Dict[str, Any]]:
+        """Aniq bitta BIG_5 sloti (masalan smmmain:1091, whalesmm:2339, sevenpanel:21069) uchun 1 ta zakaz uradi."""
+        if not self.autopilot_enabled:
+            return None
+        slot = self.slots.get(slot_id)
+        if not slot or not slot.client.is_configured:
+            return {"ok": False, "slot_id": slot_id, "error": "slot topilmadi yoki sozlanmagan"}
+        if self._has_active_order(slot.panel_key, slot.service_id):
+            return {"ok": False, "slot_id": slot_id, "skipped": True, "error": "aktiv zakaz bor"}
+        bal, _ = slot.client.get_balance()
+        if bal is not None:
+            self.panel_balances[slot.panel_key] = bal
+            slot.client.last_balance_usd = bal
+        cur_bal = self.panel_balances.get(slot.panel_key, 0.0)
+        if cur_bal < slot.min_order_cost:
+            return {"ok": False, "slot_id": slot_id, "error": f"balans yetarli emas (${cur_bal:.2f} < ${slot.min_order_cost:.2f})"}
+        default_q = 1000 if slot.is_high_base else max(500, slot.min_qty)
+        target_q = int(requested_qty) if requested_qty is not None else default_q
+        max_by_bal = int((cur_bal / max(0.01, slot.rate_per_1k)) * 1000 * 0.96)
+        qty = max(slot.min_qty, min(target_q, max_by_bal, 2000, slot.max_qty))
+        if qty < slot.min_qty or qty > max_by_bal:
+            return {"ok": False, "slot_id": slot_id, "error": "balans min porsiyaga yetmadi"}
+        fo = self.get_failover_status()
+        return self._execute_slot_order(slot, qty, mult=fo["effective_multiplier"], is_compensation=False)
+
     def dispatch_big5_drip_tick(self, is_compensation: bool = False, requested_qty: Optional[int] = None) -> Optional[Dict[str, Any]]:
         """
-        DRIP_PACING_ENGINE:
+        STRICT_BALANCED_5_PANEL DRIP_PACING_ENGINE:
         - SAFE_HOURLY_CAP va SAFE_DAILY_CAP hamda kunlik byudjetni tekshiradi
-        - STAGGERED_SLOT_MODE: slotlar orasida silliq interval (failover da 2x qisqaradi)
+        - STAGGERED_SLOT_MODE: panellar 5-10 daqiqa oraliq bilan navbatma-navbat zakaz ochadi
         - 1 zakaz = 1 alohida PRIVATE link + MAX_CONCURRENT_PER_SERVICE=1
         """
         if not self.autopilot_enabled:
@@ -861,65 +1239,12 @@ class Big5AutopilotEngine:
         if requested_qty is not None:
             qty = max(slot.min_qty, min(int(requested_qty), qty))
 
-        # Staggered slot oraliq (standart 6 daqiqa, 2x failover da 3 daqiqa)
-        min_gap_sec = (360.0 / max(1.0, mult)) if self.staggered_slot_mode else 30.0
+        # Staggered slot oraliq: 5-10 daqiqa (standart 5 daqiqa = 300s)
+        min_gap_sec = max(300.0, self.stagger_seconds) if self.staggered_slot_mode else 30.0
         if self.last_slot_dispatch_ts > 0 and (time.time() - self.last_slot_dispatch_ts) < min_gap_sec:
             return None
 
-        # 1:1 mutlaqo yangi PRIVATE invite link yaratish
-        if self.dry_run:
-            hhmm = datetime.now(TASHKENT_TZ).strftime("%H%M")
-            inv_url = f"https://t.me/+DRY_{slot.short_code}{slot.service_id}_{int(time.time())}"
-            lname = f"{slot.short_code}{slot.service_id}_{qty}_{hhmm}"[:32]
-        else:
-            link_info = self.panel_tracker.link_manager.create_order_link(slot.short_code, slot.service_id, qty)
-            if not link_info:
-                return {"ok": False, "error": "private link yaratilmadi"}
-            inv_url = link_info["invite_link"]
-            lname = link_info["link_name"]
-
-        ok_l, err_l = assert_private_invite_link(inv_url, f"{slot.display_name} #{slot.service_id}")
-        if not ok_l:
-            self._notify(f"🚨 {err_l}")
-            return {"ok": False, "error": err_l}
-
-        res = slot.client.add_order(inv_url, qty, dry_run=self.dry_run)
-        if "order" not in res:
-            err = str(res.get("error", "API xato"))
-            if "balance" in err.lower() or "fund" in err.lower():
-                self.panel_balances[slot.panel_key] = 0.0
-            return {"ok": False, "panel": slot.display_name, "service_id": slot.service_id, "error": err}
-
-        oid = str(res["order"])
-        if self.dry_run:
-            lname = f"{slot.short_code}{slot.service_id}_{oid}"[:32]
-        else:
-            lname = self.panel_tracker.link_manager.rename_order_link(inv_url, slot.short_code, slot.service_id, oid, qty)
-
-        est_chg = round((qty / 1000.0) * slot.rate_per_1k, 4)
-        self.panel_tracker.record_external_panel_order(
-            slot.panel_key, slot.service_id, oid, inv_url, lname, qty, slot.rate_per_1k, est_chg
-        )
-        self.last_slot_dispatch_ts = time.time()
-        if slot.panel_key in self.panel_balances:
-            self.panel_balances[slot.panel_key] = max(0.0, round(self.panel_balances[slot.panel_key] - est_chg, 4))
-        with self._lock, self._connect() as conn:
-            conn.execute("UPDATE big5_service_state SET last_order_ts = ? WHERE slot_id = ?", (time.time(), slot.slot_id))
-
-        return {
-            "ok": True,
-            "slot_id": slot.slot_id,
-            "panel": slot.display_name,
-            "service_id": slot.service_id,
-            "order_id": oid,
-            "invite_link": inv_url,
-            "link_name": lname,
-            "qty": qty,
-            "charge": est_chg,
-            "failover_mult": mult,
-            "is_compensation": is_compensation,
-            "dry_run": self.dry_run,
-        }
+        return self._execute_slot_order(slot, qty, mult=mult, is_compensation=is_compensation)
 
     # ------------------------------------------------------------------
     # 5. CIRCUIT BREAKER + ADAPTIVE SCALING + TEKIN ACTION=REFILL (>5% DROP)
@@ -1111,6 +1436,8 @@ class Big5AutopilotEngine:
     def format_status_block(self, live_members: Optional[int] = None) -> str:
         bm = self.compute_blended_metrics()
         fo = self.get_failover_status()
+        tr365 = self.compute_365d_tracker()
+        leg_views_active = self.has_active_legacy_views_drain()
         hr_qty, _ = self._recent_ordered_qty(1.0)
         day_qty, day_usd = self._recent_ordered_qty(24.0)
         cur_m = live_members or 0
@@ -1119,16 +1446,27 @@ class Big5AutopilotEngine:
         pace_day = max(day_qty, hr_qty * 24)
         eta_500 = f"~{rem_500k / pace_day:.1f} kun" if pace_day > 0 else "hisoblanmoqda"
         eta_900 = f"~{rem_900k / pace_day:.1f} kun" if pace_day > 0 else "hisoblanmoqda"
+        total_slots = len(self.slots)
         fo_line = (
-            f"⚡ 2× FAILOVER FAOL ({fo['effective_multiplier']}×) | Sog'lom: {len(fo['healthy_slots'])}/7 | To'xtagan: {len(fo['stopped_slots'])}"
+            f"⚡ 2× FAILOVER FAOL ({fo['effective_multiplier']}×) | Sog'lom: {len(fo['healthy_slots'])}/{total_slots} | To'xtagan: {len(fo['stopped_slots'])}"
             if fo["failover_active"]
-            else f"🟢 Barcha faol BIG_5 normal ({len(fo['healthy_slots'])}/7 sog'lom)"
+            else f"🟢 Barcha {total_slots}/{total_slots} BIG_5 teng maromda (STRICT_BALANCED_5_PANEL)"
+        )
+        conv_line = (
+            "♻️ Eski panellar views/click drain qilmoqda (7Panel #4473 & WhaleSmm #480 dublikatsiz kutishda)"
+            if leg_views_active
+            else "🟢 7Panel #4473 & WhaleSmm #480 konversiya views/reactions faol"
         )
         return "\n".join([
-            f"🚀 BIG_5 AVTOPILOT ({'▶️ FAOL' if self.autopilot_enabled else '⏸️ PAUZA'} | {'🧪 DRY_RUN' if self.dry_run else '🟢 LIVE'}):",
-            f"• Blended $/1K: nominal ${bm['nominal_paid_1k']:.3f} | real ${bm['real_joined_1k']:.3f} | nazariy ${bm['est_weighted_blended_1k']:.3f} (maqsad <=${bm['target_blended_1k']:.2f})",
+            f"🚀 BIG_5 AVTOPILOT — STRICT_BALANCED_5_PANEL ({'▶️ FAOL' if self.autopilot_enabled else '⏸️ PAUZA'} | {'🧪 DRY_RUN' if self.dry_run else '🟢 LIVE'}):",
+            f"• Blended $/1K (faqat hisobot): nominal ${bm['nominal_paid_1k']:.3f} | real ${bm['real_joined_1k']:.3f} | nazariy ${bm['est_weighted_blended_1k']:.3f}",
             f"• Tomchilab tezlik: {hr_qty:,}/soat | {day_qty:,}/kun (${day_usd:.2f} / ${self.daily_budget_usd:.2f})",
             f"• Reja: 500K gacha {rem_500k:,} ({eta_500}) | {self.target_members:,} gacha {rem_900k:,} ({eta_900})",
             f"• Failover: {fo_line}",
             f"• 2× Drop Qoplash qarzi: {self._get_meta('comp_deficit_2x', '0')} ta",
+            "",
+            f"🛡️ 365D TRACKER (Maqsad: {tr365['target_365d']:,}):",
+            f"• Real kirgan (365D): {tr365['joined_365d']:,} / {tr365['target_365d']:,} | Qoldi: {tr365['remaining_365d']:,} | Zakaz: {tr365['ordered_365d']:,} | Sarf: ${tr365['spent_usd_365d']:.2f}",
+            f"• Eski panellar 365D zaxirasi: ${tr365['legacy_365d_balance_usd']:.2f} (~{tr365['est_legacy_365d_capacity']:,} ta) | Asosiy panellardan kerak qism: ~{tr365['shortfall_after_legacy']:,} ta",
+            f"• Konversiya (Views/Click): {conv_line}",
         ])

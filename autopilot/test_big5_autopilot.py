@@ -122,6 +122,98 @@ class TestBig5Autopilot(unittest.TestCase):
             self.assertTrue(res["ok"] and res["is_compensation"])
             self.assertTrue(res["invite_link"].startswith("https://t.me/+"))
 
+    def test_strict_balanced_5_panel_no_price_brake_and_clean_slots(self) -> None:
+        from big5_autopilot import build_big5_slots
+        clean_slots = build_big5_slots()
+        self.assertEqual(
+            set(clean_slots.keys()),
+            {"spiderpanel:167", "smmttop:4443", "whalesmm:2339", "smmmain:1091", "sevenpanel:21069"},
+        )
+        self.assertNotIn("smmttop:4424", clean_slots)
+        self.assertNotIn("spiderpanel:117", clean_slots)
+
+        calls = []
+        def fake_post(url, payload, timeout):
+            calls.append((url, payload))
+            return {"order": f"BAL_{len(calls)}"}
+
+        with tempfile.TemporaryDirectory() as td:
+            eng, _, _ = self._make_engine(td, post_fn=fake_post)
+            eng.panel_balances = {"spiderpanel": 30.0, "smmttop": 30.0, "sevenpanel": 30.0}
+            eng.last_slot_dispatch_ts = 0.0
+            # Round-robin must pick ALL 3 panels (including $4.50 7Panel!) without any blended price brake
+            picked = []
+            for _ in range(3):
+                eng.last_slot_dispatch_ts = 0.0
+                r = eng.dispatch_big5_drip_tick(is_compensation=False)
+                self.assertIsNotNone(r)
+                self.assertTrue(r["ok"])
+                picked.append(r["slot_id"])
+            self.assertEqual(set(picked), {"spiderpanel:167", "smmttop:4443", "sevenpanel:21069"})
+
+    def test_legacy_365d_and_views_fallback_selection(self) -> None:
+        svcs = [
+            {"service": 3938, "name": "Telegram Members 365D Non-Drop", "category": "Telegram", "rate": "0.50", "min": "100", "max": "50000", "refill": True},
+            {"service": 9001, "name": "Telegram Post Views Instant", "category": "Telegram Views", "rate": "0.01", "min": "100", "max": "100000"},
+            {"service": 9002, "name": "Telegram Channel Members 365 Days Non-Drop", "category": "Telegram", "rate": "1.20", "min": "500", "max": "100000", "refill": True},
+            {"service": 9003, "name": "Telegram Positive Reactions Mix 👍", "category": "Telegram", "rate": "0.05", "min": "50", "max": "50000"},
+        ]
+        best_365, any_365 = Big5AutopilotEngine._find_legacy_365d_service("lordofpanels", svcs, balance_usd=5.00)
+        self.assertIsNotNone(best_365)
+        self.assertEqual(best_365["service_id"], 9002)
+        self.assertEqual(any_365["service_id"], 9002)
+
+        best_365_low, _ = Big5AutopilotEngine._find_legacy_365d_service("lordofpanels", svcs, balance_usd=0.20)
+        self.assertIsNone(best_365_low)
+        best_vc = Big5AutopilotEngine._find_legacy_views_click_service("lordofpanels", svcs, balance_usd=0.20)
+        self.assertIsNotNone(best_vc)
+        self.assertEqual(best_vc["service_id"], 9001)
+        self.assertEqual(best_vc["kind"], "views")
+
+    def test_365d_tracker_and_conversion_dedup(self) -> None:
+        calls = []
+
+        def fake_post(url, payload, timeout):
+            calls.append((url, payload))
+            return {"order": f"ORD_{len(calls)}"}
+
+        with tempfile.TemporaryDirectory() as td:
+            eng, _, tracker = self._make_engine(td, post_fn=fake_post)
+            eng.target_365d = 200_000
+            eng.conversion_services["views"] = {"panel": "7Panel", "panel_key": "sevenpanel", "service_id": 4473, "rate": 0.00098, "min": 10}
+
+            tracker.record_external_panel_order("lordofpanels", 9002, "365_1", "https://t.me/+365Link", "PLP_9002_365_1", 1000, 1.20, 1.20)
+            with eng._connect() as c:
+                c.execute(
+                    "INSERT INTO legacy_365d_orders (order_id, panel_key, display_name, service_id, service_name, qty, rate_per_1k, charge_usd, invite_link, created_at) VALUES ('365_1', 'lordofpanels', 'LordOfPanels', 9002, '365D', 1000, 1.20, 1.20, 'https://t.me/+365Link', ?)",
+                    (time.time(),),
+                )
+                c.execute("UPDATE panel_orders SET joins_total = 420 WHERE order_id = '365_1'")
+            tr = eng.compute_365d_tracker()
+            self.assertEqual(tr["joined_365d"], 420)
+            self.assertEqual(tr["remaining_365d"], 199_580)
+            self.assertEqual(tr["ordered_365d"], 1000)
+
+            with eng._connect() as c:
+                c.execute(
+                    "INSERT INTO legacy_panel_state (panel_key, display_name, api_url, service_id, rate_per_1k, min_qty, status, last_balance_usd, last_checked_ts, note) VALUES ('smmserver', 'SmmServer', 'https://x', 9001, 0.01, 100, 'DRAINING_VIEWS', 0.35, ?, 'views')",
+                    (time.time(),),
+                )
+            self.assertTrue(eng.has_active_legacy_views_drain())
+            skip_res = eng.dispatch_conversion_views_if_allowed("https://t.me/testgroup/1", 200)
+            self.assertTrue(skip_res["skipped"])
+
+            with eng._connect() as c:
+                c.execute("UPDATE legacy_panel_state SET status = 'RETIRED_DRAINED', last_balance_usd = 0.0 WHERE panel_key = 'smmserver'")
+            self.assertFalse(eng.has_active_legacy_views_drain())
+            ok_res = eng.dispatch_conversion_views_if_allowed("https://t.me/testgroup/1", 200)
+            self.assertTrue(ok_res["ok"])
+            self.assertEqual(ok_res["service_id"], 4473)
+
+            st_txt = eng.format_status_block(live_members=106_000)
+            self.assertIn("365D TRACKER", st_txt)
+            self.assertIn("420 / 200,000", st_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

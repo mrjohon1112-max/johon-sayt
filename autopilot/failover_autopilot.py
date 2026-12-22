@@ -3455,7 +3455,8 @@ class FailoverAutopilot16:
                     if np_alerts:
                         self.tg.send("\n\n".join(np_alerts))
                     self.panel_tracker.sync_panels_if_due(force=False)
-                    # BIG_5 Avtopilot: Circuit Breaker + Adaptive Scaling + 30D Tekin Refill + 2x Comp + Drip Tick + 30m Refund Watch
+                    # BIG_5 Avtopilot (STRICT_BALANCED_5_PANEL): 5m Balans Yangilash + Circuit Breaker + Tekin Refill + 2x Comp + Drip Tick + 30m Refund Watch
+                    self.big5.refresh_big5_balances_if_due()
                     self.big5.run_circuit_breaker_scaling_and_refill()
                     self.big5.dispatch_2x_compensation_if_ready()
                     self.big5.dispatch_big5_drip_tick(is_compensation=False)
