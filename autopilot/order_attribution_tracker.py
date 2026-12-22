@@ -114,6 +114,7 @@ class OrderAttributionTracker:
                 """
             )
             conn.execute("CREATE INDEX IF NOT EXISTS idx_panel_orders_link ON panel_orders(invite_link)")
+            conn.execute("DELETE FROM panel_orders WHERE order_id LIKE 'DRY_%'")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_order_link_members_uid ON order_link_members(user_id)")
 
     def sync_panels_if_due(self, force: bool = False) -> List[str]:
@@ -666,7 +667,7 @@ class OrderAttributionTracker:
                         COALESCE(SUM(overlap_joins), 0) AS ov_tot,
                         COALESCE(SUM(charge), 0.0) AS ch_tot,
                         AVG(CASE WHEN completed_at > created_at THEN (completed_at - created_at) / 60.0 END) AS avg_min
-                    FROM panel_orders WHERE panel = ?
+                    FROM panel_orders WHERE panel = ? AND order_id NOT LIKE 'DRY_%'
                     """,
                     (key,),
                 ).fetchone()
@@ -698,7 +699,7 @@ class OrderAttributionTracker:
                     SELECT COALESCE(SUM(qty), 0) AS ord_q, COALESCE(SUM(joins_total), 0) AS j_tot,
                            COALESCE(SUM(joins_premium), 0) AS j_prem, COALESCE(SUM(missing_qty), 0) AS m_tot,
                            COALESCE(SUM(charge), 0.0) AS ch_tot
-                    FROM panel_orders WHERE panel = ? AND created_at >= ?
+                    FROM panel_orders WHERE panel = ? AND created_at >= ? AND order_id NOT LIKE 'DRY_%'
                     """,
                     (key, time.time() - 24 * 3600),
                 ).fetchone()

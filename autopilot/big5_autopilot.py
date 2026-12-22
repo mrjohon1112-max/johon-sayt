@@ -1146,13 +1146,15 @@ class Big5AutopilotEngine:
             return {"ok": False, "panel": slot.display_name, "service_id": slot.service_id, "error": err_l}
 
         res = slot.client.add_order(inv_url, qty, dry_run=self.dry_run)
-        if "order" not in res:
-            err = str(res.get("error", "API xato"))
+        oid_raw = str(res.get("order") or "").strip() if isinstance(res, dict) else ""
+        if not oid_raw or oid_raw == "0":
+            err = str(res.get("error", res) if isinstance(res, dict) else res)
+            print(f"[big5_order_err] ❌ {slot.display_name} #{slot.service_id} API javob: {err}", flush=True)
             if "balance" in err.lower() or "fund" in err.lower():
                 self.panel_balances[slot.panel_key] = 0.0
             return {"ok": False, "panel": slot.display_name, "service_id": slot.service_id, "error": err}
 
-        oid = str(res["order"])
+        oid = oid_raw
         if self.dry_run:
             lname = f"{slot.short_code}{slot.service_id}_{oid}"[:32]
         else:
@@ -1211,7 +1213,19 @@ class Big5AutopilotEngine:
         if qty < slot.min_qty or qty > max_by_bal:
             return {"ok": False, "slot_id": slot_id, "error": "balans min porsiyaga yetmadi"}
         fo = self.get_failover_status()
-        return self._execute_slot_order(slot, qty, mult=fo["effective_multiplier"], is_compensation=False)
+        res = self._execute_slot_order(slot, qty, mult=fo["effective_multiplier"], is_compensation=False)
+        if res and res.get("ok") and not self.dry_run:
+            bal_after, _ = slot.client.get_balance()
+            res["balance_before"] = round(cur_bal, 4)
+            res["balance_after"] = round(bal_after, 4) if bal_after is not None else None
+            if bal_after is not None:
+                self.panel_balances[slot.panel_key] = bal_after
+                slot.client.last_balance_usd = bal_after
+            print(
+                f"[big5_balance_check] {slot.display_name} #{slot.service_id}: ${cur_bal:.2f} -> ${bal_after if bal_after is not None else -1:.2f}",
+                flush=True,
+            )
+        return res
 
     def dispatch_big5_drip_tick(self, is_compensation: bool = False, requested_qty: Optional[int] = None) -> Optional[Dict[str, Any]]:
         """
