@@ -513,6 +513,42 @@ class TestBig5Autopilot(unittest.TestCase):
             self.assertEqual(st_2399, "ACTIVE")
             self.assertEqual(st_167, "QUARANTINED")
 
+    def test_realtime_big5_non_premium_alert_only_no_mutation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            eng, tg, tracker = self._make_engine(td)
+            inv = "https://t.me/+AlertTestLink01"
+            tracker.record_external_panel_order("smmttop", 4443, "991001", inv, "ST4443_991001", 1500, 2.39, 3.585)
+            # 1) Premium join -> NO alert
+            tracker.handle_chat_member_update({
+                "chat_member": {
+                    "old_chat_member": {"status": "left"},
+                    "new_chat_member": {"status": "member", "user": {"id": 5001, "is_premium": True}},
+                    "invite_link": {"invite_link": inv},
+                }
+            })
+            self.assertEqual(len(tg.messages), 0)
+
+            # 2) First non-premium join -> IMMEDIATE ALERT with panel/service/order/link/counts/Prem%
+            tracker.handle_chat_member_update({
+                "chat_member": {
+                    "old_chat_member": {"status": "left"},
+                    "new_chat_member": {"status": "member", "user": {"id": 5002, "is_premium": False}},
+                    "invite_link": {"invite_link": inv},
+                }
+            })
+            self.assertEqual(len(tg.messages), 1)
+            msg = tg.messages[0]
+            self.assertIn("NON-PREMIUM ALERT", msg)
+            self.assertIn("#4443", msg)
+            self.assertIn("Order #991001", msg)
+            self.assertIn(inv, msg)
+            self.assertIn("Jami 2", msg)
+            self.assertIn("Prem: 50.0%", msg)
+            # Slot status untouched (still ACTIVE)
+            with eng._connect() as c:
+                st = c.execute("SELECT status FROM big5_service_state WHERE slot_id = 'smmttop:4443'").fetchone()["status"]
+            self.assertEqual(st, "ACTIVE")
+
 
 if __name__ == "__main__":
     unittest.main()

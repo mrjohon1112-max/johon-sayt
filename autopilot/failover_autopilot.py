@@ -225,12 +225,12 @@ class FailoverAutopilot16:
     CANARY_CHECK_MIN_AGE_SEC = 15 * 60
 
     RAMP_ALLOWED_TIERS = [
-        (1, 3,   ("45d", "30d", "base_365d", "search_click", "views")),
-        (4, 7,   ("45d", "30d", "base_365d", "search_click", "views")),
-        (8, 11,  ("45d", "30d", "20d", "base_365d", "search_click", "views")),
-        (12, 14, ("45d", "30d", "base_365d", "search_click", "views")),
+        (1, 3,   ("45d", "30d", "search_click", "views")),
+        (4, 7,   ("45d", "30d", "search_click", "views")),
+        (8, 11,  ("45d", "30d", "search_click", "views")),
+        (12, 14, ("45d", "30d", "search_click", "views")),
     ]
-    MONOPOLY_ALLOWED_TIERS = ("45d", "30d", "base_365d", "search_click", "views")
+    MONOPOLY_ALLOWED_TIERS = ("45d", "30d", "search_click", "views")
 
     def __init__(
         self,
@@ -1963,7 +1963,7 @@ class FailoverAutopilot16:
                 qty = min(qty, rem_safe_members)
             drop_pool = "MAIN"
             if tg_name == "pre_renew_prem":
-                # 27-kun / 72h oldindan o'rin yopish (1.05x) -> TO'G'RIDAN-TO'G'RI BIG_5 ORQALI + pre_renewed=1 belgilash!
+                # 27-kun / 72h oldindan o'rin yopish (1.05x) -> FAQAT BIG_5 100% Premium orqali (eski panellarga fallback YO'Q!)
                 if hasattr(self, "big5") and self.big5 is not None and not dry_run:
                     b_res = self.big5.dispatch_big5_drip_tick(is_compensation=True, requested_qty=qty)
                     if b_res and b_res.get("ok"):
@@ -1972,16 +1972,10 @@ class FailoverAutopilot16:
                             f"♻️ [BIG_5 72h Pre-Renewal] {b_res['panel']} #{b_res['service_id']}: {b_res['qty']:,} ta -> #{b_res['order_id']} (${b_res['charge']:.3f} | pre_renewed={marked})"
                         )
                         spent += float(b_res.get("charge") or 0.0)
-                        continue
-                cands = [s for s in slots if s["tier"] in ("30d", "45d") and s.get("refill")]
-                is_p = 1
-                drop_budget = rem_budget - spent
-                drop_pool = "PRE_RENEWAL_72H"
+                continue
             elif tg_name == "prem":
-                # Asosiy fokus: faqat 30d (va <=$2.00 bo'lsa 45d) Refill Premium
-                cands = [s for s in slots if s["tier"] in ("30d", "45d") and s.get("refill")]
-                is_p = 1
-                drop_budget = rem_budget - spent
+                # Barcha Premium oqim FAQAT BIG_5 orqali ketadi (eski panellarga tushmaydi!)
+                continue
             elif tg_name == "base_365d":
                 # Oddiy (non-premium) base_365d oqimi o'chirilgan — faqat BIG_5 100% Premium ishlaydi
                 continue
@@ -2725,16 +2719,8 @@ class FailoverAutopilot16:
                         logs.append(
                             f"♻️ Auto-Qoplash [BIG_5] (+{disp:,} prem | {b_res['panel']} #{b_res['service_id']} -> #{b_res['order_id']}, ${sp:.3f})"
                         )
-                        continue
-                cands = [
-                    s for s in slots
-                    if s["tier"] in ("30d", "45d")
-                    and s.get("refill")
-                ]
-                is_p = 1
-            else:
-                cands = [s for s in slots if s["tier"] == "base_365d" and s.get("refill")]
-                is_p = 0
+                # Eski panellarga fallback YO'Q — barcha Auto-Qoplash faqat BIG_5 100% Premium slotlaridan ketadi
+                continue
 
             if not cands:
                 continue

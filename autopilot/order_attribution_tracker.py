@@ -355,7 +355,7 @@ class OrderAttributionTracker:
                     )
                     return
                 row = conn.execute(
-                    "SELECT id, order_id, created_at FROM panel_orders WHERE invite_link = ?",
+                    "SELECT id, panel, service_id, order_id, link_name, joins_total, joins_premium, joins_non_premium, created_at FROM panel_orders WHERE invite_link = ?",
                     (inv_url,),
                 ).fetchone()
                 if not row:
@@ -394,6 +394,29 @@ class OrderAttributionTracker:
                     """,
                     (is_prem, 0 if is_prem else 1, is_overlap, int(row["id"])),
                 )
+                new_tot = int(row["joins_total"] or 0) + 1
+                new_prem = int(row["joins_premium"] or 0) + is_prem
+                new_non_prem = int(row["joins_non_premium"] or 0) + (0 if is_prem else 1)
+                panel_key = str(row["panel"] or "").strip().lower()
+                svc_id = int(row["service_id"] or 0)
+                lname = str(row["link_name"] or "")
+
+            # REAL-VAQT NON-PREMIUM ALERT SKANER (FAQAT XABAR — slot/zakaz/sozlamaga TEGMAYDI!)
+            big5_panels = {"spiderpanel", "smmttop", "whalesmm", "smmmain", "sevenpanel"} | set(self.clients.keys())
+            if is_prem == 0 and panel_key in big5_panels and new_non_prem in (1, 5, 20, 50, 100, 250, 500):
+                prem_pct = (new_prem / float(max(1, new_tot))) * 100.0
+                p_disp = self.clients[panel_key].display_name if panel_key in self.clients else panel_key
+                alert_msg = (
+                    f"⚠️ BIG_5 NON-PREMIUM ALERT (FAQAT XABAR):\n"
+                    f"• Panel: {p_disp} #{svc_id} | Order #{oid}\n"
+                    f"• Link: {inv_url}" + (f" ({lname})" if lname else "") + "\n"
+                    f"• Kirganlar: Jami {new_tot:,} | ⭐ Premium: {new_prem:,} | 👤 Oddiy: {new_non_prem:,} | Prem: {prem_pct:.1f}%\n"
+                    f"• Holat: hech narsa o'zgartirilmadi va bekor qilinmadi."
+                )
+                try:
+                    self.tg.send(alert_msg)
+                except Exception:
+                    pass
             return
 
         # 2. Chiqish: -> left/kicked
