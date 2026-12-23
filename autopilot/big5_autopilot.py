@@ -1345,6 +1345,24 @@ class Big5AutopilotEngine:
             ch = float(r["ch"] or 0.0)
             return round(ch / (j / 1000.0), 4) if j >= 100 else 0.0
 
+    SEVENPANEL_FIXED_BATCH_QTY = 5000
+    SEVENPANEL_COOLDOWN_SEC = 3600.0  # Har 60 daqiqada 1 ta 5,000 lik zakaz
+    SEVENPANEL_STUCK_HOURS = 4.5      # 270 daqiqa (manual qo'shish 1-4 soat oladi)
+
+    def _last_slot_order_created_at(self, panel_key: str, service_id: int) -> float:
+        with self._lock, self._connect() as conn:
+            r = conn.execute(
+                """
+                SELECT COALESCE(MAX(created_at), 0.0) AS ts
+                FROM panel_orders
+                WHERE panel = ? AND service_id = ?
+                  AND order_id NOT LIKE 'DRY_%'
+                  AND LOWER(status) NOT IN ('canceled', 'refunded')
+                """,
+                (panel_key, int(service_id)),
+            ).fetchone()
+            return float(r["ts"] or 0.0) if r else 0.0
+
     def _has_active_order(self, panel_key: str, service_id: int) -> bool:
         fulfilled_cutoff = time.time() - 1200.0  # 20 daq o'tib real joins >= qty bo'lsa panel API lag qilayotgan bo'ladi
         with self._lock, self._connect() as conn:
@@ -1361,10 +1379,11 @@ class Big5AutopilotEngine:
             ).fetchone()
             return r is not None
 
-    def _recent_ordered_qty(self, hours: float) -> Tuple[int, float]:
+    def _recent_ordered_qty(self, hours: float, exclude_manual_7p: bool = False) -> Tuple[int, float]:
         cutoff = time.time() - hours * 3600
         pkeys = self._active_panel_keys()
         ph = ",".join("?" for _ in pkeys)
+        extra_where = " AND NOT (panel = 'sevenpanel' AND service_id = 21069)" if exclude_manual_7p else ""
         with self._lock, self._connect() as conn:
             r = conn.execute(
                 f"""
@@ -1373,6 +1392,7 @@ class Big5AutopilotEngine:
                 WHERE panel IN ({ph})
                   AND created_at >= ? AND order_id NOT LIKE 'DRY_%'
                   AND LOWER(status) NOT IN ('canceled', 'refunded')
+                  {extra_where}
                 """,
                 (*pkeys, cutoff),
             ).fetchone()
@@ -1513,12 +1533,26 @@ class Big5AutopilotEngine:
         now_ts = time.time()
         for sid in healthy_ids:
             slot = self.slots[sid]
-            if self._has_active_order(slot.panel_key, slot.service_id):
+            is_7p_manual = (slot.slot_id == "sevenpanel:21069")
+            # 7Panel #21069 (manual 1-4h): eski Pending/In progress zakaz yangi soatlik zakazni bloklamaydi; faqat 60 daq cooldown!
+            if not is_7p_manual and self._has_active_order(slot.panel_key, slot.service_id):
                 continue
 
             bal = self.panel_balances.get(slot.panel_key, 0.0)
             st_row = st_map.get(sid, {})
             last_ts = float(st_row.get("last_order_ts") or 0.0)
+
+            if is_7p_manual:
+                db_last_ts = max(last_ts, self._last_slot_order_created_at(slot.panel_key, slot.service_id))
+                if db_last_ts > 0.0 and (now_ts - db_last_ts) < self.SEVENPANEL_COOLDOWN_SEC:
+                    continue
+                qty = self.SEVENPANEL_FIXED_BATCH_QTY
+                est_c = round((qty / 1000.0) * slot.rate_per_1k, 4)
+                ok_w, _ = self._wallet_allows_order(slot, est_cost=est_c)
+                if not ok_w:
+                    continue
+                candidates.append((db_last_ts, slot, qty))
+                continue
 
             if slot.is_elastic_booster:
                 bm = self.get_elastic_booster_mode(sid)
@@ -1715,7 +1749,7 @@ class Big5AutopilotEngine:
         """
         if not self.autopilot_enabled:
             return None
-        hr_qty, _ = self._recent_ordered_qty(1.0)
+        hr_qty, _ = self._recent_ordered_qty(1.0, exclude_manual_7p=True)
         day_qty, day_usd = self._recent_ordered_qty(24.0)
         eff_hr_cap = int(self.safe_hourly_cap * self.pacing_throttle_mult)
         eff_day_cap = int(self.safe_daily_cap * self.pacing_throttle_mult)
@@ -1734,12 +1768,15 @@ class Big5AutopilotEngine:
         if not pick:
             return None
         slot, qty, mult = pick
-        if requested_qty is not None:
+        if requested_qty is not None and slot.slot_id != "sevenpanel:21069":
             qty = max(slot.min_qty, min(int(requested_qty), qty))
 
-        # Per-service stagger (har service_id alohida: 300s, SmmTTop 1.5-2K uchun ham 300s) + global anti-burst qavat (45s)
+        # Per-service stagger (7Panel #21069: qat'iy 60 daq / 3600s; qolganlari 300s / comp 60s) + global anti-burst qavat (45s)
         now_ts = time.time()
-        per_svc_gap = 60.0 if is_compensation else (max(300.0, self.stagger_seconds) if self.staggered_slot_mode else 30.0)
+        if slot.slot_id == "sevenpanel:21069":
+            per_svc_gap = self.SEVENPANEL_COOLDOWN_SEC
+        else:
+            per_svc_gap = 60.0 if is_compensation else (max(300.0, self.stagger_seconds) if self.staggered_slot_mode else 30.0)
         last_svc_ts = self.last_slot_dispatch_ts_by_slot.get(slot.slot_id, 0.0)
         if last_svc_ts > 0 and (now_ts - last_svc_ts) < per_svc_gap:
             return None
@@ -2026,10 +2063,11 @@ class Big5AutopilotEngine:
                 self._notify(msg)
                 continue
 
-            # 3) STUCK_TIMEOUT (4h da 0 kirish & remains=qty YOKI 8h da <30% — real joins ham hisobga olinadi!)
+            # 3) STUCK_TIMEOUT (4h da 0 kirish & remains=qty; 7Panel #21069 manual uchun 4.5h / 270 daq; YOKI 8h da <30%)
             if st_low in ("pending", "processing", "in progress"):
                 delivered_ratio = max(0.0, (qty - remains) / float(qty), joins / float(qty))
-                if (age_h >= 4.0 and joins == 0 and remains >= qty) or (age_h >= 8.0 and delivered_ratio < 0.30):
+                stuck_zero_h = self.SEVENPANEL_STUCK_HOURS if sid_key == "sevenpanel:21069" else 4.0
+                if (age_h >= stuck_zero_h and joins == 0 and remains >= qty) or (age_h >= 8.0 and delivered_ratio < 0.30):
                     if slot.is_elastic_booster and self._get_meta(f"booster_canary_order_{sid_key}", "") == oid:
                         self._set_meta(f"booster_canary_state_{sid_key}", "FAILED")
                     self._set_slot_status(sid_key, "PAUSED_STUCK", f"STUCK {age_h:.1f}h (joins={joins}, remains={remains})")
