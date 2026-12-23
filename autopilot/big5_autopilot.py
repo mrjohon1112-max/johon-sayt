@@ -624,6 +624,11 @@ class Big5AutopilotEngine:
             if not ok_rate:
                 self._set_slot_status(sid, "QUARANTINED", err_rate)
                 self._notify(f"🚨 TARIF CHEGARASI BLOKI: {err_rate}")
+            else:
+                with self._lock, self._connect() as conn:
+                    qr = conn.execute("SELECT status, quarantine_reason FROM big5_service_state WHERE slot_id = ?", (sid,)).fetchone()
+                    if qr and str(qr["status"]) == "QUARANTINED" and str(qr["quarantine_reason"] or "").startswith("RATE_GUARD_BLOCKED"):
+                        conn.execute("UPDATE big5_service_state SET status = 'ACTIVE', quarantine_reason = '', updated_at = ? WHERE slot_id = ?", (time.time(), sid))
 
             with self._lock, self._connect() as conn:
                 st_r = conn.execute("SELECT status, current_chunk_qty FROM big5_service_state WHERE slot_id = ?", (sid,)).fetchone()
