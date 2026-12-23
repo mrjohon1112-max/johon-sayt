@@ -65,7 +65,7 @@ class TestBig5Autopilot(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             eng, _, _ = self._make_engine(td)
             # Only 7Panel has balance -> 2x failover activates & 7Panel steps in at full power!
-            eng.panel_balances = {"spiderpanel": 0.0, "smmttop": 0.0, "sevenpanel": 50.0}
+            eng.panel_balances = {"spiderpanel": 0.0, "smmttop": 0.0, "sevenpanel": 100.0}
             fo = eng.get_failover_status()
             self.assertTrue(fo["failover_active"])
             self.assertEqual(fo["effective_multiplier"], 2.0)
@@ -73,7 +73,7 @@ class TestBig5Autopilot(unittest.TestCase):
             self.assertIsNotNone(pick)
             slot, qty, mult = pick
             self.assertEqual(slot.slot_id, "sevenpanel:21069")
-            self.assertEqual(qty, 5000)  # 7Panel #21069 qat'iy 5,000 manual batch!
+            self.assertEqual(qty, 20000)  # 7Panel #21069 qat'iy 20,000 manual batch!
             self.assertEqual(mult, 2.0)
 
     def test_circuit_breaker_adaptive_scaling_and_free_refill(self) -> None:
@@ -141,7 +141,7 @@ class TestBig5Autopilot(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             eng, _, _ = self._make_engine(td, post_fn=fake_post)
-            eng.panel_balances = {"spiderpanel": 30.0, "smmttop": 30.0, "sevenpanel": 30.0}
+            eng.panel_balances = {"spiderpanel": 30.0, "smmttop": 30.0, "sevenpanel": 100.0}
             eng.last_slot_dispatch_ts = 0.0
             # Round-robin must pick ALL 3 panels (including $4.50 7Panel!) without any blended price brake
             picked = []
@@ -549,44 +549,44 @@ class TestBig5Autopilot(unittest.TestCase):
                 st = c.execute("SELECT status FROM big5_service_state WHERE slot_id = 'smmttop:4443'").fetchone()["status"]
             self.assertEqual(st, "ACTIVE")
 
-    def test_sevenpanel_21069_manual_5000_hourly_and_4h30m_stuck_timeout(self) -> None:
+    def test_sevenpanel_21069_manual_20000_every_4h_and_6h_stuck_timeout(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             eng, tg, tracker = self._make_engine(td)
-            eng.panel_balances = {"sevenpanel": 30.0, "smmttop": 35.0, "spiderpanel": 37.0}
+            eng.panel_balances = {"sevenpanel": 100.0, "smmttop": 35.0, "spiderpanel": 37.0}
             with eng._connect() as c:
                 c.execute("UPDATE big5_service_state SET last_order_ts = 9999999999 WHERE slot_id != 'sevenpanel:21069'")
                 c.execute("UPDATE big5_service_state SET last_order_ts = 0 WHERE slot_id = 'sevenpanel:21069'")
 
-            # 1) Previous Pending order older than 60m must NOT block new 5,000 batch!
-            tracker.record_external_panel_order("sevenpanel", 21069, "7P_OLD", "https://t.me/+Old7p", "7P21069_OLD", 5000, 3.80, 19.0)
+            # 1) Previous Pending order older than 4h (240m) must NOT block new 20,000 batch!
+            tracker.record_external_panel_order("sevenpanel", 21069, "7P_OLD", "https://t.me/+Old7p", "7P21069_OLD", 20000, 3.80, 76.0)
             with eng._connect() as c:
-                c.execute("UPDATE panel_orders SET status = 'Pending', created_at = ? WHERE order_id = '7P_OLD'", (time.time() - 3700.0,))
+                c.execute("UPDATE panel_orders SET status = 'Pending', created_at = ? WHERE order_id = '7P_OLD'", (time.time() - 14_500.0,))
             pick = eng.select_next_big5_slot()
             self.assertIsNotNone(pick)
             self.assertEqual(pick[0].slot_id, "sevenpanel:21069")
-            self.assertEqual(pick[1], 5000)
+            self.assertEqual(pick[1], 20000)
 
-            # 2) Within 60m cooldown -> 7Panel #21069 skipped cleanly (other panel picked instead)
+            # 2) Within 4h (240m) cooldown (e.g. 3.5h ago) -> 7Panel #21069 skipped cleanly
             with eng._connect() as c:
-                c.execute("UPDATE panel_orders SET created_at = ? WHERE order_id = '7P_OLD'", (time.time() - 1800.0,))
+                c.execute("UPDATE panel_orders SET created_at = ? WHERE order_id = '7P_OLD'", (time.time() - 3.5 * 3600.0,))
             pick_cd = eng.select_next_big5_slot()
             self.assertTrue(pick_cd is None or pick_cd[0].slot_id != "sevenpanel:21069")
 
-            # 3) STUCK_TIMEOUT at 4.1h (246m) must NOT pause 7Panel #21069 (threshold is 4.5h / 270m)
+            # 3) STUCK_TIMEOUT at 5.5h (330m) must NOT pause 7Panel #21069 (threshold is 6.0h / 360m)
             with eng._connect() as c:
-                c.execute("UPDATE panel_orders SET created_at = ?, joins_total = 0, remains = 5000 WHERE order_id = '7P_OLD'", (time.time() - 4.1 * 3600.0,))
+                c.execute("UPDATE panel_orders SET created_at = ?, joins_total = 0, remains = 20000 WHERE order_id = '7P_OLD'", (time.time() - 5.5 * 3600.0,))
             eng.run_circuit_breaker_scaling_and_refill()
             with eng._connect() as c:
-                st_41 = c.execute("SELECT status FROM big5_service_state WHERE slot_id = 'sevenpanel:21069'").fetchone()["status"]
-            self.assertEqual(st_41, "ACTIVE")
+                st_55 = c.execute("SELECT status FROM big5_service_state WHERE slot_id = 'sevenpanel:21069'").fetchone()["status"]
+            self.assertEqual(st_55, "ACTIVE")
 
-            # 4) At 4.6h (276m) with 0 joins -> PAUSED_STUCK triggers
+            # 4) At 6.1h (366m) with 0 joins -> PAUSED_STUCK triggers
             with eng._connect() as c:
-                c.execute("UPDATE panel_orders SET created_at = ? WHERE order_id = '7P_OLD'", (time.time() - 4.6 * 3600.0,))
+                c.execute("UPDATE panel_orders SET created_at = ? WHERE order_id = '7P_OLD'", (time.time() - 6.1 * 3600.0,))
             eng.run_circuit_breaker_scaling_and_refill()
             with eng._connect() as c:
-                st_46 = c.execute("SELECT status FROM big5_service_state WHERE slot_id = 'sevenpanel:21069'").fetchone()["status"]
-            self.assertEqual(st_46, "PAUSED_STUCK")
+                st_61 = c.execute("SELECT status FROM big5_service_state WHERE slot_id = 'sevenpanel:21069'").fetchone()["status"]
+            self.assertEqual(st_61, "PAUSED_STUCK")
 
 
 if __name__ == "__main__":

@@ -1350,9 +1350,9 @@ class Big5AutopilotEngine:
             ch = float(r["ch"] or 0.0)
             return round(ch / (j / 1000.0), 4) if j >= 100 else 0.0
 
-    SEVENPANEL_FIXED_BATCH_QTY = 5000
-    SEVENPANEL_COOLDOWN_SEC = 3600.0  # Har 60 daqiqada 1 ta 5,000 lik zakaz
-    SEVENPANEL_STUCK_HOURS = 4.5      # 270 daqiqa (manual qo'shish 1-4 soat oladi)
+    SEVENPANEL_FIXED_BATCH_QTY = 20_000
+    SEVENPANEL_COOLDOWN_SEC = 14_400.0  # Har 4 soatda (240 daqiqa) 1 ta 20,000 lik zakaz (kuniga 6 ta = 120K)
+    SEVENPANEL_STUCK_HOURS = 6.0        # 6 soat (360 daqiqa — qo'lda qo'shish kechikishida bevaqt PAUSED_STUCK bo'lmasligi uchun)
 
     def _last_slot_order_created_at(self, panel_key: str, service_id: int) -> float:
         with self._lock, self._connect() as conn:
