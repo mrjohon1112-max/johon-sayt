@@ -461,7 +461,8 @@ class Big5AutopilotEngine:
                 );
                 """
             )
-            # Runtime sozlamalarni DB dan tiklash (agar admin /set_target yoki /set_budget qilgan bo'lsa)
+            # Runtime sozlamalarni DB dan tiklash (lekin explicit DAILY_BUDGET_USD env qiymati eski kichik DB qiymatiga tushib qolmasin!)
+            env_budget_raw = os.environ.get("DAILY_BUDGET_USD", "").strip()
             for k, attr, cast in [
                 ("target_members", "target_members", int),
                 ("daily_budget_usd", "daily_budget_usd", float),
@@ -469,7 +470,10 @@ class Big5AutopilotEngine:
             ]:
                 r = conn.execute("SELECT v FROM big5_runtime_meta WHERE k = ?", (k,)).fetchone()
                 if r:
-                    setattr(self, attr, cast(r["v"]))
+                    val = cast(r["v"])
+                    if k == "daily_budget_usd" and env_budget_raw:
+                        val = max(val, float(env_budget_raw))
+                    setattr(self, attr, val)
 
             # Chala/o'chirilgan slotlarni DB da DISABLED qilish (#4424 va #117)
             for bp, bsid in BANNED_BIG5_SLOTS:
@@ -1715,8 +1719,13 @@ class Big5AutopilotEngine:
         eff_day_cap = int(self.safe_daily_cap * self.pacing_throttle_mult)
 
         if hr_qty >= eff_hr_cap:
+            print(f"[big5_drip_skip] hr_qty={hr_qty} >= eff_hr_cap={eff_hr_cap}", flush=True)
             return None
         if not is_compensation and (day_qty >= eff_day_cap or day_usd >= self.daily_budget_usd):
+            print(
+                f"[big5_drip_skip] day_qty={day_qty}/{eff_day_cap} | day_usd=${day_usd:.2f}/${self.daily_budget_usd:.2f}",
+                flush=True,
+            )
             return None
 
         pick = self.select_next_big5_slot()
