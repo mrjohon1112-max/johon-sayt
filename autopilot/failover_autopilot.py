@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from big5_autopilot import Big5AutopilotEngine
+from global1_shield import Global1Shield
 from competitor_spy import CompetitorSpy
 from db_utils import DB_WRITE_LOCK, connect_sqlite
 from farm_scanner import (
@@ -251,6 +252,7 @@ class FailoverAutopilot16:
         self.drip_engine.backfill_micro_test_premiums()
         self.panel_tracker = OrderAttributionTracker(self.db_path, self.tg)
         self.big5 = Big5AutopilotEngine(self.db_path, self.tg, self.panel_tracker)
+        self.global1_shield = Global1Shield(self.db_path, self.tg)
         self._star_scan_cooldown_until: float = 0.0
         self._star_scan_delay_sec: float = 1.2
         self._star_scan_batch_size: int = 50
@@ -3477,6 +3479,9 @@ class FailoverAutopilot16:
             return self.format_holat_report(check_balances=True)
         if cmd in ("/eski", "/365d"):
             return self.format_eski_report()
+        shield_res = self.global1_shield.handle_command(cmd)
+        if shield_res is not None:
+            return shield_res
         big5_cmd_res = self.big5.handle_admin_command(cmd, parts[1:])
         if big5_cmd_res is not None:
             return big5_cmd_res

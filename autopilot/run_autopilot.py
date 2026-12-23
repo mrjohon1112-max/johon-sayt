@@ -107,6 +107,9 @@ def start_command_listener(bot: FailoverAutopilot16, cleaner: AntiRaidCleaner, t
         {"command": "rank1", "description": "1-o'ringa chiqdik! 1.15x Monopoliya Qulfini yoqish"},
         {"command": "hujum", "description": "Qalqon radarini qo'lda 1.85x ga ko'tarish"},
         {"command": "comp", "description": "Raqiblar razvedkasi (/comp TOP1 @link azolar osish)"},
+        {"command": "himoya_on", "description": "Global 1 himoyani YOQISH (begona yulduzsiz botlarni filtrlash)"},
+        {"command": "himoya_off", "description": "Global 1 himoyani O'CHIRISH (kutish rejimi)"},
+        {"command": "himoya_holat", "description": "Global 1 himoya holatini ko'rish"},
         {"command": "start_auto", "description": "Avtopilotni davom ettirish"},
         {"command": "pause", "description": "Avtopilotni vaqtincha pauzaga olish"},
     ]
@@ -120,7 +123,7 @@ def start_command_listener(bot: FailoverAutopilot16, cleaner: AntiRaidCleaner, t
                 res = tg._call("getUpdates", {
                     "offset": offset,
                     "timeout": 20,
-                    "allowed_updates": json.dumps(["message", "channel_post", "chat_member"]),
+                    "allowed_updates": json.dumps(["message", "channel_post", "chat_member", "chat_join_request"]),
                 })
                 if res.get("ok"):
                     for upd in res.get("result", []):
@@ -130,6 +133,11 @@ def start_command_listener(bot: FailoverAutopilot16, cleaner: AntiRaidCleaner, t
                             cleaner.handle_update(upd, dry_run=dry_run)
                         except Exception as ce:
                             print(f"[anti_raid] xato: {ce}", flush=True)
+                        # 1a. Global 1 Himoya (default O'CHIQ; /himoya_on bilan yoqiladi)
+                        try:
+                            bot.global1_shield.handle_update(upd, dry_run=dry_run)
+                        except Exception as se:
+                            print(f"[global1_shield] xato: {se}", flush=True)
                         # 1b. 1:1 Private Invite Link Attribution (chat_member -> exact order_id, overlap, is_premium)
                         try:
                             bot.panel_tracker.handle_chat_member_update(upd)

@@ -20,6 +20,7 @@ from invite_link_manager import (
     register_panel_short_code,
 )
 from smm_panel_clients import ManagedSmmPanelClient, mask_secret
+from whalesmm_orchestrator import WhaleSmmOrchestrator
 
 try:
     from zoneinfo import ZoneInfo
@@ -366,6 +367,7 @@ class Big5AutopilotEngine:
         self.last_balance_alert_ts: Dict[str, float] = {}
         self.pacing_throttle_mult: float = 1.0
         self.last_star_scan_result: Dict[str, Any] = {}
+        self.whalesmm_orch = WhaleSmmOrchestrator(shared_wallet_provider="whalesmm", reserve_usd=4.0)
 
         # 1-config avtomatik ulanish: barcha BIG_5/extra slotlarni panel_tracker va short_code registriga ulash
         for slot in self.slots.values():
@@ -1184,11 +1186,13 @@ class Big5AutopilotEngine:
         day_ord, _ = self._recent_slot_ordered_qty(slot.panel_key, slot.service_id, 24.0)
         day_cap = slot.daily_qty_cap or 20_000
         bal = self.panel_balances.get(slot.panel_key)
+        self.whalesmm_orch.sync_slot_state(slot.service_id, day_ord, paused_stuck=(db_st == "PAUSED_STUCK"))
 
-        if db_st in ("PAUSED_STUCK", "QUARANTINED", "DISABLED"):
+        if db_st in ("PAUSED_STUCK", "QUARANTINED", "DISABLED") or self.whalesmm_orch.is_in_cooldown(slot.service_id):
+            mode_out = "COOLDOWN" if self.whalesmm_orch.is_in_cooldown(slot.service_id) else db_st
             return {
-                "mode": db_st,
-                "reasons": [q_reason or db_st],
+                "mode": mode_out,
+                "reasons": [q_reason or mode_out],
                 "target_qty_range": (0, 0),
                 "share_pct": "0%",
                 "daily_ordered": day_ord,
@@ -1228,19 +1232,33 @@ class Big5AutopilotEngine:
             reasons.append(f"BIG_5 panel pauza/<$5 ({stopped_names})")
 
         hr_qty, _ = self._recent_ordered_qty(1.0)
-        hr_plan_floor = max(500, int(self.safe_hourly_cap * 0.50))
-        if hr_qty < hr_plan_floor:
-            reasons.append(f"soatlik tezlik rejadan past ({hr_qty:,} < {hr_plan_floor:,}/soat)")
+        if hr_qty < 3000:
+            reasons.append(f"soatlik tezlik rejadan past ({hr_qty:,} < 3,000/soat)")
 
         comp_q = self.get_unified_comp_queue_pending()
         if comp_q >= 200:
             reasons.append(f"Auto-Qoplash navbati {comp_q:,} ta")
 
+        # Real 1K narx himoyasi (faqat yakunlangan 24h zakazlar bo'yicha, <= $4.00/1K)
+        real_1k_2399 = self._completed_slot_real_1k(slot.panel_key, slot.service_id, hours=24.0)
+        max_p = self.whalesmm_orch.slots[2399].max_price_1k if slot.service_id == 2399 else slot.max_rate_per_1k
+        if real_1k_2399 > 0.0 and real_1k_2399 > max_p:
+            return {
+                "mode": "PRICE_GUARD",
+                "reasons": [f"real $/1K ${real_1k_2399:.3f} > ${max_p:.2f}"],
+                "target_qty_range": (0, 0),
+                "share_pct": "0%",
+                "daily_ordered": day_ord,
+                "daily_cap": day_cap,
+                "canary_state": canary_st,
+                "canary_order_id": canary_oid,
+            }
+
         if reasons:
             return {
                 "mode": "ELASTIC_BOOST",
                 "reasons": reasons,
-                "target_qty_range": (500, 1000),
+                "target_qty_range": (500, 1500),
                 "share_pct": "20–25%",
                 "daily_ordered": day_ord,
                 "daily_cap": day_cap,
@@ -1300,6 +1318,23 @@ class Big5AutopilotEngine:
                 f"• Sifat va Remains tasdiqlangach WARM_ELASTIC_BOOSTER avtomatik ochiladi."
             )
         return res
+
+    def _completed_slot_real_1k(self, panel_key: str, service_id: int, hours: float = 24.0) -> float:
+        cutoff = time.time() - hours * 3600
+        with self._lock, self._connect() as conn:
+            r = conn.execute(
+                """
+                SELECT COALESCE(SUM(joins_total), 0) AS j, COALESCE(SUM(charge), 0.0) AS ch
+                FROM panel_orders
+                WHERE panel = ? AND service_id = ?
+                  AND created_at >= ? AND order_id NOT LIKE 'DRY_%'
+                  AND LOWER(status) IN ('completed', 'partial')
+                """,
+                (panel_key, int(service_id), cutoff),
+            ).fetchone()
+            j = int(r["j"] or 0)
+            ch = float(r["ch"] or 0.0)
+            return round(ch / (j / 1000.0), 4) if j >= 100 else 0.0
 
     def _has_active_order(self, panel_key: str, service_id: int) -> bool:
         with self._lock, self._connect() as conn:
@@ -1533,6 +1568,16 @@ class Big5AutopilotEngine:
     def _execute_slot_order(
         self, slot: Big5ServiceSlot, qty: int, mult: float = 1.0, is_compensation: bool = False
     ) -> Dict[str, Any]:
+        if slot.panel_key == "whalesmm" and slot.service_id in self.whalesmm_orch.slots:
+            return self.whalesmm_orch.run_slot_sync(
+                slot.service_id,
+                lambda: self._execute_slot_order_unlocked(slot, qty, mult=mult, is_compensation=is_compensation),
+            ) or {"ok": False, "panel": slot.display_name, "service_id": slot.service_id, "error": "whalesmm lock band"}
+        return self._execute_slot_order_unlocked(slot, qty, mult=mult, is_compensation=is_compensation)
+
+    def _execute_slot_order_unlocked(
+        self, slot: Big5ServiceSlot, qty: int, mult: float = 1.0, is_compensation: bool = False
+    ) -> Dict[str, Any]:
         """Bitta BIG_5 sloti uchun 1:1 alohida private linkda zakaz yuboradi va DB ga yozadi."""
         if self.dry_run:
             hhmm = datetime.now(TASHKENT_TZ).strftime("%H%M")
@@ -1669,7 +1714,40 @@ class Big5AutopilotEngine:
         if self.last_slot_dispatch_ts > 0 and (time.time() - self.last_slot_dispatch_ts) < min_gap_sec:
             return None
 
-        return self._execute_slot_order(slot, qty, mult=mult, is_compensation=is_compensation)
+        res = self._execute_slot_order(slot, qty, mult=mult, is_compensation=is_compensation)
+        # WhaleSmm #2399 booster (#2339 ni kutmasdan, alohida service_id lock'ida parallel ulanadi)
+        if slot.slot_id != "whalesmm:2399":
+            self.dispatch_whalesmm_booster_parallel(is_compensation=is_compensation)
+        return res
+
+    def dispatch_whalesmm_booster_parallel(self, is_compensation: bool = False) -> Optional[Dict[str, Any]]:
+        """
+        WhaleSmm #2399 booster'ni #2339 dan mustaqil lock'da ishga tushiradi:
+        - Canary PASSED bo'lishi shart
+        - Tezlik < 3,000/soat yoki Auto-Qoplash navbati >= 200
+        - Umumiy hamyon > $4.00 zaxira va real $/1K <= $4.00
+        """
+        slot = self.slots.get("whalesmm:2399")
+        if not slot or not self.autopilot_enabled or not slot.client.is_configured:
+            return None
+        if self._has_active_order(slot.panel_key, slot.service_id):
+            return None
+        bm_info = self.get_elastic_booster_mode("whalesmm:2399")
+        if bm_info.get("mode") != "ELASTIC_BOOST":
+            return None
+        bal = self.panel_balances.get("whalesmm", 0.0)
+        hr_qty, _ = self._recent_ordered_qty(1.0)
+        comp_q = self.get_unified_comp_queue_pending()
+        real_1k = self._completed_slot_real_1k("whalesmm", 2399, hours=24.0)
+        if not self.whalesmm_orch.can_use_booster(bal, hr_qty, comp_q, real_1k):
+            return None
+        day_ord, _ = self._recent_slot_ordered_qty("whalesmm", 2399, 24.0)
+        rem_cap = max(0, (slot.daily_qty_cap or 20_000) - day_ord)
+        max_by_bal = int((max(0.0, bal - self.whalesmm_orch.reserve_usd) / max(0.01, slot.rate_per_1k)) * 1000 * 0.96)
+        qty = min(1500, rem_cap, max_by_bal, slot.max_qty)
+        if qty < slot.min_qty:
+            return None
+        return self._execute_slot_order(slot, qty, mult=1.0, is_compensation=is_compensation)
 
     def log_live_heartbeat(self) -> Dict[str, Any]:
         """Har 5 daqiqada (va boot da) WhaleSmm #2399 canary, Auto-Qoplash navbati va BIG_5 jonli balanslarini logga chiqaradi."""

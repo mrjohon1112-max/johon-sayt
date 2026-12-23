@@ -386,5 +386,97 @@ class TestBig5Autopilot(unittest.TestCase):
                     _os.environ["BIG5_EXTRA_SLOTS_JSON"] = old_env
 
 
+    def test_global1_shield_default_off_commands_filter_and_raid_alert(self) -> None:
+        from global1_shield import Global1Shield
+
+        class ShieldTg:
+            def __init__(self) -> None:
+                self.target_chat_id = "-1001234567890"
+                self.calls = []
+                self.sent = []
+
+            def _call(self, method, params):
+                self.calls.append((method, params))
+                return {"ok": True}
+
+            def send(self, text, chat_id=None):
+                self.sent.append(text)
+                return {"ok": True}
+
+        with tempfile.TemporaryDirectory() as td:
+            db = str(Path(td) / "shield.db")
+            tg = ShieldTg()
+            sh = Global1Shield(db, tg)
+            # Default O'CHIQ -> aralashmaydi
+            self.assertFalse(sh.shield_active)
+            self.assertIn("O'CHIQ", sh.handle_command("/himoya_holat"))
+            self.assertIsNone(sh.handle_update({
+                "chat_join_request": {"chat": {"id": -1001234567890}, "from": {"id": 1, "is_premium": False}}
+            }, dry_run=True))
+
+            # /himoya_on
+            self.assertIn("YOQILDI", sh.handle_command("/himoya_on"))
+            self.assertTrue(sh.shield_active)
+            # Persists across restart
+            sh2 = Global1Shield(db, tg)
+            self.assertTrue(sh2.shield_active)
+
+            # Premium -> approved / allowed
+            self.assertEqual(sh.handle_update({
+                "chat_join_request": {"chat": {"id": -1001234567890}, "from": {"id": 10, "is_premium": True}}
+            }, dry_run=True), "approved_premium")
+            self.assertEqual(sh.handle_update({
+                "chat_member": {
+                    "chat": {"id": -1001234567890},
+                    "old_chat_member": {"status": "left"},
+                    "new_chat_member": {"status": "member", "user": {"id": 11, "is_premium": True}},
+                }
+            }, dry_run=True), "allowed_premium")
+
+            # 50 non-premium joins -> RAID alert on 50th
+            for uid in range(100, 150):
+                res = sh.handle_update({
+                    "chat_member": {
+                        "chat": {"id": -1001234567890},
+                        "old_chat_member": {"status": "left"},
+                        "new_chat_member": {"status": "member", "user": {"id": uid, "is_premium": False}},
+                    }
+                }, dry_run=True)
+                self.assertEqual(res, "kicked_non_premium")
+            self.assertTrue(any("RAID ANIQLANDI" in m for m in tg.sent))
+
+            # /himoya_off
+            self.assertIn("O'CHIRILDI", sh.handle_command("/himoya_off"))
+            self.assertFalse(sh.shield_active)
+            self.assertEqual(len(sh.non_premium_joins), 0)
+
+    def test_whalesmm_orchestrator_parallel_locks_reserve_price_and_stuck_cooldown(self) -> None:
+        import asyncio
+        from whalesmm_orchestrator import WhaleSmmOrchestrator
+
+        orch = WhaleSmmOrchestrator(reserve_usd=4.0)
+        # Reserve & price guards
+        self.assertFalse(orch.can_use_booster(wallet_balance=4.0, current_speed_per_hour=1000, auto_refill_queue=500, real_1k_2399=3.55))
+        self.assertFalse(orch.can_use_booster(wallet_balance=20.0, current_speed_per_hour=1000, auto_refill_queue=500, real_1k_2399=4.50))
+        self.assertFalse(orch.can_use_booster(wallet_balance=20.0, current_speed_per_hour=3500, auto_refill_queue=50, real_1k_2399=3.55))
+        self.assertTrue(orch.can_use_booster(wallet_balance=20.0, current_speed_per_hour=2500, auto_refill_queue=50, real_1k_2399=3.55))
+        self.assertTrue(orch.can_use_booster(wallet_balance=20.0, current_speed_per_hour=3500, auto_refill_queue=250, real_1k_2399=3.55))
+
+        calls = []
+
+        async def fake_send(provider, service_id, link, quantity):
+            calls.append((provider, service_id, quantity))
+            if service_id == 2399:
+                return {"status": "stuck"}
+            return {"status": "ok"}
+
+        asyncio.run(orch.dispatch_batch(fake_send, "https://t.me/+Test", 25.0, 2000, 300, 3.55))
+        self.assertEqual(sorted(c[1] for c in calls), [2339, 2399])
+        # #2399 hit stuck -> 15 min cooldown, #2339 stays healthy!
+        self.assertTrue(orch.is_in_cooldown(2399))
+        self.assertFalse(orch.is_in_cooldown(2339))
+        self.assertEqual(orch.slots[2339].sent_24h, 1000)
+
+
 if __name__ == "__main__":
     unittest.main()
