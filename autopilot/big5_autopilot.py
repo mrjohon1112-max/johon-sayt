@@ -825,7 +825,9 @@ class Big5AutopilotEngine:
                 svc_raw = tmp_client._raw_post({"action": "services"})
                 svc_list = svc_raw if isinstance(svc_raw, list) else []
 
-                best_365, any_365 = self._find_legacy_365d_service(pkey, svc_list, bal)
+                # ESKI PANEL 365D (oddiy/non-premium) DRAIN O'CHIRILGAN — faqat views/click drain qilinadi!
+                allow_legacy_365d = _env_bool("ALLOW_LEGACY_365D_DRAIN", False)
+                best_365, any_365 = self._find_legacy_365d_service(pkey, svc_list, bal) if allow_legacy_365d else (None, None)
                 if best_365 is not None:
                     chosen_sid = int(best_365["service_id"])
                     chosen_rate = float(best_365["rate"])

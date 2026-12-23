@@ -1983,9 +1983,8 @@ class FailoverAutopilot16:
                 is_p = 1
                 drop_budget = rem_budget - spent
             elif tg_name == "base_365d":
-                cands = [s for s in slots if s["tier"] == "base_365d" and s.get("refill")]
-                is_p = 0
-                drop_budget = min(rem_budget - spent, rem_non_prem_budget)
+                # Oddiy (non-premium) base_365d oqimi o'chirilgan — faqat BIG_5 100% Premium ishlaydi
+                continue
             elif tg_name == "search_click":
                 cands = [s for s in slots if s["tier"] == "search_click"]
                 is_p = 0
@@ -2608,12 +2607,8 @@ class FailoverAutopilot16:
                     "INSERT INTO compensation_queue (date_str, tier_group, qty_needed, qty_filled, source_window, created_ts) VALUES (?, 'prem', ?, 0, ?, ?)",
                     (today, qty_to_queue, f"{t_win} [{comp_mode['label']}]", now_ts),
                 )
-            if dropped_base > 0:
-                conn.execute(
-                    "INSERT INTO compensation_queue (date_str, tier_group, qty_needed, qty_filled, source_window, created_ts) VALUES (?, 'base_365d', ?, 0, ?, ?)",
-                    (today, dropped_base, t_win, now_ts),
-                )
-            conn.execute("UPDATE autopilot_state SET last_comp_check_ts = ? WHERE id = 1", (now_ts,))
+            # Oddiy (non-premium) base_365d qoplash o'chirilgan — faqat 100% Premium (BIG_5) navbatga tushadi
+            conn.execute("UPDATE autopilot_state SET last_comp_check_ts = ? WHERE id = ?", (now_ts, 1))
         return {
             "dropped_premium": dropped_prem,
             "queued_premium": dropped_prem * mult,
@@ -2700,7 +2695,7 @@ class FailoverAutopilot16:
         if not pending_rows:
             return logs, failovers, 0.0, 0
 
-        for tg_name in ("prem", "base_365d"):
+        for tg_name in ("prem",):
             group_rows = [r for r in pending_rows if r["tier_group"] == tg_name]
             need_total = sum(max(0, int(r["qty_needed"]) - int(r["qty_filled"])) for r in group_rows)
             if need_total < 10 or (rem_budget - total_spent) <= 0.05:
