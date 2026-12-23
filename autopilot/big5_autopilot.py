@@ -341,7 +341,7 @@ class Big5AutopilotEngine:
         self.dry_run = _env_bool("DRY_RUN", False)
         self.target_members = int(os.environ.get("TARGET_MEMBERS", "900000"))
         self.target_365d = int(os.environ.get("TARGET_365D", "200000"))
-        self.daily_budget_usd = float(os.environ.get("DAILY_BUDGET_USD", "160.0"))
+        self.daily_budget_usd = float(os.environ.get("DAILY_BUDGET_USD", "300.0"))
         self.max_daily_comp_usd = float(os.environ.get("MAX_DAILY_COMP_USD", "120.0"))
         self.target_blended_1k = float(os.environ.get("TARGET_BLENDED_RATE_1K", "3.40"))
         self.failover_mult = float(os.environ.get("FAILOVER_MULTIPLIER", "2.0"))
@@ -1340,6 +1340,7 @@ class Big5AutopilotEngine:
             return round(ch / (j / 1000.0), 4) if j >= 100 else 0.0
 
     def _has_active_order(self, panel_key: str, service_id: int) -> bool:
+        fulfilled_cutoff = time.time() - 1200.0  # 20 daq o'tib real joins >= qty bo'lsa panel API lag qilayotgan bo'ladi
         with self._lock, self._connect() as conn:
             r = conn.execute(
                 """
@@ -1347,9 +1348,10 @@ class Big5AutopilotEngine:
                 WHERE panel = ? AND service_id = ?
                   AND LOWER(status) IN ('pending', 'processing', 'in progress')
                   AND order_id NOT LIKE 'DRY_%'
+                  AND NOT (joins_total >= qty AND qty > 0 AND created_at <= ?)
                 LIMIT 1
                 """,
-                (panel_key, int(service_id)),
+                (panel_key, int(service_id), fulfilled_cutoff),
             ).fetchone()
             return r is not None
 
@@ -2013,9 +2015,9 @@ class Big5AutopilotEngine:
                 self._notify(msg)
                 continue
 
-            # 3) STUCK_TIMEOUT (4h da 0 kirish & remains=qty YOKI 8h da <30%)
+            # 3) STUCK_TIMEOUT (4h da 0 kirish & remains=qty YOKI 8h da <30% — real joins ham hisobga olinadi!)
             if st_low in ("pending", "processing", "in progress"):
-                delivered_ratio = max(0.0, (qty - remains) / float(qty))
+                delivered_ratio = max(0.0, (qty - remains) / float(qty), joins / float(qty))
                 if (age_h >= 4.0 and joins == 0 and remains >= qty) or (age_h >= 8.0 and delivered_ratio < 0.30):
                     if slot.is_elastic_booster and self._get_meta(f"booster_canary_order_{sid_key}", "") == oid:
                         self._set_meta(f"booster_canary_state_{sid_key}", "FAILED")
