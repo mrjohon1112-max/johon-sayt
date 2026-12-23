@@ -3,6 +3,7 @@ import math
 import os
 import re
 import sqlite3
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -361,6 +362,8 @@ class Big5AutopilotEngine:
         self.legacy_panels: Dict[str, Dict[str, Any]] = {}
         self.lordofpanels_choice: Dict[str, Any] = {}
         self.last_slot_dispatch_ts: float = 0.0
+        self.last_slot_dispatch_ts_by_slot: Dict[str, float] = {}
+        self._per_service_locks: Dict[str, threading.Lock] = {sid: threading.Lock() for sid in self.slots}
         self.last_balance_refresh_ts: float = 0.0
         self.last_refund_watch_ts: float = 0.0
         self.last_star_scan_ts: float = 0.0
@@ -1542,8 +1545,13 @@ class Big5AutopilotEngine:
                 candidates.append((sort_ts, slot, qty))
                 continue
 
-            # Asosiy 5 ta BIG_5 panel: tekis porsiya 500-1000 (7Panel #21069 da 1000), barqaror ketgach 2000 gacha
-            default_chunk = 1000 if slot.is_high_base else max(500, slot.min_qty)
+            # Asosiy 5 ta BIG_5 panel: SmmTTop #4443 1,500-2,000 (arzon va tez), 7Panel #21069 1,000, qolganlari 500-1,000 -> 2,000
+            if slot.slot_id == "smmttop:4443":
+                default_chunk = 1500
+            elif slot.is_high_base:
+                default_chunk = 1000
+            else:
+                default_chunk = max(500, slot.min_qty)
             base_chunk = max(default_chunk, min(int(st_row.get("current_chunk_qty") or default_chunk), 2000))
             scaled_qty = int(round(base_chunk * fo["effective_multiplier"] * self.pacing_throttle_mult))
             scaled_qty = max(slot.min_qty, min(scaled_qty, 2000, slot.max_qty))
@@ -1573,7 +1581,13 @@ class Big5AutopilotEngine:
                 slot.service_id,
                 lambda: self._execute_slot_order_unlocked(slot, qty, mult=mult, is_compensation=is_compensation),
             ) or {"ok": False, "panel": slot.display_name, "service_id": slot.service_id, "error": "whalesmm lock band"}
-        return self._execute_slot_order_unlocked(slot, qty, mult=mult, is_compensation=is_compensation)
+        svc_lock = self._per_service_locks.setdefault(slot.slot_id, threading.Lock())
+        if not svc_lock.acquire(blocking=False):
+            return {"ok": False, "panel": slot.display_name, "service_id": slot.service_id, "skipped": True, "error": f"{slot.slot_id} per_service lock band"}
+        try:
+            return self._execute_slot_order_unlocked(slot, qty, mult=mult, is_compensation=is_compensation)
+        finally:
+            svc_lock.release()
 
     def _execute_slot_order_unlocked(
         self, slot: Big5ServiceSlot, qty: int, mult: float = 1.0, is_compensation: bool = False
@@ -1622,6 +1636,7 @@ class Big5AutopilotEngine:
         )
         now_ts = time.time()
         self.last_slot_dispatch_ts = now_ts
+        self.last_slot_dispatch_ts_by_slot[slot.slot_id] = now_ts
         if slot.panel_key in self.panel_balances:
             self.panel_balances[slot.panel_key] = max(0.0, round(self.panel_balances[slot.panel_key] - est_chg, 4))
         with self._lock, self._connect() as conn:
@@ -1709,9 +1724,14 @@ class Big5AutopilotEngine:
         if requested_qty is not None:
             qty = max(slot.min_qty, min(int(requested_qty), qty))
 
-        # Staggered slot oraliq: oddiy oqimda 5 daqiqa (300s), #1 Ustuvor Auto-Qoplashda 60s
-        min_gap_sec = 60.0 if is_compensation else (max(300.0, self.stagger_seconds) if self.staggered_slot_mode else 30.0)
-        if self.last_slot_dispatch_ts > 0 and (time.time() - self.last_slot_dispatch_ts) < min_gap_sec:
+        # Per-service stagger (har service_id alohida: 300s, SmmTTop 1.5-2K uchun ham 300s) + global anti-burst qavat (45s)
+        now_ts = time.time()
+        per_svc_gap = 60.0 if is_compensation else (max(300.0, self.stagger_seconds) if self.staggered_slot_mode else 30.0)
+        last_svc_ts = self.last_slot_dispatch_ts_by_slot.get(slot.slot_id, 0.0)
+        if last_svc_ts > 0 and (now_ts - last_svc_ts) < per_svc_gap:
+            return None
+        global_anti_burst = 30.0 if is_compensation else 45.0
+        if self.last_slot_dispatch_ts > 0 and (now_ts - self.last_slot_dispatch_ts) < global_anti_burst:
             return None
 
         res = self._execute_slot_order(slot, qty, mult=mult, is_compensation=is_compensation)
@@ -1803,6 +1823,100 @@ class Big5AutopilotEngine:
     # ------------------------------------------------------------------
     # 5. CIRCUIT BREAKER + ADAPTIVE SCALING + TEKIN ACTION=REFILL (>5% DROP)
     # ------------------------------------------------------------------
+    def auto_recover_paused_stuck_slots(self) -> List[str]:
+        """
+        PAUSED_STUCK bo'lgan slotlar (#167, #2399, #21069 va b.) uchun xavfsiz avto-recovery + exponential cooldown:
+        - QUARANTINED (past Premium / fake-complete) slotlarga TEGMAYDI.
+        - Cooldown: 1-marta 15 daqiqa (900s), 2-marta 60 daqiqa (3600s), 3+ marta 4 soat (14400s).
+        - Qayta ulash sharti:
+          (a) Oxirgi zakaz Completed/Partial (>=70% real kirish & >=85% Prem) yoki Canceled/Refunded bo'lgan va cooldown o'tgan; YOKI
+          (b) Oxirgi zakaz In progress bo'lib, real kirish >=30% ga chiqib tiklangan (aktiv zakaz tugaguncha _has_active_order himoyalaydi).
+        """
+        now_ts = time.time()
+        events: List[str] = []
+        with self._lock, self._connect() as conn:
+            stuck_rows = [dict(r) for r in conn.execute(
+                "SELECT * FROM big5_service_state WHERE status = 'PAUSED_STUCK'"
+            ).fetchall()]
+
+        for st in stuck_rows:
+            sid_key = str(st["slot_id"])
+            slot = self.slots.get(sid_key)
+            if not slot:
+                continue
+            updated_ts = float(st.get("updated_at") or 0.0)
+            # 24h ichidagi recovery urinishlariga qarab exponential cooldown: 15m -> 60m -> 4h
+            rec_meta = self._get_meta(f"stuck_rec_{sid_key}", "")
+            rec_count = 0
+            if rec_meta and ":" in rec_meta:
+                try:
+                    c_s, t_s = rec_meta.split(":", 1)
+                    if (now_ts - float(t_s)) < 86400.0:
+                        rec_count = int(c_s)
+                except Exception:
+                    rec_count = 0
+            cooldown_sec = 900.0 if rec_count == 0 else (3600.0 if rec_count == 1 else 14400.0)
+
+            with self._lock, self._connect() as conn:
+                last_ord = conn.execute(
+                    """
+                    SELECT order_id, status, qty, remains, joins_total, joins_premium, created_at
+                    FROM panel_orders
+                    WHERE panel = ? AND service_id = ? AND order_id NOT LIKE 'DRY_%'
+                    ORDER BY id DESC LIMIT 1
+                    """,
+                    (slot.panel_key, slot.service_id),
+                ).fetchone()
+
+            should_recover = False
+            reason = ""
+            if last_ord is None:
+                if (now_ts - updated_ts) >= cooldown_sec:
+                    should_recover = True
+                    reason = "aktiv stuck zakaz yo'q (cooldown o'tdi)"
+            else:
+                st_low = str(last_ord["status"] or "").lower()
+                qty = max(1, int(last_ord["qty"] or 1))
+                joins = int(last_ord["joins_total"] or 0)
+                joins_p = int(last_ord["joins_premium"] or 0)
+                remains = int(last_ord["remains"] or 0)
+                prem_ok = (joins == 0) or ((joins_p / float(joins)) >= 0.85)
+
+                if st_low in ("canceled", "cancelled", "refunded"):
+                    if (now_ts - updated_ts) >= cooldown_sec:
+                        should_recover = True
+                        reason = f"Order #{last_ord['order_id']} {st_low} + {int(cooldown_sec/60)}m cooldown o'tdi"
+                elif ("completed" in st_low or "partial" in st_low):
+                    if (joins >= int(qty * 0.70) or remains == 0) and prem_ok and (now_ts - updated_ts) >= cooldown_sec:
+                        should_recover = True
+                        reason = f"Order #{last_ord['order_id']} {st_low} ({joins}/{qty} kirish) + cooldown o'tdi"
+                elif st_low in ("pending", "processing", "in progress"):
+                    delivered_ratio = max(0.0, (qty - remains) / float(qty))
+                    if (joins >= int(qty * 0.30) or delivered_ratio >= 0.30) and prem_ok:
+                        should_recover = True
+                        reason = f"Order #{last_ord['order_id']} harakatga keldi (joins={joins}/{qty}, remains={remains})"
+
+            if should_recover:
+                probe_chunk = 1000 if slot.is_high_base else max(500, slot.min_qty)
+                with self._lock, self._connect() as conn:
+                    conn.execute(
+                        """
+                        UPDATE big5_service_state
+                        SET status = 'ACTIVE', quarantine_reason = '', consecutive_warn = 0,
+                            current_chunk_qty = ?, updated_at = ?
+                        WHERE slot_id = ?
+                        """,
+                        (probe_chunk, now_ts, sid_key),
+                    )
+                self._set_meta(f"stuck_rec_{sid_key}", f"{rec_count + 1}:{int(now_ts)}")
+                if slot.panel_key == "whalesmm" and slot.service_id in self.whalesmm_orch.slots:
+                    self.whalesmm_orch.mark_healthy(slot.service_id)
+                msg = f"🔄 AUTO-RECOVERY ({slot.display_name} #{slot.service_id}): PAUSED_STUCK -> ACTIVE ({reason} | probe={probe_chunk})"
+                events.append(msg)
+                print(f"[big5_recovery] {msg}", flush=True)
+                self._notify(msg)
+        return events
+
     def run_circuit_breaker_scaling_and_refill(self) -> List[str]:
         """
         - Completed + 40m grace: <70% -> DARHOL QUARANTINED + /proof; 70–85% -> warn + min; 2-marta <90% -> QUARANTINED
@@ -1812,7 +1926,7 @@ class Big5AutopilotEngine:
         - 30D Refill: refill=True servisda >5% drop bo'lsa avval tekin action=refill!
         """
         now_ts = time.time()
-        events: List[str] = []
+        events: List[str] = self.auto_recover_paused_stuck_slots()
         pkeys = self._active_panel_keys()
         ph = ",".join("?" for _ in pkeys)
         with self._lock, self._connect() as conn:

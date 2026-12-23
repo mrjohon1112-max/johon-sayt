@@ -477,6 +477,42 @@ class TestBig5Autopilot(unittest.TestCase):
         self.assertFalse(orch.is_in_cooldown(2339))
         self.assertEqual(orch.slots[2339].sent_24h, 1000)
 
+    def test_smmttop_batch_1500_2000_and_paused_stuck_auto_recovery(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            eng, tg, tracker = self._make_engine(td)
+            eng.slots["whalesmm:2399"] = Big5ServiceSlot(
+                "whalesmm:2399", "whalesmm", "WhaleSmm", "WS", 2399,
+                "https://whalesmm.com/api/v2", "k4", True, 4.00, 3.55, 50, 100000,
+                is_elastic_booster=True, daily_qty_cap=20000,
+            )
+            eng._init_db()
+            eng.panel_balances = {"smmttop": 35.0, "spiderpanel": 37.0, "whalesmm": 22.0, "sevenpanel": 21.0}
+
+            # 1) SmmTTop #4443 gets 1,500-2,000 batch (not 500)
+            with eng._connect() as c:
+                c.execute("UPDATE big5_service_state SET last_order_ts = 1000 WHERE slot_id != 'smmttop:4443'")
+                c.execute("UPDATE big5_service_state SET last_order_ts = 1, current_chunk_qty = 500 WHERE slot_id = 'smmttop:4443'")
+            pick = eng.select_next_big5_slot()
+            self.assertIsNotNone(pick)
+            self.assertEqual(pick[0].slot_id, "smmttop:4443")
+            self.assertGreaterEqual(pick[1], 1500)
+            self.assertLessEqual(pick[1], 2000)
+
+            # 2) PAUSED_STUCK auto-recovery when In progress resumes (>=30% delivered)
+            eng._set_slot_status("whalesmm:2399", "PAUSED_STUCK", "STUCK 8h")
+            tracker.record_external_panel_order("whalesmm", 2399, "9415590", "https://t.me/+Rec1", "WS2399_9415590", 500, 3.55, 1.775)
+            with eng._connect() as c:
+                c.execute("UPDATE panel_orders SET status = 'In progress', remains = 55, joins_total = 445, joins_premium = 445 WHERE order_id = '9415590'")
+            # QUARANTINED slot must NEVER auto-recover
+            eng._set_slot_status("spiderpanel:167", "QUARANTINED", "Low Premium")
+            evs = eng.auto_recover_paused_stuck_slots()
+            self.assertTrue(any("WhaleSmm #2399" in e for e in evs))
+            with eng._connect() as c:
+                st_2399 = c.execute("SELECT status FROM big5_service_state WHERE slot_id = 'whalesmm:2399'").fetchone()["status"]
+                st_167 = c.execute("SELECT status FROM big5_service_state WHERE slot_id = 'spiderpanel:167'").fetchone()["status"]
+            self.assertEqual(st_2399, "ACTIVE")
+            self.assertEqual(st_167, "QUARANTINED")
+
 
 if __name__ == "__main__":
     unittest.main()
