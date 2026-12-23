@@ -271,8 +271,11 @@ class TestBig5Autopilot(unittest.TestCase):
             self.assertEqual(bm_warm["mode"], "WARM_LOW")
             self.assertEqual(bm_warm["target_qty_range"], (50, 150))
 
-            # 5) WhaleSmm Wallet Guard (<$5.00) safely restricts BOTH #2339 and #2399
+            # 5) Last-drop balance drain: $4.20 (>= min_order_cost) allowed so funds never freeze; $0.10 (< min_order_cost) blocked
             eng.panel_balances["whalesmm"] = 4.20
+            self.assertTrue(eng._wallet_allows_order(slots["whalesmm:2339"])[0])
+            self.assertTrue(eng._wallet_allows_order(slots["whalesmm:2399"])[0])
+            eng.panel_balances["whalesmm"] = 0.10
             self.assertFalse(eng._wallet_allows_order(slots["whalesmm:2339"])[0])
             self.assertFalse(eng._wallet_allows_order(slots["whalesmm:2399"])[0])
             self.assertEqual(eng.get_elastic_booster_mode("whalesmm:2399")["mode"], "LOW_BAL")
@@ -496,7 +499,7 @@ class TestBig5Autopilot(unittest.TestCase):
             self.assertIsNotNone(pick)
             self.assertEqual(pick[0].slot_id, "smmttop:4443")
             self.assertGreaterEqual(pick[1], 1500)
-            self.assertLessEqual(pick[1], 2000)
+            self.assertLessEqual(pick[1], 3000)
 
             # 2) PAUSED_STUCK auto-recovery when In progress resumes (>=30% delivered)
             eng._set_slot_status("whalesmm:2399", "PAUSED_STUCK", "STUCK 8h")
@@ -587,6 +590,68 @@ class TestBig5Autopilot(unittest.TestCase):
             with eng._connect() as c:
                 st_61 = c.execute("SELECT status FROM big5_service_state WHERE slot_id = 'sevenpanel:21069'").fetchone()["status"]
             self.assertEqual(st_61, "PAUSED_STUCK")
+
+    def test_random_1500_3000_balance_drain_4h_reorder_and_support_escalation(self) -> None:
+        ticket_calls = []
+
+        def fake_post(url, payload, timeout):
+            act = payload.get("action")
+            if act in ("ticket", "add_ticket"):
+                ticket_calls.append((url, payload))
+                if "smmttop" in url:
+                    return {"ticket": "TK991"}
+                return {"error": "Invalid action"}
+            return {"order": "NEW_ORD_1"}
+
+        with tempfile.TemporaryDirectory() as td:
+            eng, tg, tracker = self._make_engine(td, post_fn=fake_post)
+            eng.panel_balances = {"spiderpanel": 30.0, "smmttop": 30.0, "sevenpanel": 10.0}
+
+            # 1) Random 1,500 - 3,000 qty on BIG_5+ slots (50-unit steps)
+            sp_slot = eng.slots["spiderpanel:167"]
+            for _ in range(15):
+                q = eng._pick_random_big5_qty(sp_slot, 30.0)
+                self.assertGreaterEqual(q, 1500)
+                self.assertLessEqual(q, 3000)
+                self.assertEqual(q % 50, 0)
+
+            # 2) Low balance drain down to min_qty (never freezes balance!)
+            # $2.00 at $2.70/1K -> int(2.0/2.7 * 1000 * 0.99) = 733 (>= min 500)
+            q_drain = eng._pick_random_big5_qty(sp_slot, 2.00)
+            self.assertGreaterEqual(q_drain, 500)
+            self.assertLess(q_drain, 1500)
+            self.assertEqual(q_drain, 733)
+
+            # 3) 4h+ stuck order on BIG_5+ does NOT pause slot, allows fresh re-order, AND sends support escalation
+            tracker.record_external_panel_order("spiderpanel", 167, "SP_STUCK", "https://t.me/+SpStuck", "SP167_STUCK", 2000, 2.70, 5.40)
+            tracker.record_external_panel_order("smmttop", 4443, "ST_STUCK", "https://t.me/+StStuck", "ST4443_STUCK", 1800, 2.52, 4.54)
+            with eng._connect() as c:
+                c.execute(
+                    "UPDATE panel_orders SET status='Processing', remains=2000, joins_total=0, created_at=? WHERE order_id='SP_STUCK'",
+                    (time.time() - 4.2 * 3600.0,),
+                )
+                c.execute(
+                    "UPDATE panel_orders SET status='In progress', remains=1200, joins_total=600, joins_premium=600, created_at=? WHERE order_id='ST_STUCK'",
+                    (time.time() - 4.5 * 3600.0,),
+                )
+            # Stale (>4h) order must NOT block _has_active_order!
+            self.assertFalse(eng._has_active_order("spiderpanel", 167))
+            self.assertFalse(eng._has_active_order("smmttop", 4443))
+
+            eng.run_circuit_breaker_scaling_and_refill()
+            with eng._connect() as c:
+                st_sp = c.execute("SELECT status FROM big5_service_state WHERE slot_id = 'spiderpanel:167'").fetchone()["status"]
+                st_st = c.execute("SELECT status FROM big5_service_state WHERE slot_id = 'smmttop:4443'").fetchone()["status"]
+            self.assertEqual(st_sp, "ACTIVE")
+            self.assertEqual(st_st, "ACTIVE")
+            # SmmTTop accepted ticket API (#TK991); SpiderPanel fell back to Telegram one-click support message
+            self.assertTrue(any("TK991" in m for m in tg.messages))
+            self.assertTrue(any("ONE-CLICK" in m and "SP_STUCK" in m and "speed up or cancel & refund remains" in m for m in tg.messages))
+
+            # Deduplication: second run does not re-send support alert for same orders
+            prev_n = len(tg.messages)
+            eng.run_circuit_breaker_scaling_and_refill()
+            self.assertEqual(len(tg.messages), prev_n)
 
 
 if __name__ == "__main__":

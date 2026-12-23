@@ -1,6 +1,7 @@
 import json
 import math
 import os
+import random
 import re
 import sqlite3
 import threading
@@ -507,6 +508,14 @@ class Big5AutopilotEngine:
                     "UPDATE big5_service_state SET status = 'ACTIVE', quarantine_reason = '', consecutive_warn = 0 WHERE slot_id = 'sevenpanel:21069'"
                 )
                 conn.execute("INSERT OR REPLACE INTO big5_runtime_meta (k, v) VALUES ('unpause_sevenpanel_21069_v1', '1')")
+
+            # Yangi 4h avto-qayta zakaz qoidasi: eski PAUSED_STUCK holatida qolgan BIG_5+ slotlarni (QUARANTINED ga tegmasdan) ACTIVE ga qaytarish
+            unp_stuck = conn.execute("SELECT v FROM big5_runtime_meta WHERE k = 'unpause_all_paused_stuck_v2'").fetchone()
+            if not unp_stuck:
+                conn.execute(
+                    "UPDATE big5_service_state SET status = 'ACTIVE', quarantine_reason = '' WHERE status = 'PAUSED_STUCK' AND slot_id != 'sevenpanel:21069'"
+                )
+                conn.execute("INSERT OR REPLACE INTO big5_runtime_meta (k, v) VALUES ('unpause_all_paused_stuck_v2', '1')")
 
     def _set_meta(self, k: str, v: str) -> None:
         with self._lock, self._connect() as conn:
@@ -1104,13 +1113,11 @@ class Big5AutopilotEngine:
         return sum(1 for s in self.slots.values() if s.panel_key == panel_key) > 1
 
     def _wallet_allows_order(self, slot: Big5ServiceSlot, est_cost: float = 0.0) -> Tuple[bool, str]:
-        """Umumiy balans himoyasi (WhaleSmm Wallet Guard: #2339 va #2399 bitta balansni bo'lishadi)."""
+        """Balans tekshiruvi: pul saytda muzlab qolmasligi uchun min_order_cost gacha oxirgi tomchigacha zakazga ruxsat beradi."""
         bal = self.panel_balances.get(slot.panel_key)
         if bal is None:
             return False, "BALANS_NOMA'LUM"
         need = max(slot.min_order_cost, float(est_cost or 0.0))
-        if self._is_shared_wallet_panel(slot.panel_key) and bal < self.SHARED_WALLET_MIN_USD:
-            return False, f"WALLET_GUARD (<${self.SHARED_WALLET_MIN_USD:.2f}: ${bal:.2f})"
         if bal < need:
             return False, f"LOW_BAL (${bal:.2f} < ${need:.2f})"
         return True, ""
@@ -1353,6 +1360,108 @@ class Big5AutopilotEngine:
     SEVENPANEL_FIXED_BATCH_QTY = 20_000
     SEVENPANEL_COOLDOWN_SEC = 14_400.0  # Har 4 soatda (240 daqiqa) 1 ta 20,000 lik zakaz (kuniga 6 ta = 120K)
     SEVENPANEL_STUCK_HOURS = 6.0        # 6 soat (360 daqiqa — qo'lda qo'shish kechikishida bevaqt PAUSED_STUCK bo'lmasligi uchun)
+    BIG5_RANDOM_MIN_QTY = 1500
+    BIG5_RANDOM_MAX_QTY = 3000
+    BIG5_RANDOM_STEP = 50
+    STUCK_REORDER_HOURS = 4.0           # 4 soat (240 daq): qotgan zakazda slotni muzlatmasdan yangi random zakazga ruxsat + support xabari
+
+    def _pick_random_big5_qty(
+        self,
+        slot: Big5ServiceSlot,
+        bal: float,
+        daily_cap_remaining: Optional[int] = None,
+    ) -> int:
+        """
+        BIG_5+ slotlar uchun random 1,500–3,000 (50 qadam bilan) zakaz hajmi tanlaydi.
+        Agar qolgan balans 1,500 ga yetmasa, pul saytda muzlab qolmasligi uchun
+        qolgan balansga sig'adigan maksimal miqdorni (min_qty dan kam bo'lmagan holda) qaytaradi.
+        """
+        target = random.randrange(self.BIG5_RANDOM_MIN_QTY, self.BIG5_RANDOM_MAX_QTY + self.BIG5_RANDOM_STEP, self.BIG5_RANDOM_STEP)
+        max_by_bal = int((max(0.0, float(bal)) / max(0.01, slot.rate_per_1k)) * 1000 * 0.99)
+        qty = min(target, max_by_bal, slot.max_qty)
+        if daily_cap_remaining is not None:
+            qty = min(qty, max(0, int(daily_cap_remaining)))
+        if qty < slot.min_qty:
+            return 0
+        return int(qty)
+
+    def _escalate_stuck_order_to_support(
+        self,
+        slot: Big5ServiceSlot,
+        order_id: str,
+        qty: int,
+        remains: int,
+        joins: int,
+        age_h: float,
+    ) -> str:
+        """
+        4 soatdan oshgan qotgan zakaz uchun supportga avto-xabar (deduplikatsiya bilan):
+        1) Avval panel ticket API (action=ticket / add_ticket) orqali yuborishga urinadi.
+        2) Panel ticket API ni qo'llab-quvvatlamasa, Telegram'ga tayyor 'one-click' support xabarini yuboradi.
+        """
+        meta_key = f"stuck_support_sent_{order_id}"
+        if self._get_meta(meta_key, ""):
+            return ""
+
+        subject = f"Order #{order_id} Stuck ({age_h:.1f}h) - Service #{slot.service_id}"
+        en_text = (
+            f"Hello Support, Order #{order_id} (Service #{slot.service_id}, qty={qty}, remains={remains}, "
+            f"delivered={joins}) has been stuck for {age_h:.1f} hours. Please speed up or cancel & refund remains."
+        )
+
+        api_sent = False
+        ticket_id = ""
+        if not self.dry_run and slot.client.is_configured:
+            for act in ("ticket", "add_ticket"):
+                try:
+                    resp = slot.client._raw_post({
+                        "action": act,
+                        "subject": subject,
+                        "message": en_text,
+                        "order": str(order_id),
+                    })
+                    if isinstance(resp, dict) and not resp.get("error") and any(
+                        k in resp for k in ("ticket", "ticket_id", "id", "status", "success")
+                    ):
+                        st_val = str(resp.get("status", "")).lower()
+                        if st_val in ("", "ok", "success", "created", "open") or resp.get("ticket") or resp.get("ticket_id") or resp.get("id"):
+                            ticket_id = str(resp.get("ticket") or resp.get("ticket_id") or resp.get("id") or "OK")
+                            api_sent = True
+                            break
+                except Exception:
+                    continue
+
+        self._set_meta(meta_key, f"api:{ticket_id}" if api_sent else "telegram_one_click")
+
+        parsed = urllib.parse.urlparse(slot.client.api_url or "")
+        support_url = f"{parsed.scheme}://{parsed.netloc}/tickets" if parsed.scheme and parsed.netloc else ""
+        requeue_note = (
+            "Slot PAUSED_STUCK qilinmadi — yangi random (1,500–3,000) zakazga ruxsat berildi."
+            if slot.slot_id != "sevenpanel:21069"
+            else "7Panel #21069 manual 6h STUCK_TIMEOUT ogohlantirishi."
+        )
+
+        if api_sent:
+            msg = (
+                f"🎫 SUPPORTGA AVTO-TICKET YUBORILDI (API #{ticket_id})\n"
+                f"Panel: {slot.display_name} #{slot.service_id} | Order #{order_id}\n"
+                f"Miqdor: {qty:,} | Remains: {remains:,} | Kirgan: {joins:,} | Qotgan: {age_h:.1f} soat\n"
+                f"Sabab: speed up or cancel & refund remains\n"
+                f"Holat: {requeue_note}"
+            )
+        else:
+            url_line = f"\nSupport sahifa: {support_url}" if support_url else ""
+            msg = (
+                f"🆘 SUPPORTGA TAYYOR ONE-CLICK XABAR (4h+ qotgan zakaz)\n"
+                f"Panel: {slot.display_name} #{slot.service_id} | Order #{order_id}\n"
+                f"Miqdor: {qty:,} | Remains: {remains:,} | Kirgan: {joins:,} | Qotgan: {age_h:.1f} soat"
+                f"{url_line}\n"
+                f"Holat: {requeue_note}\n\n"
+                f"Nusxa olib yuborish uchun:\n{en_text}"
+            )
+        print(f"[stuck_support] {slot.display_name} #{slot.service_id} Order #{order_id} | api_sent={api_sent}", flush=True)
+        self._notify(msg)
+        return msg
 
     def _last_slot_order_created_at(self, panel_key: str, service_id: int) -> float:
         with self._lock, self._connect() as conn:
@@ -1369,7 +1478,9 @@ class Big5AutopilotEngine:
             return float(r["ts"] or 0.0) if r else 0.0
 
     def _has_active_order(self, panel_key: str, service_id: int) -> bool:
-        fulfilled_cutoff = time.time() - 1200.0  # 20 daq o'tib real joins >= qty bo'lsa panel API lag qilayotgan bo'ladi
+        now_ts = time.time()
+        fulfilled_cutoff = now_ts - 1200.0  # 20 daq o'tib real joins >= qty bo'lsa panel API lag qilayotgan bo'ladi
+        stale_cutoff = now_ts - (self.STUCK_REORDER_HOURS * 3600.0)  # 4 soatdan oshgan zakaz yangi random zakazni bloklamaydi!
         with self._lock, self._connect() as conn:
             r = conn.execute(
                 """
@@ -1377,10 +1488,11 @@ class Big5AutopilotEngine:
                 WHERE panel = ? AND service_id = ?
                   AND LOWER(status) IN ('pending', 'processing', 'in progress')
                   AND order_id NOT LIKE 'DRY_%'
+                  AND created_at > ?
                   AND NOT (joins_total >= qty AND qty > 0 AND created_at <= ?)
                 LIMIT 1
                 """,
-                (panel_key, int(service_id), fulfilled_cutoff),
+                (panel_key, int(service_id), stale_cutoff, fulfilled_cutoff),
             ).fetchone()
             return r is not None
 
@@ -1573,14 +1685,7 @@ class Big5AutopilotEngine:
                     cooldown_ok = (last_ts <= 0.0) or ((now_ts - last_ts) >= 2700.0)
                     if not (share_ok or cooldown_ok):
                         continue
-                    target_qty = min(150, max(50, slot.min_qty, 100), rem_daily)
-                else:
-                    # ELASTIC_BOOST: 500-1,000 porsiya, 20K/Day ichida
-                    base_boost = max(500, min(int(st_row.get("current_chunk_qty") or 500), 1000))
-                    target_qty = min(1000, max(500, base_boost), rem_daily)
-
-                max_by_bal = int((bal / max(0.01, slot.rate_per_1k)) * 1000 * 0.96)
-                qty = min(target_qty, max_by_bal, slot.max_qty)
+                qty = self._pick_random_big5_qty(slot, bal, daily_cap_remaining=rem_daily)
                 if qty < slot.min_qty:
                     continue
                 est_c = round((qty / 1000.0) * slot.rate_per_1k, 4)
@@ -1592,18 +1697,8 @@ class Big5AutopilotEngine:
                 candidates.append((sort_ts, slot, qty))
                 continue
 
-            # Asosiy 5 ta BIG_5 panel: SmmTTop #4443 1,500-2,000 (arzon va tez), 7Panel #21069 1,000, qolganlari 500-1,000 -> 2,000
-            if slot.slot_id == "smmttop:4443":
-                default_chunk = 1500
-            elif slot.is_high_base:
-                default_chunk = 1000
-            else:
-                default_chunk = max(500, slot.min_qty)
-            base_chunk = max(default_chunk, min(int(st_row.get("current_chunk_qty") or default_chunk), 2000))
-            scaled_qty = int(round(base_chunk * fo["effective_multiplier"] * self.pacing_throttle_mult))
-            scaled_qty = max(slot.min_qty, min(scaled_qty, 2000, slot.max_qty))
-            max_by_bal = int((bal / max(0.01, slot.rate_per_1k)) * 1000 * 0.96)
-            qty = min(scaled_qty, max_by_bal)
+            # Barcha faol BIG_5+ slotlar: random 1,500–3,000 (balans yetmasa oxirgi tomchigacha min_qty dan kam bo'lmagan holda)
+            qty = self._pick_random_big5_qty(slot, bal)
             if qty < slot.min_qty:
                 continue
             est_c = round((qty / 1000.0) * slot.rate_per_1k, 4)
@@ -1818,8 +1913,7 @@ class Big5AutopilotEngine:
             return None
         day_ord, _ = self._recent_slot_ordered_qty("whalesmm", 2399, 24.0)
         rem_cap = max(0, (slot.daily_qty_cap or 20_000) - day_ord)
-        max_by_bal = int((max(0.0, bal - self.whalesmm_orch.reserve_usd) / max(0.01, slot.rate_per_1k)) * 1000 * 0.96)
-        qty = min(1500, rem_cap, max_by_bal, slot.max_qty)
+        qty = self._pick_random_big5_qty(slot, bal, daily_cap_remaining=rem_cap)
         if qty < slot.min_qty:
             return None
         return self._execute_slot_order(slot, qty, mult=1.0, is_compensation=is_compensation)
@@ -2068,20 +2162,25 @@ class Big5AutopilotEngine:
                 self._notify(msg)
                 continue
 
-            # 3) STUCK_TIMEOUT (4h da 0 kirish & remains=qty; 7Panel #21069 manual uchun 4.5h / 270 daq; YOKI 8h da <30%)
+            # 3) STUCK_TIMEOUT:
+            #    - BIG_5+ slotlar: 4 soat (240 daq) -> slotni PAUSED_STUCK qilib muzlatmaydi, yangi random zakazga ruxsat beradi + supportga avto-xabar!
+            #    - 7Panel #21069: alohida 6 soat manual STUCK_TIMEOUT + supportga avto-xabar.
             if st_low in ("pending", "processing", "in progress"):
                 delivered_ratio = max(0.0, (qty - remains) / float(qty), joins / float(qty))
-                stuck_zero_h = self.SEVENPANEL_STUCK_HOURS if sid_key == "sevenpanel:21069" else 4.0
-                if (age_h >= stuck_zero_h and joins == 0 and remains >= qty) or (age_h >= 8.0 and delivered_ratio < 0.30):
-                    if slot.is_elastic_booster and self._get_meta(f"booster_canary_order_{sid_key}", "") == oid:
-                        self._set_meta(f"booster_canary_state_{sid_key}", "FAILED")
-                    self._set_slot_status(sid_key, "PAUSED_STUCK", f"STUCK {age_h:.1f}h (joins={joins}, remains={remains})")
-                    msg = (
-                        f"⏳ STUCK_TIMEOUT ({slot.display_name} #{slot.service_id}): Order #{oid} ({age_h:.1f} soat)\n"
-                        f"Supportga tayyor: Hello support, order #{oid} is stuck ({remains}/{qty} remains). Please speed up or cancel & refund remains."
-                    )
-                    events.append(msg)
-                    self._notify(msg)
+                if sid_key == "sevenpanel:21069":
+                    if (age_h >= self.SEVENPANEL_STUCK_HOURS and joins == 0 and remains >= qty) or (age_h >= 8.0 and delivered_ratio < 0.30):
+                        self._set_slot_status(sid_key, "PAUSED_STUCK", f"STUCK {age_h:.1f}h (joins={joins}, remains={remains})")
+                        sup_msg = self._escalate_stuck_order_to_support(slot, oid, qty, remains, joins, age_h)
+                        if sup_msg:
+                            events.append(sup_msg)
+                else:
+                    if age_h >= self.STUCK_REORDER_HOURS and (remains > 0 or delivered_ratio < 0.90):
+                        if slot.is_elastic_booster and self._get_meta(f"booster_canary_order_{sid_key}", "") == oid and joins == 0:
+                            self._set_meta(f"booster_canary_state_{sid_key}", "FAILED")
+                        # Slotni muzlatib qo'ymaymiz (PAUSED_STUCK yo'q) — yangi random zakazga ruxsat beriladi
+                        sup_msg = self._escalate_stuck_order_to_support(slot, oid, qty, remains, joins, age_h)
+                        if sup_msg:
+                            events.append(sup_msg)
                 continue
 
             # 4) Completed + GRACE_MINUTES=40: Circuit Breaker & Adaptive Scaling
