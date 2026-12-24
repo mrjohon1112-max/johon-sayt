@@ -722,6 +722,20 @@ class TestBig5Autopilot(unittest.TestCase):
                 self.assertEqual((r["slot_id"], r["qty"]), ("smmttop:4443", 1000))
                 self.assertIsNone(eng.dispatch_big5_drip_tick())
 
+    def test_drain_once_spends_balance_only_once(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            bal = {"v": 20.0}
+            def post(u, p, t):
+                if p.get("action") == "balance":
+                    return {"balance": str(bal["v"])}
+                bal["v"] = round(bal["v"] - int(p["quantity"]) / 1000.0 * eng.slots["smmttop:4443"].rate_per_1k, 4)
+                return {"order": f"D{time.time_ns()}"}
+            eng, _, _ = self._make_engine(td, post_fn=post)
+            with mock.patch.dict(os.environ, {"DRAIN_RUN_ID": "d", "DRAIN_SLOTS": "smmttop:4443"}), mock.patch("time.sleep"):
+                self.assertTrue(eng.run_drain_once())
+                self.assertLess(bal["v"], eng.slots["smmttop:4443"].min_order_cost)
+                self.assertEqual(eng.run_drain_once(), [])
+
 
 if __name__ == "__main__":
     unittest.main()

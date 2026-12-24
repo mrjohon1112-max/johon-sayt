@@ -1651,6 +1651,34 @@ class Big5AutopilotEngine:
             last = str(resp.get("error", "no ticket id") if isinstance(resp, dict) else "bad response")[:60]
         return f"NO_API: {last}"
 
+    def run_drain_once(self) -> List[Dict[str, Any]]:
+        """DRAIN_RUN_ID + DRAIN_SLOTS: bir marta, faol zakaz qulfi va limitni kutmay, tanlangan slot balansini sarflaydi."""
+        run_id = os.environ.get("DRAIN_RUN_ID", "").strip()
+        done: List[Dict[str, Any]] = []
+        if not run_id or not self.autopilot_enabled or self._get_meta("drain_done", "") == run_id:
+            return done
+        self._set_meta("drain_done", run_id)
+        for sid in [x.strip() for x in os.environ.get("DRAIN_SLOTS", "").split(",") if x.strip()]:
+            slot = self.slots.get(sid)
+            if not slot or not slot.client.is_configured:
+                continue
+            for _ in range(6):
+                bal, _err = slot.client.get_balance()
+                if bal is None:
+                    break
+                self.panel_balances[slot.panel_key] = bal
+                qty = self._pick_random_big5_qty(slot, bal)
+                if qty < slot.min_qty:
+                    break
+                res = self._execute_slot_order(slot, qty)
+                if not res.get("ok"):
+                    print(f"[drain] {sid} to'xtadi: {res.get('error')}", flush=True)
+                    break
+                done.append(res)
+                time.sleep(3)
+        print(f"[drain_end] {run_id} orders={len(done)} usd={sum(r['charge'] for r in done):.2f}", flush=True)
+        return done
+
     def send_order_watch_updates(self) -> List[str]:
         """Kuzatuvdagi zakaz linki bo'yicha kirganlar soni o'zgarsa Telegram'ga yangi hisobot yuboradi."""
         sent: List[str] = []
@@ -2169,6 +2197,7 @@ class Big5AutopilotEngine:
             slot_states = {x["slot_id"]: x["status"] for x in conn.execute("SELECT slot_id, status FROM big5_service_state").fetchall() if x["slot_id"] in self.slots}
         self.send_order_watch_updates()
         self.run_audit_once()
+        self.run_drain_once()
         print(f"[big5_quality] {json.dumps({'slots': slot_states, 'orders': quality}, ensure_ascii=False)}", flush=True)
         return hb
 
