@@ -342,7 +342,8 @@ class Big5AutopilotEngine:
         self.dry_run = _env_bool("DRY_RUN", False)
         # False: sifat himoyasi slotni pauza/karantin qilmaydi, faqat ogohlantiradi
         self.auto_pause = _env_bool("BIG5_AUTO_PAUSE", False)
-        # Har bir panel uchun doimiy invite link: PANEL_INVITE_LINKS='{"snmspeedpanel":"https://t.me/+..."}'
+        # Har bir panel/servisga 1 tadan doimiy yopiq link (bot o'zi yaratadi).
+        # Qo'lda berish: PANEL_INVITE_LINKS='{"snmspeedpanel:2060":"https://t.me/+..."}'
         try:
             raw_links = json.loads(os.environ.get("PANEL_INVITE_LINKS", "") or "{}")
             self.panel_invite_links = {str(k).strip().lower(): str(v).strip() for k, v in raw_links.items() if str(v).strip()}
@@ -1504,33 +1505,54 @@ class Big5AutopilotEngine:
             ).fetchone()
             return float(r["ts"] or 0.0) if r else 0.0
 
-    PANEL_DONE_RATIO = 0.80
+    PANEL_DONE_RATIO = 0.90
 
     def _has_active_order(self, panel_key: str, service_id: int) -> bool:
         """
-        Panel bo'yicha concurrency=1 (duplicate order blokiga qarshi): panelning istalgan servisida
-        - panelda yopilmagan (Pending/Processing/In progress) zakaz bo'lsa, YOKI
-        - Completed deyilgan, lekin real kirish <80% bo'lsa (4 soatgacha)
-        yangi zakaz yuborilmaydi. Partial/Canceled zakaz panelni band qilmaydi.
+        Panel bo'yicha concurrency=1. Zakaz tugagan hisoblanadi: panel yopgan (Completed/Partial/Canceled),
+        yoki remains=0, yoki real kirish >=90%. Aks holda panelga yangi zakaz yuborilmaydi.
         """
         sids = sorted({s.service_id for s in self.slots.values() if s.panel_key == panel_key} | {int(service_id)})
         ph = ",".join("?" for _ in sids)
-        now_ts = time.time()
         with self._lock, self._connect() as conn:
             r = conn.execute(
                 f"""
                 SELECT 1 FROM panel_orders
                 WHERE panel = ? AND service_id IN ({ph}) AND order_id NOT LIKE 'DRY_%'
                   AND created_at > ?
-                  AND (
-                    LOWER(status) IN ('pending', 'processing', 'in progress')
-                    OR (LOWER(status) = 'completed' AND joins_total < qty * ? AND created_at > ?)
-                  )
+                  AND LOWER(status) IN ('pending', 'processing', 'in progress')
+                  AND remains > 0
+                  AND joins_total < qty * ?
                 LIMIT 1
                 """,
-                (panel_key, *sids, now_ts - 7 * 86400, self.PANEL_DONE_RATIO, now_ts - self.STUCK_REORDER_HOURS * 3600),
+                (panel_key, *sids, time.time() - 7 * 86400, self.PANEL_DONE_RATIO),
             ).fetchone()
             return r is not None
+
+    def get_slot_link(self, slot: Big5ServiceSlot) -> str:
+        """Slotga qat'iy biriktirilgan doimiy link; yo'q bo'lsa bir marta yaratib bazaga yozadi."""
+        manual = self.panel_invite_links.get(slot.slot_id, "")
+        if manual:
+            return manual
+        key = f"slot_link_{slot.slot_id}"
+        link = self._get_meta(key, "")
+        if link:
+            return link
+        name = f"{re.sub(r'[^A-Za-z0-9]', '', slot.display_name)}_{slot.service_id}"
+        link = self.panel_tracker.link_manager.create_named_link(name) or ""
+        if link:
+            self._set_meta(key, link)
+        return link
+
+    def ensure_all_slot_links(self) -> Dict[str, str]:
+        links: Dict[str, str] = {}
+        if self.dry_run:
+            return links
+        for slot in self.slots.values():
+            if slot.client.is_configured:
+                links[slot.slot_id] = self.get_slot_link(slot)
+        print(f"[slot_links] {json.dumps(links)}", flush=True)
+        return links
 
     def _recent_ordered_qty(self, hours: float, exclude_manual_7p: bool = False) -> Tuple[int, float]:
         cutoff = time.time() - hours * 3600
@@ -1962,20 +1984,15 @@ class Big5AutopilotEngine:
         self, slot: Big5ServiceSlot, qty: int, mult: float = 1.0, is_compensation: bool = False
     ) -> Dict[str, Any]:
         """Bitta BIG_5 sloti uchun private linkda (panel linki berilgan bo'lsa o'sha) zakaz yuboradi va DB ga yozadi."""
-        fixed_link = self.panel_invite_links.get(slot.panel_key, "")
         if self.dry_run:
             hhmm = datetime.now(TASHKENT_TZ).strftime("%H%M")
             inv_url = f"https://t.me/+DRY_{slot.short_code}{slot.service_id}_{int(time.time())}"
             lname = f"{slot.short_code}{slot.service_id}_{qty}_{hhmm}"[:32]
-        elif fixed_link:
-            inv_url = fixed_link
-            lname = f"{slot.short_code}{slot.service_id}_panel"
         else:
-            link_info = self.panel_tracker.link_manager.create_order_link(slot.short_code, slot.service_id, qty)
-            if not link_info:
+            inv_url = self.get_slot_link(slot)
+            if not inv_url:
                 return {"ok": False, "panel": slot.display_name, "service_id": slot.service_id, "error": "private link yaratilmadi"}
-            inv_url = link_info["invite_link"]
-            lname = link_info["link_name"]
+            lname = f"{re.sub(r'[^A-Za-z0-9]', '', slot.display_name)}_{slot.service_id}"[:32]
 
         ok_l, err_l = assert_private_invite_link(inv_url, f"{slot.display_name} #{slot.service_id}")
         if not ok_l:
@@ -2000,12 +2017,10 @@ class Big5AutopilotEngine:
         oid = oid_raw
         if self.dry_run:
             lname = f"{slot.short_code}{slot.service_id}_{oid}"[:32]
-        elif not fixed_link:
-            lname = self.panel_tracker.link_manager.rename_order_link(inv_url, slot.short_code, slot.service_id, oid, qty)
 
         est_chg = round((qty / 1000.0) * slot.rate_per_1k, 4)
         self.panel_tracker.record_external_panel_order(
-            slot.panel_key, slot.service_id, oid, f"{inv_url}#{oid}" if fixed_link else inv_url, lname, qty, slot.rate_per_1k, est_chg
+            slot.panel_key, slot.service_id, oid, inv_url if self.dry_run else f"{inv_url}#{oid}", lname, qty, slot.rate_per_1k, est_chg
         )
         now_ts = time.time()
         self.last_slot_dispatch_ts = now_ts
@@ -2223,6 +2238,7 @@ class Big5AutopilotEngine:
             ]
             slot_states = {x["slot_id"]: x["status"] for x in conn.execute("SELECT slot_id, status FROM big5_service_state").fetchall() if x["slot_id"] in self.slots}
         self.send_order_watch_updates()
+        self.ensure_all_slot_links()
         self.run_audit_once()
         self.run_drain_once()
         print(f"[big5_quality] {json.dumps({'slots': slot_states, 'orders': quality}, ensure_ascii=False)}", flush=True)

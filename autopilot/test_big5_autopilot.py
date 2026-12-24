@@ -650,9 +650,9 @@ class TestBig5Autopilot(unittest.TestCase):
             tracker.record_external_panel_order("whalesmm", 2339, "WS_DONE", "https://t.me/+WsDone", "WS2339_DONE", 2000, 3.39, 6.78)
             with eng._connect() as c:
                 c.execute("UPDATE panel_orders SET status='In progress', remains=0, created_at=? WHERE order_id='WS_DONE'", (time.time() - 1500.0,))
-            self.assertTrue(eng._has_active_order("whalesmm", 2339))  # panelda yopilmaguncha band
+            self.assertFalse(eng._has_active_order("whalesmm", 2339))  # remains=0 -> bo'sh
             with eng._connect() as c:
-                c.execute("UPDATE panel_orders SET created_at=? WHERE order_id='WS_DONE'", (time.time() - 300.0,))
+                c.execute("UPDATE panel_orders SET remains=500 WHERE order_id='WS_DONE'")
             self.assertTrue(eng._has_active_order("whalesmm", 2339))
 
             # Stale (>4h) order must NOT block _has_active_order!
@@ -714,16 +714,16 @@ class TestBig5Autopilot(unittest.TestCase):
             eng, _, tracker = self._make_engine(td, post_fn=lambda u, p, t: {"order": f"L{time.time_ns()}"})
             eng.panel_balances = {"smmttop": 100.0}
             link = "https://t.me/+AbCdEfGhIjKlMnOp"
-            eng.panel_invite_links = {"smmttop": link}
+            eng.panel_invite_links = {"smmttop:4443": link}
             slot = eng.slots["smmttop:4443"]
             first = eng._execute_slot_order(slot, 6000)
             self.assertTrue(first["ok"])
             self.assertFalse(eng._execute_slot_order(slot, 6000)["ok"])
             with eng._connect() as c:
-                c.execute("UPDATE panel_orders SET status='Completed', joins_total=100, created_at=? WHERE order_id=?", (time.time() - 600, first["order_id"]))
+                c.execute("UPDATE panel_orders SET status='In progress', joins_total=100, created_at=? WHERE order_id=?", (time.time() - 600, first["order_id"]))
             self.assertTrue(eng._has_active_order("smmttop", 4443))
             with eng._connect() as c:
-                c.execute("UPDATE panel_orders SET joins_total=4800 WHERE order_id=?", (first["order_id"],))
+                c.execute("UPDATE panel_orders SET joins_total=5400 WHERE order_id=?", (first["order_id"],))
             second = eng._execute_slot_order(slot, 6000)
             self.assertTrue(second["ok"])
             for uid, url in ((1, link), (2, link[:22] + "…")):
@@ -755,6 +755,13 @@ class TestBig5Autopilot(unittest.TestCase):
                 self.assertTrue(eng.run_drain_once())
                 self.assertLess(bal["v"], eng.slots["smmttop:4443"].min_order_cost)
                 self.assertEqual(eng.run_drain_once(), [])
+
+    def test_each_slot_gets_its_own_persistent_link(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            eng, _, _ = self._make_engine(td)
+            links = eng.ensure_all_slot_links()
+            self.assertEqual(len(set(links.values())), len(links))
+            self.assertEqual(eng.ensure_all_slot_links(), links)
 
 
 if __name__ == "__main__":

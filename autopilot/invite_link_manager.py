@@ -265,6 +265,20 @@ class PrivateInviteLinkManager:
             break
         return last_res
 
+    def create_named_link(self, name: str, chat_id: Optional[str] = None) -> Optional[str]:
+        """Doimiy (panel/servisga biriktiriladigan) yopiq invite link: admin tasdig'isiz, muddatsiz, limitsiz."""
+        target_chat = str(chat_id or getattr(self.tg, "group_id", "") or "").strip()
+        if not target_chat:
+            return None
+        res = self._call_with_retry(
+            "createChatInviteLink",
+            {"chat_id": target_chat, "name": str(name)[:32], "creates_join_request": "false"},
+        )
+        url = str((res.get("result") or {}).get("invite_link") or "").strip() if res.get("ok") else ""
+        if not url:
+            print(f"[invite_link] doimiy link yaratilmadi ({name}): {str(res.get('description', ''))[:120]}", flush=True)
+        return url or None
+
     def create_order_link(
         self,
         panel_code: str,
