@@ -95,6 +95,7 @@ class TestBig5Autopilot(unittest.TestCase):
                     "UPDATE panel_orders SET status='Completed', remains=0, completed_at=?, joins_total=500, joins_premium=490, left_total=60 WHERE order_id='9001'",
                     (time.time() - 3600,),
                 )
+            eng.auto_pause = True
             eng.run_circuit_breaker_scaling_and_refill()
             self.assertIn("9001", refill_calls)
             with eng._connect() as c:
@@ -679,6 +680,28 @@ class TestBig5Autopilot(unittest.TestCase):
             eng.last_slot_dispatch_ts = 0.0
             # SmmTTop busy -> comp must NOT fall back to slow panels
             self.assertIsNone(eng.dispatch_big5_drip_tick(is_compensation=True, requested_qty=900))
+
+    def test_no_auto_pause_low_balance_alert_and_order_watch(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            eng, tg, tracker = self._make_engine(td)
+            self.assertFalse(eng.auto_pause)
+            tracker.record_external_panel_order("smmttop", 4443, "9314439", "https://t.me/+W", "ST_W", 2000, 2.4, 4.8)
+            with eng._connect() as c:
+                c.execute("UPDATE panel_orders SET status='In progress', remains=0, joins_total=100, joins_premium=50, joins_non_premium=50, created_at=? WHERE order_id='9314439'", (time.time() - 4.2 * 3600,))
+            eng.run_circuit_breaker_scaling_and_refill()
+            eng.run_circuit_breaker_scaling_and_refill()
+            with eng._connect() as c:
+                st = c.execute("SELECT status FROM big5_service_state WHERE slot_id='smmttop:4443'").fetchone()["status"]
+            self.assertEqual(st, "ACTIVE")
+            self.assertEqual(sum("PAST PREMIUM" in m for m in tg.messages), 1)
+            # remains=0 but only 100/2000 real joins after 4h -> support message
+            self.assertTrue(any("ONE-CLICK" in m and "9314439" in m for m in tg.messages))
+            slot = eng.slots["smmttop:4443"]
+            for bal in (4.0, 3.0, 9.0, 2.0):
+                eng._check_low_balance(slot, bal)
+            self.assertEqual(sum("BALANS $5 DAN KAM" in m for m in tg.messages), 2)
+            self.assertEqual(len(eng.send_order_watch_updates()), 1)
+            self.assertEqual(eng.send_order_watch_updates(), [])
 
 
 if __name__ == "__main__":

@@ -340,6 +340,9 @@ class Big5AutopilotEngine:
         # Config (env orqali sozlanadigan)
         self.autopilot_enabled = _env_bool("AUTOPILOT_ENABLED", True)
         self.dry_run = _env_bool("DRY_RUN", False)
+        # False: sifat himoyasi slotni pauza/karantin qilmaydi, faqat ogohlantiradi
+        self.auto_pause = _env_bool("BIG5_AUTO_PAUSE", False)
+        self.watch_order_ids = [x.strip() for x in os.environ.get("WATCH_ORDER_IDS", "9314439").split(",") if x.strip()]
         self.target_members = int(os.environ.get("TARGET_MEMBERS", "900000"))
         self.target_365d = int(os.environ.get("TARGET_365D", "200000"))
         self.daily_budget_usd = float(os.environ.get("DAILY_BUDGET_USD", "600.0"))
@@ -1423,6 +1426,7 @@ class Big5AutopilotEngine:
         if self._get_meta(meta_key, ""):
             return ""
 
+        site = urllib.parse.urlparse(slot.client.api_url or "").netloc or slot.display_name
         subject = f"Order #{order_id} Stuck ({age_h:.1f}h) - Service #{slot.service_id}"
         en_text = (
             f"Hello Support, Order #{order_id} (Service #{slot.service_id}, qty={qty}, remains={remains}, "
@@ -1460,7 +1464,7 @@ class Big5AutopilotEngine:
         if api_sent:
             msg = (
                 f"🎫 SUPPORTGA AVTO-TICKET YUBORILDI (API #{ticket_id})\n"
-                f"Panel: {slot.display_name} #{slot.service_id} | Order #{order_id}\n"
+                f"Sayt: {site} | Panel: {slot.display_name} #{slot.service_id} | Order #{order_id}\n"
                 f"Miqdor: {qty:,} | Remains: {remains:,} | Kirgan: {joins:,} | Qotgan: {age_h:.1f} soat\n"
                 f"Sabab: speed up or cancel & refund remains\n"
                 f"Holat: {requeue_note}"
@@ -1469,7 +1473,7 @@ class Big5AutopilotEngine:
             url_line = f"\nSupport sahifa: {support_url}" if support_url else ""
             msg = (
                 f"🆘 SUPPORTGA TAYYOR ONE-CLICK XABAR (4h+ qotgan zakaz)\n"
-                f"Panel: {slot.display_name} #{slot.service_id} | Order #{order_id}\n"
+                f"Sayt: {site} | Panel: {slot.display_name} #{slot.service_id} | Order #{order_id}\n"
                 f"Miqdor: {qty:,} | Remains: {remains:,} | Kirgan: {joins:,} | Qotgan: {age_h:.1f} soat"
                 f"{url_line}\n"
                 f"Holat: {requeue_note}\n\n"
@@ -1532,12 +1536,71 @@ class Big5AutopilotEngine:
             ).fetchone()
             return int(r["q"] or 0), float(r["ch"] or 0.0)
 
+    def _guard_slot(self, slot_id: str, order_id: str, status: str, reason: str, msg: str) -> str:
+        """auto_pause=True bo'lsa slot to'xtatiladi; aks holda har bir zakaz uchun bir marta faqat ogohlantirish."""
+        if self.auto_pause:
+            self._set_slot_status(slot_id, status, reason)
+        else:
+            key = f"guard_alert_{order_id}"
+            if self._get_meta(key, ""):
+                return ""
+            self._set_meta(key, "1")
+            msg = f"{msg}\nℹ️ Slot pauza qilinMADI — faqat ogohlantirish, zakazlar davom etadi."
+        self._notify(msg)
+        return msg
+
+    def send_order_watch_updates(self) -> List[str]:
+        """Kuzatuvdagi zakaz linki bo'yicha kirganlar soni o'zgarsa Telegram'ga yangi hisobot yuboradi."""
+        sent: List[str] = []
+        for oid in self.watch_order_ids:
+            with self._lock, self._connect() as conn:
+                r = conn.execute("SELECT * FROM panel_orders WHERE order_id = ? LIMIT 1", (oid,)).fetchone()
+            if not r:
+                continue
+            tot, prem, non = int(r["joins_total"]), int(r["joins_premium"]), int(r["joins_non_premium"])
+            left = int(r["left_total"])
+            state = f"{tot}:{prem}:{non}:{left}"
+            if tot <= 0 or self._get_meta(f"watch_state_{oid}", "") == state:
+                continue
+            self._set_meta(f"watch_state_{oid}", state)
+            msg = (
+                f"📊 LINK KUZATUVI | {r['panel']} #{r['service_id']} | Order #{oid}\n"
+                f"• Link: {r['invite_link']}\n"
+                f"• Jami kirgan: {tot:,} / {int(r['qty']):,}\n"
+                f"• ⭐ Premium: {prem:,} | 👤 Oddiy: {non:,} | Premium ulushi: {100.0 * prem / tot:.2f}%\n"
+                f"• Chiqib ketgan: {left:,} | Panel: {r['status']}, remains={int(r['remains']):,}"
+            )
+            self._notify(msg)
+            sent.append(msg)
+        return sent
+
     def _set_slot_status(self, slot_id: str, status: str, reason: str = "") -> None:
         with self._lock, self._connect() as conn:
             conn.execute(
                 "UPDATE big5_service_state SET status = ?, quarantine_reason = ?, updated_at = ? WHERE slot_id = ?",
                 (status, reason[:180], time.time(), slot_id),
             )
+
+    LOW_BALANCE_ALERT_USD = 5.00
+
+    def _check_low_balance(self, slot: Big5ServiceSlot, bal: float) -> None:
+        """Balans $5 dan pastga tushganda bir marta aniq ogohlantiradi; $5+ ga to'ldirilsa qayta qurollanadi."""
+        key = f"lowbal_alert_{slot.panel_key}"
+        sent = self._get_meta(key, "") == "1"
+        if bal >= self.LOW_BALANCE_ALERT_USD:
+            if sent:
+                self._set_meta(key, "")
+            return
+        if sent:
+            return
+        self._set_meta(key, "1")
+        site = urllib.parse.urlparse(slot.client.api_url or "").netloc or slot.display_name
+        ids = ", ".join(f"#{s.service_id}" for s in self.slots.values() if s.panel_key == slot.panel_key)
+        print(f"[low_balance] {site} {ids} ${bal:.2f}", flush=True)
+        self._notify(
+            f"⚠️ BALANS $5 DAN KAM\n• Sayt: {site} ({slot.display_name})\n• Service ID: {ids}\n"
+            f"• Qoldiq: ${bal:.2f}\nQoldiq min zakazga yetguncha sarflanadi. To'ldiring."
+        )
 
     def refresh_big5_balances_if_due(self, force: bool = False, send_alerts: bool = True) -> Dict[str, float]:
         """
@@ -1563,16 +1626,7 @@ class Big5AutopilotEngine:
                     self.panel_tracker.clients[pkey].last_balance_usd = bal
                 if prev_bal is not None and prev_bal < slot.min_order_cost and bal >= slot.min_order_cost:
                     self._notify(f"💰 {slot.display_name} balansi to'ldirildi (${bal:.2f}) — teng maromga avtomatik qaytdi!")
-                elif send_alerts and bal < 5.0 and (now_ts - self.last_balance_alert_ts.get(pkey, 0.0)) > 6 * 3600:
-                    self.last_balance_alert_ts[pkey] = now_ts
-                    if self._is_shared_wallet_panel(pkey):
-                        shared_ids = ", ".join(f"#{s.service_id}" for s in self.slots.values() if s.panel_key == pkey)
-                        self._notify(
-                            f"⚠️ WHALESMM UMUMIY BALANS <$5.00: {slot.display_name} ({shared_ids}) — ${bal:.2f} qoldi. "
-                            f"Ikkala ID ham xavfsiz cheklandi (`Not enough funds` oldini olish uchun)."
-                        )
-                    else:
-                        self._notify(f"⚠️ BIG_5 BALANS <$5.00: {slot.display_name} #{slot.service_id} — ${bal:.2f} qoldi. Uzluksiz oqim uchun to'ldiring.")
+                self._check_low_balance(slot, bal)
         self.last_balance_refresh_ts = now_ts
         return dict(self.panel_balances)
 
@@ -2000,13 +2054,14 @@ class Big5AutopilotEngine:
         # Faqat o'qish: so'nggi 8 soatdagi zakazlarning real kirish sifati va slot holatlari
         with self._lock, self._connect() as conn:
             quality = [
-                f"{x['panel']}:{x['service_id']}#{x['order_id']} {x['status']} j={x['joins_total']} p={x['joins_premium']} np={x['joins_non_premium']} left={x['left_total']}"
+                f"{x['panel']}:{x['service_id']}#{x['order_id']} {x['status']} j={x['joins_total']} p={x['joins_premium']} np={x['joins_non_premium']} left={x['left_total']} q={x['qty']} rem={x['remains']}"
                 for x in conn.execute(
                     "SELECT * FROM panel_orders WHERE created_at >= ? AND order_id NOT LIKE 'DRY_%' AND (joins_total > 0 OR panel = 'snmspeedpanel') ORDER BY id DESC LIMIT 30",
                     (time.time() - 8 * 3600,),
                 ).fetchall()
             ]
             slot_states = {x["slot_id"]: x["status"] for x in conn.execute("SELECT slot_id, status FROM big5_service_state").fetchall() if x["slot_id"] in self.slots}
+        self.send_order_watch_updates()
         print(f"[big5_quality] {json.dumps({'slots': slot_states, 'orders': quality}, ensure_ascii=False)}", flush=True)
         return hb
 
@@ -2153,10 +2208,10 @@ class Big5AutopilotEngine:
                     prem_r = (joins_p / float(joins)) if joins > 0 else 0.0
                     if st_low in ("canceled", "cancelled", "refunded"):
                         self._set_meta(f"booster_canary_state_{sid_key}", "FAILED")
-                        self._set_slot_status(sid_key, "PAUSED_STUCK", f"CANARY Canceled/Refunded (Order #{oid})")
-                        msg = f"🚨 CANARY BEKOR QILINDI ({slot.display_name} #{slot.service_id} | Order #{oid}): status={st_low} -> Circuit Breaker PAUZA"
-                        events.append(msg)
-                        self._notify(msg)
+                        msg = self._guard_slot(sid_key, oid, "PAUSED_STUCK", f"CANARY Canceled/Refunded (Order #{oid})",
+                                               f"🚨 CANARY BEKOR QILINDI ({slot.display_name} #{slot.service_id} | Order #{oid}): status={st_low}")
+                        if msg:
+                            events.append(msg)
                         continue
                     # Ijobiy tasdiq: Remains <= 25% & real joins >= 75% & Prem >= 85% (yoki jonli jarayonda >=70% kirish & Prem >= 88%)
                     canary_done_ok = (
@@ -2197,18 +2252,19 @@ class Big5AutopilotEngine:
             if joins >= 50 and (joins_p / float(joins)) < 0.85:
                 if slot.is_elastic_booster and self._get_meta(f"booster_canary_order_{sid_key}", "") == oid:
                     self._set_meta(f"booster_canary_state_{sid_key}", "FAILED")
-                self._set_slot_status(sid_key, "QUARANTINED", f"Past Premium: {joins_p}/{joins} ({100*joins_p/joins:.1f}% < 85%)")
-                msg = f"🚨 QUARANTINED (Past Premium): {slot.display_name} #{slot.service_id} | Order #{oid}: {100*joins_p/joins:.1f}% < 85%"
-                events.append(msg)
-                self._notify(msg)
-                continue
+                msg = self._guard_slot(sid_key, oid, "QUARANTINED", f"Past Premium: {joins_p}/{joins} ({100*joins_p/joins:.1f}% < 85%)",
+                                       f"🚨 PAST PREMIUM: {slot.display_name} #{slot.service_id} | Order #{oid}: {100*joins_p/joins:.1f}% < 85%")
+                if msg:
+                    events.append(msg)
+                if self.auto_pause:
+                    continue
 
             # 3) STUCK_TIMEOUT:
             #    - BIG_5+ slotlar: 4 soat (240 daq) -> slotni PAUSED_STUCK qilib muzlatmaydi, yangi random zakazga ruxsat beradi + supportga avto-xabar!
             #    - 7Panel #21069: alohida 6 soat manual STUCK_TIMEOUT + supportga avto-xabar.
             if st_low in ("pending", "processing", "in progress"):
-                delivered_ratio = max(0.0, (qty - remains) / float(qty), joins / float(qty))
-                if age_h >= self.STUCK_REORDER_HOURS and (remains > 0 or delivered_ratio < 0.90):
+                # Panel remains=0 desa ham, real kirish 90% dan kam bo'lsa zakaz qotgan hisoblanadi
+                if age_h >= self.STUCK_REORDER_HOURS and joins < qty * 0.90:
                     if slot.is_elastic_booster and self._get_meta(f"booster_canary_order_{sid_key}", "") == oid and joins == 0:
                         self._set_meta(f"booster_canary_state_{sid_key}", "FAILED")
                     # Slotni muzlatib qo'ymaymiz (PAUSED_STUCK yo'q) — yangi zakazga ruxsat beriladi
@@ -2226,9 +2282,12 @@ class Big5AutopilotEngine:
                 prem_ratio = (joins_p / float(joins)) if joins > 0 else 0.0
                 dur_h = (comp_at - float(r["created_at"])) / 3600.0 if comp_at > float(r["created_at"]) else 99.0
 
+                low_delivery = None
                 with self._lock, self._connect() as conn:
                     st_row = dict(conn.execute("SELECT * FROM big5_service_state WHERE slot_id = ?", (sid_key,)).fetchone())
-                    if ratio < 0.70:
+                    if ratio < 0.85 and not self.auto_pause:
+                        low_delivery = (ratio, self.panel_tracker.format_proof_command(oid))
+                    elif ratio < 0.70:
                         if slot.is_elastic_booster and self._get_meta(f"booster_canary_order_{sid_key}", "") == oid:
                             self._set_meta(f"booster_canary_state_{sid_key}", "FAILED")
                         conn.execute("UPDATE big5_service_state SET status='QUARANTINED', quarantine_reason=?, current_chunk_qty=?, consecutive_good=0 WHERE slot_id=?",
@@ -2254,6 +2313,11 @@ class Big5AutopilotEngine:
                             cg = 0
                         conn.execute("UPDATE big5_service_state SET current_chunk_qty=?, consecutive_good=?, consecutive_warn=0 WHERE slot_id=?",
                                      (max(slot.min_qty, next_q), cg, sid_key))
+                if low_delivery:
+                    msg = self._guard_slot(sid_key, oid, "QUARANTINED", "kam yetkazish",
+                                           f"🚨 KAM KIRISH ({slot.display_name} #{slot.service_id} | Order #{oid}): {low_delivery[0]*100:.1f}%\n\n{low_delivery[1]}")
+                    if msg:
+                        events.append(msg)
         events.extend(self.reconcile_failed_pre_renew_orders())
         return events
 
