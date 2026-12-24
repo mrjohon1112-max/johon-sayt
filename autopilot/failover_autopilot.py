@@ -2696,7 +2696,7 @@ class FailoverAutopilot16:
                 continue
 
             # Qoplash (replacement) kunlik safe flow throttle dan to'liq ozod (bypass) va har tomchi <= 1,000
-            qty_to_fill = min(need_total, self.MAX_PREM_DROP_QTY if tg_name == "prem" else 500)
+            qty_to_fill = need_total  # hajmni BIG_5 o'zi tanlaydi (random 1,500–3,000, faqat tez slotlar)
             if tg_name == "prem":
                 # BARCHA Premium o'rin yopish (drop + 27-kun/72h + yulduzi o'chgan) -> TO'G'RIDAN-TO'G'RI BIG_5 ORQALI!
                 if hasattr(self, "big5") and self.big5 is not None:

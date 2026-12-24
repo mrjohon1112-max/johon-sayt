@@ -46,7 +46,7 @@ class OrderAttributionTracker:
         self.grace_minutes = max(5, int(os.environ.get("GRACE_MINUTES", "45")))
         self.max_concurrent_per_panel = max(1, int(os.environ.get("MAX_CONCURRENT_ORDERS_PER_PANEL", "1")))
         self.sequential_group_mode = _env_bool("SEQUENTIAL_GROUP_MODE", True)
-        self.target_chunk_qty = max(500, int(os.environ.get("TARGET_CHUNK_QTY", "1000")))
+        self.target_chunk_qty = max(1500, int(os.environ.get("TARGET_CHUNK_QTY", "2000")))
         self._pending_batch_buffer: Dict[str, int] = {}
         self._last_sync_ts: float = 0.0
         self._init_db()

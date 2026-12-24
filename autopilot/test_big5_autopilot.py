@@ -112,14 +112,12 @@ class TestBig5Autopilot(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             eng, _, _ = self._make_engine(td, post_fn=fake_post)
             eng.panel_balances = {"spiderpanel": 20.0, "smmttop": 20.0, "sevenpanel": 0.0}
-            # 100 leaves -> +200 deficit (< min 500 -> buffered, not dispatched yet)
+            # Qoplash kutmaydi: kichik deficit ham darhol 1,500–3,000 lik zakaz bo'ladi
             self.assertEqual(eng.add_drop_compensation_2x(100), 200)
-            self.assertIsNone(eng.dispatch_2x_compensation_if_ready())
-            # Another 200 leaves -> +400 -> total 600 >= min 500 -> dispatches 1:1 private link order!
-            self.assertEqual(eng.add_drop_compensation_2x(200), 600)
             res = eng.dispatch_2x_compensation_if_ready()
             self.assertIsNotNone(res)
             self.assertTrue(res["ok"] and res["is_compensation"])
+            self.assertTrue(1500 <= res["qty"] <= 3000)
             self.assertTrue(res["invite_link"].startswith("https://t.me/+"))
 
     def test_strict_balanced_5_panel_no_price_brake_and_clean_slots(self) -> None:
@@ -245,10 +243,10 @@ class TestBig5Autopilot(unittest.TestCase):
             self.assertIn("WhaleSmm #2399 [CANARY_TEST | umumiy WhaleSmm hamyoni]", holat_blk)
 
             # 2) First 500-member CANARY order on #2399 gets its own 1:1 private link
-            c_res = eng.dispatch_elastic_booster_canary_if_needed("whalesmm:2399", qty=500)
+            c_res = eng.dispatch_elastic_booster_canary_if_needed("whalesmm:2399")
             self.assertIsNotNone(c_res)
             self.assertTrue(c_res["ok"] and c_res["canary"])
-            self.assertEqual(c_res["qty"], 500)
+            self.assertTrue(1500 <= c_res["qty"] <= 3000)
             self.assertTrue(c_res["invite_link"].startswith("https://t.me/+"))
             c_oid = c_res["order_id"]
             self.assertEqual(eng.get_elastic_booster_mode("whalesmm:2399")["mode"], "CANARY_TEST")
@@ -257,7 +255,7 @@ class TestBig5Autopilot(unittest.TestCase):
             eng._set_slot_status("sevenpanel:21069", "PAUSED_STUCK", "STUCK 4.1h")
             with eng._connect() as conn:
                 conn.execute(
-                    "UPDATE panel_orders SET status='Completed', remains=0, joins_total=480, joins_premium=480, completed_at=? WHERE order_id=?",
+                    "UPDATE panel_orders SET status='Completed', remains=0, joins_total=qty, joins_premium=qty, completed_at=? WHERE order_id=?",
                     (time.time() - 3000, c_oid),
                 )
             eng.run_circuit_breaker_scaling_and_refill()
@@ -269,7 +267,7 @@ class TestBig5Autopilot(unittest.TestCase):
             tracker.record_external_panel_order("spiderpanel", 167, "PACE_1", "https://t.me/+Pace1", "SP167_PACE_1", 2500, 2.70, 6.75)
             bm_warm = eng.get_elastic_booster_mode("whalesmm:2399")
             self.assertEqual(bm_warm["mode"], "WARM_LOW")
-            self.assertEqual(bm_warm["target_qty_range"], (50, 150))
+            self.assertEqual(bm_warm["target_qty_range"], (1500, 3000))
 
             # 5) Last-drop balance drain: $4.20 (>= min_order_cost) allowed so funds never freeze; $0.10 (< min_order_cost) blocked
             eng.panel_balances["whalesmm"] = 4.20
@@ -668,6 +666,19 @@ class TestBig5Autopilot(unittest.TestCase):
             prev_n = len(tg.messages)
             eng.run_circuit_breaker_scaling_and_refill()
             self.assertEqual(len(tg.messages), prev_n)
+
+    def test_compensation_only_fast_slots_random_qty_and_bypasses_hourly_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            eng, _, _ = self._make_engine(td, post_fn=lambda u, p, t: {"order": f"C{time.time_ns()}"})
+            eng.safe_hourly_cap = 0
+            eng.panel_balances = {"spiderpanel": 50.0, "smmttop": 50.0, "sevenpanel": 50.0}
+            eng.last_slot_dispatch_ts = 0.0
+            r = eng.dispatch_big5_drip_tick(is_compensation=True, requested_qty=4)
+            self.assertEqual(r["slot_id"], "smmttop:4443")
+            self.assertTrue(1500 <= r["qty"] <= 3000)
+            eng.last_slot_dispatch_ts = 0.0
+            # SmmTTop busy -> comp must NOT fall back to slow panels
+            self.assertIsNone(eng.dispatch_big5_drip_tick(is_compensation=True, requested_qty=900))
 
 
 if __name__ == "__main__":

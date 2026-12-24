@@ -1186,7 +1186,7 @@ class Big5AutopilotEngine:
     def get_elastic_booster_mode(self, slot_id: str = "whalesmm:2399") -> Dict[str, Any]:
         """
         WhaleSmm #2399 WARM_ELASTIC_BOOSTER holat mashinasi:
-        - CANARY_TEST: dastlabki 500 talik sinov zakazi yakunlanmaguncha
+        - CANARY_TEST: dastlabki sinov zakazi zakazi yakunlanmaguncha
         - PAUSED_STUCK / QUARANTINED: Circuit Breaker to'xtatganda
         - LOW_BAL: WhaleSmm umumiy balansi <$5.00 bo'lganda
         - ELASTIC_BOOST: (a) biron BIG_5 asosiy panel pauza/sekin/<$5, (b) soatlik tezlik rejadan orqada,
@@ -1237,8 +1237,8 @@ class Big5AutopilotEngine:
         if canary_st != "PASSED":
             return {
                 "mode": "CANARY_TEST",
-                "reasons": [f"500 talik sinov ({canary_st}" + (f", Order #{canary_oid}" if canary_oid else "") + ")"],
-                "target_qty_range": (500, 500),
+                "reasons": [f"sinov zakazi ({canary_st}" + (f", Order #{canary_oid}" if canary_oid else "") + ")"],
+                "target_qty_range": (1500, 3000),
                 "share_pct": "CANARY",
                 "daily_ordered": day_ord,
                 "daily_cap": day_cap,
@@ -1279,7 +1279,7 @@ class Big5AutopilotEngine:
             return {
                 "mode": "ELASTIC_BOOST",
                 "reasons": reasons,
-                "target_qty_range": (500, 1500),
+                "target_qty_range": (1500, 3000),
                 "share_pct": "20–25%",
                 "daily_ordered": day_ord,
                 "daily_cap": day_cap,
@@ -1290,7 +1290,7 @@ class Big5AutopilotEngine:
         return {
             "mode": "WARM_LOW",
             "reasons": ["Barcha BIG_5 asosiy panellar sog'lom"],
-            "target_qty_range": (50, 150),
+            "target_qty_range": (1500, 3000),
             "share_pct": "5–10%",
             "daily_ordered": day_ord,
             "daily_cap": day_cap,
@@ -1299,7 +1299,7 @@ class Big5AutopilotEngine:
         }
 
     def dispatch_elastic_booster_canary_if_needed(
-        self, slot_id: str = "whalesmm:2399", qty: int = 500
+        self, slot_id: str = "whalesmm:2399"
     ) -> Optional[Dict[str, Any]]:
         """WhaleSmm #2399 uchun birinchi 500 talik CANARY sinov zakazini 1:1 private linkda yuboradi."""
         if not self.autopilot_enabled:
@@ -1321,7 +1321,7 @@ class Big5AutopilotEngine:
         if bal is not None:
             self.panel_balances[slot.panel_key] = bal
             slot.client.last_balance_usd = bal
-        test_qty = max(slot.min_qty, min(int(qty), 500, slot.max_qty))
+        test_qty = self._pick_random_big5_qty(slot, self.panel_balances.get(slot.panel_key, 0.0))
         est_cost = round((test_qty / 1000.0) * slot.rate_per_1k, 4)
         ok_w, w_err = self._wallet_allows_order(slot, est_cost=est_cost)
         if not ok_w:
@@ -1365,6 +1365,20 @@ class Big5AutopilotEngine:
     BIG5_RANDOM_STEP = 50
     STUCK_REORDER_HOURS = 4.0           # 4 soat (240 daq): qotgan zakazda slotni muzlatmasdan yangi random zakazga ruxsat + support xabari
 
+    # Auto-Qoplash (drop / 72h pre-renewal) FAQAT tez va 100% Premium ID larga, qat'iy shu tartibda
+    COMP_SLOT_PRIORITY = ("smmpanelone:1642", "smmmain:1091", "smmttop:4443")
+
+    def _pick_compensation_slot(self) -> Optional[Tuple[Big5ServiceSlot, int]]:
+        healthy = set(self.get_failover_status()["healthy_slots"])
+        for sid in self.COMP_SLOT_PRIORITY:
+            slot = self.slots.get(sid)
+            if not slot or sid not in healthy or self._has_active_order(slot.panel_key, slot.service_id):
+                continue
+            qty = self._pick_random_big5_qty(slot, self.panel_balances.get(slot.panel_key, 0.0))
+            if qty >= slot.min_qty:
+                return slot, qty
+        return None
+
     def _pick_random_big5_qty(
         self,
         slot: Big5ServiceSlot,
@@ -1383,7 +1397,10 @@ class Big5AutopilotEngine:
             target = max_by_bal if max_by_bal <= self.BIG5_RANDOM_MAX_QTY else max_by_bal - slot.min_qty
         qty = min(target, max_by_bal, slot.max_qty)
         if daily_cap_remaining is not None:
-            qty = min(qty, max(0, int(daily_cap_remaining)))
+            # Kunlik slot limiti qoldig'i 1,500 dan kam bo'lsa mayda zakaz yubormaymiz (istisno faqat balans qoldig'i)
+            if int(daily_cap_remaining) < min(self.BIG5_RANDOM_MIN_QTY, qty):
+                return 0
+            qty = min(qty, int(daily_cap_remaining))
         if qty < slot.min_qty:
             return 0
         return int(qty)
@@ -1633,7 +1650,7 @@ class Big5AutopilotEngine:
         STRICT_BALANCED_5_PANEL + WARM_ELASTIC_BOOSTER:
         - Asosiy 5 ta panel: blended_price tormozi YO'Q, last_order_ts ASC bo'yicha teng navbat bilan uradi.
         - WhaleSmm #2399 (WARM_ELASTIC_BOOSTER):
-          * CANARY_TEST tugamaguncha asosiy navbatdan zakaz olmaydi (dastlabki 500 talik sinov alohida ketadi).
+          * CANARY_TEST tugamaguncha asosiy navbatdan zakaz olmaydi (dastlabki sinov zakazi alohida ketadi).
           * WARM_LOW: 50-150 porsiya (~5-10% ulush).
           * ELASTIC_BOOST: 500-1,000 porsiya (kunlik 20K/Day limit va WhaleSmm <$5.00 Wallet Guard ichida).
         """
@@ -1822,11 +1839,8 @@ class Big5AutopilotEngine:
         cur_bal = self.panel_balances.get(slot.panel_key, 0.0)
         if cur_bal < slot.min_order_cost:
             return {"ok": False, "slot_id": slot_id, "error": f"balans yetarli emas (${cur_bal:.2f} < ${slot.min_order_cost:.2f})"}
-        default_q = 1000 if slot.is_high_base else max(500, slot.min_qty)
-        target_q = int(requested_qty) if requested_qty is not None else default_q
-        max_by_bal = int((cur_bal / max(0.01, slot.rate_per_1k)) * 1000 * 0.96)
-        qty = max(slot.min_qty, min(target_q, max_by_bal, 2000, slot.max_qty))
-        if qty < slot.min_qty or qty > max_by_bal:
+        qty = self._pick_random_big5_qty(slot, cur_bal)
+        if qty < slot.min_qty:
             return {"ok": False, "slot_id": slot_id, "error": "balans min porsiyaga yetmadi"}
         fo = self.get_failover_status()
         res = self._execute_slot_order(slot, qty, mult=fo["effective_multiplier"], is_compensation=False)
@@ -1857,7 +1871,7 @@ class Big5AutopilotEngine:
         eff_hr_cap = int(self.safe_hourly_cap * self.pacing_throttle_mult)
         eff_day_cap = int(self.safe_daily_cap * self.pacing_throttle_mult)
 
-        if hr_qty >= eff_hr_cap:
+        if not is_compensation and hr_qty >= eff_hr_cap:
             print(f"[big5_drip_skip] hr_qty={hr_qty} >= eff_hr_cap={eff_hr_cap}", flush=True)
             return None
         if not is_compensation and (day_qty >= eff_day_cap or day_usd >= self.daily_budget_usd):
@@ -1867,10 +1881,21 @@ class Big5AutopilotEngine:
             )
             return None
 
-        pick = self.select_next_big5_slot()
-        if not pick:
-            return None
-        slot, qty, mult = pick
+        if is_compensation:
+            comp_key = f"comp_spent_{datetime.now(TASHKENT_TZ).strftime('%Y-%m-%d')}"
+            comp_spent = float(self._get_meta(comp_key, "0.0") or 0.0)
+            if comp_spent >= self.max_daily_comp_usd:
+                print(f"[big5_comp_skip] comp_usd=${comp_spent:.2f}/${self.max_daily_comp_usd:.2f}", flush=True)
+                return None
+            comp_pick = self._pick_compensation_slot()
+            if not comp_pick:
+                return None
+            (slot, qty), mult = comp_pick, 1.0
+        else:
+            pick = self.select_next_big5_slot()
+            if not pick:
+                return None
+            slot, qty, mult = pick
         # requested_qty (qoplash/pre-renew ehtiyoji) zakazni maydalamaydi: hajm doim random 1,500–3,000 / balans qoldig'i
 
         # Per-service stagger (7Panel #21069: qat'iy 60 daq / 3600s; qolganlari 300s / comp 60s) + global anti-burst qavat (45s)
@@ -1888,7 +1913,10 @@ class Big5AutopilotEngine:
 
         res = self._execute_slot_order(slot, qty, mult=mult, is_compensation=is_compensation)
         # WhaleSmm #2399 booster (#2339 ni kutmasdan, alohida service_id lock'ida parallel ulanadi)
-        if slot.slot_id != "whalesmm:2399":
+        if is_compensation:
+            if res and res.get("ok"):
+                self._set_meta(comp_key, str(round(comp_spent + float(res["charge"]), 4)))
+        elif slot.slot_id != "whalesmm:2399":
             self.dispatch_whalesmm_booster_parallel(is_compensation=is_compensation)
         return res
 
@@ -2048,7 +2076,7 @@ class Big5AutopilotEngine:
                         reason = f"Order #{last_ord['order_id']} harakatga keldi (joins={joins}/{qty}, remains={remains})"
 
             if should_recover:
-                probe_chunk = 1000 if slot.is_high_base else max(500, slot.min_qty)
+                probe_chunk = self.BIG5_RANDOM_MIN_QTY
                 with self._lock, self._connect() as conn:
                     conn.execute(
                         """
@@ -2106,7 +2134,7 @@ class Big5AutopilotEngine:
             st_low = str(r["status"] or "").lower()
             age_h = (now_ts - float(r["created_at"])) / 3600.0
 
-            # 0) Elastic Booster CANARY sinovini baholash (masalan WhaleSmm #2399 500 talik sinov)
+            # 0) Elastic Booster CANARY sinovini baholash (masalan WhaleSmm #2399 sinov zakazi)
             if slot.is_elastic_booster:
                 c_state = self._get_meta(f"booster_canary_state_{sid_key}", "PENDING")
                 c_oid = self._get_meta(f"booster_canary_order_{sid_key}", "")
@@ -2341,20 +2369,8 @@ class Big5AutopilotEngine:
         total_need = deficit_2x + cq_pending
         if total_need <= 0:
             return None
-        pick = self.select_next_big5_slot()
-        if not pick:
-            return None
-        slot, _, _ = pick
-        if total_need < slot.min_qty:
-            return None
-        # Kunlik MAX_DAILY_COMP_USD himoyasi
-        today = datetime.now(TASHKENT_TZ).strftime("%Y-%m-%d")
-        spent_key = f"comp_spent_{today}"
-        spent_today = float(self._get_meta(spent_key, "0.0") or 0.0)
-        if spent_today >= self.max_daily_comp_usd:
-            return None
-        qty = min(total_need, 1000)
-        res = self.dispatch_big5_drip_tick(is_compensation=True, requested_qty=qty)
+        # Navbat kichik bo'lsa ham kutmaydi: tez slotga random 1,500–3,000 ketadi (limit/slot tanlash drip tick ichida)
+        res = self.dispatch_big5_drip_tick(is_compensation=True)
         if res and res.get("ok"):
             filled = int(res["qty"])
             # Avval compensation_queue dagi (eski panellardan chiqqan/27-kun/yulduzi o'chgan) navbatni yopamiz
@@ -2371,7 +2387,6 @@ class Big5AutopilotEngine:
                             left_to_credit -= add
             if left_to_credit > 0 and deficit_2x > 0:
                 self._set_meta("comp_deficit_2x", str(max(0, deficit_2x - left_to_credit)))
-            self._set_meta(spent_key, str(round(spent_today + float(res["charge"]), 4)))
         return res
 
     def handle_admin_command(self, cmd: str, args: List[str]) -> Optional[str]:
