@@ -1586,6 +1586,71 @@ class Big5AutopilotEngine:
                 return res
         return None
 
+    def run_audit_once(self) -> None:
+        """AUDIT_RUN_ID berilsa bir marta: ochiq zakazlar (jonli panel holati), tezlik statistikasi va support ticket urinishlari."""
+        run_id = os.environ.get("AUDIT_RUN_ID", "").strip()
+        if not run_id or self._get_meta("audit_done", "") == run_id:
+            return
+        self._set_meta("audit_done", run_id)
+        now_ts = time.time()
+        with self._lock, self._connect() as conn:
+            rows = [dict(r) for r in conn.execute(
+                "SELECT * FROM panel_orders WHERE created_at >= ? AND order_id NOT LIKE 'DRY_%' ORDER BY id DESC",
+                (now_ts - 4 * 86400,),
+            ).fetchall()]
+            joins_ts: Dict[str, List[float]] = {}
+            for m in conn.execute("SELECT order_id, joined_at FROM order_link_members WHERE joined_at >= ? ORDER BY joined_at", (now_ts - 4 * 86400,)):
+                joins_ts.setdefault(str(m["order_id"]), []).append(float(m["joined_at"]))
+        live: Dict[str, Dict[str, Any]] = {}
+        for slot in self.slots.values():
+            ids = [str(r["order_id"]) for r in rows if r["panel"] == slot.panel_key and int(r["service_id"]) == slot.service_id]
+            for i in range(0, len(ids), 50):
+                try:
+                    for k, v in (slot.client.get_statuses(ids[i:i + 50]) or {}).items():
+                        live[f"{slot.slot_id}#{k}"] = v
+                except Exception as exc:
+                    print(f"[audit_err] {slot.slot_id} {type(exc).__name__}", flush=True)
+        for r in rows:
+            sid = f"{r['panel']}:{r['service_id']}"
+            slot = self.slots.get(sid)
+            if not slot:
+                continue
+            oid, qty, joins = str(r["order_id"]), max(1, int(r["qty"])), int(r["joins_total"])
+            age_h = (now_ts - float(r["created_at"])) / 3600.0
+            lv = live.get(f"{sid}#{oid}") or {}
+            ts = [t - float(r["created_at"]) for t in joins_ts.get(oid, [])]
+            need = int(math.ceil(qty * 0.9))
+            status = str(lv.get("status") or r["status"])
+            rec = {
+                "s": sid, "o": oid, "q": qty, "st": status, "rem": lv.get("remains", r["remains"]), "j": joins,
+                "p": int(r["joins_premium"]), "usd": round(float(r["charge"]), 4), "age_m": int(age_h * 60),
+                "first_m": int(ts[0] / 60) if ts else None,
+                "t90_m": int(ts[need - 1] / 60) if len(ts) >= need else None,
+                "j60": sum(1 for t in ts if t <= 3600),
+            }
+            open_st = status.lower() in ("pending", "processing", "in progress")
+            if open_st and joins < need and (age_h >= 4.0 or (joins == 0 and age_h >= 1.0)):
+                rec["ticket"] = self._try_ticket(slot, oid, qty, lv.get("remains", r["remains"]), joins, age_h)
+            print(f"[audit_row] {json.dumps(rec, ensure_ascii=False)}", flush=True)
+        print(f"[audit_end] {run_id} rows={len(rows)}", flush=True)
+
+    def _try_ticket(self, slot: Big5ServiceSlot, oid: str, qty: int, remains: Any, joins: int, age_h: float) -> str:
+        """Panel API orqali ticket urinishi. Faqat haqiqiy ticket ID qaytsa muvaffaqiyat hisoblanadi."""
+        prev = self._get_meta(f"stuck_support_sent_{oid}", "")
+        if prev.startswith("api:"):
+            return prev[4:]
+        text = (f"Order #{oid} (service {slot.service_id}, qty {qty}, remains {remains}, real joined {joins}) is stuck for "
+                f"{age_h:.1f}h. Please speed up, or cancel and refund the remains.")
+        last = ""
+        for act in ("ticket", "add_ticket"):
+            resp = slot.client._raw_post({"action": act, "subject": f"Order #{oid} stuck", "message": text, "order": oid})
+            tid = (resp.get("ticket") or resp.get("ticket_id")) if isinstance(resp, dict) else None
+            if tid and not resp.get("error"):
+                self._set_meta(f"stuck_support_sent_{oid}", f"api:{tid}")
+                return str(tid)
+            last = str(resp.get("error", "no ticket id") if isinstance(resp, dict) else "bad response")[:60]
+        return f"NO_API: {last}"
+
     def send_order_watch_updates(self) -> List[str]:
         """Kuzatuvdagi zakaz linki bo'yicha kirganlar soni o'zgarsa Telegram'ga yangi hisobot yuboradi."""
         sent: List[str] = []
@@ -2103,6 +2168,7 @@ class Big5AutopilotEngine:
             ]
             slot_states = {x["slot_id"]: x["status"] for x in conn.execute("SELECT slot_id, status FROM big5_service_state").fetchall() if x["slot_id"] in self.slots}
         self.send_order_watch_updates()
+        self.run_audit_once()
         print(f"[big5_quality] {json.dumps({'slots': slot_states, 'orders': quality}, ensure_ascii=False)}", flush=True)
         return hb
 
