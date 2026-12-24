@@ -1489,9 +1489,10 @@ class Big5AutopilotEngine:
                   AND order_id NOT LIKE 'DRY_%'
                   AND created_at > ?
                   AND NOT (joins_total >= qty AND qty > 0 AND created_at <= ?)
+                  AND NOT (LOWER(status) = 'in progress' AND remains = 0 AND created_at <= ?)
                 LIMIT 1
                 """,
-                (panel_key, int(service_id), stale_cutoff, fulfilled_cutoff),
+                (panel_key, int(service_id), stale_cutoff, fulfilled_cutoff, fulfilled_cutoff),
             ).fetchone()
             return r is not None
 

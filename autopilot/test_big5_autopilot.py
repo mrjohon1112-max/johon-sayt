@@ -641,6 +641,15 @@ class TestBig5Autopilot(unittest.TestCase):
                     "UPDATE panel_orders SET status='In progress', remains=1200, joins_total=600, joins_premium=600, created_at=? WHERE order_id='ST_STUCK'",
                     (time.time() - 4.5 * 3600.0,),
                 )
+            # Delivered (In progress, remains=0) order older than 20m must not block either
+            tracker.record_external_panel_order("whalesmm", 2339, "WS_DONE", "https://t.me/+WsDone", "WS2339_DONE", 2000, 3.39, 6.78)
+            with eng._connect() as c:
+                c.execute("UPDATE panel_orders SET status='In progress', remains=0, created_at=? WHERE order_id='WS_DONE'", (time.time() - 1500.0,))
+            self.assertFalse(eng._has_active_order("whalesmm", 2339))
+            with eng._connect() as c:
+                c.execute("UPDATE panel_orders SET created_at=? WHERE order_id='WS_DONE'", (time.time() - 300.0,))
+            self.assertTrue(eng._has_active_order("whalesmm", 2339))
+
             # Stale (>4h) order must NOT block _has_active_order!
             self.assertFalse(eng._has_active_order("spiderpanel", 167))
             self.assertFalse(eng._has_active_order("smmttop", 4443))
