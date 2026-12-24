@@ -120,7 +120,7 @@ class TestBig5Autopilot(unittest.TestCase):
             res = eng.dispatch_2x_compensation_if_ready()
             self.assertIsNotNone(res)
             self.assertTrue(res["ok"] and res["is_compensation"])
-            self.assertTrue(1500 <= res["qty"] <= 3000)
+            self.assertTrue(res["qty"] >= 5000)
             self.assertTrue(res["invite_link"].startswith("https://t.me/+"))
 
     def test_strict_balanced_5_panel_no_price_brake_and_clean_slots(self) -> None:
@@ -143,6 +143,7 @@ class TestBig5Autopilot(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             eng, _, _ = self._make_engine(td, post_fn=fake_post)
             eng.panel_balances = {"spiderpanel": 30.0, "smmttop": 30.0, "sevenpanel": 100.0}
+            eng.safe_hourly_cap = 100_000
             eng.last_slot_dispatch_ts = 0.0
             # Round-robin must pick ALL 3 panels (including $4.50 7Panel!) without any blended price brake
             picked = []
@@ -249,9 +250,10 @@ class TestBig5Autopilot(unittest.TestCase):
             c_res = eng.dispatch_elastic_booster_canary_if_needed("whalesmm:2399")
             self.assertIsNotNone(c_res)
             self.assertTrue(c_res["ok"] and c_res["canary"])
-            self.assertTrue(1500 <= c_res["qty"] <= 3000)
+            self.assertTrue(c_res["qty"] >= 5000)
             self.assertTrue(c_res["invite_link"].startswith("https://t.me/+"))
             c_oid = c_res["order_id"]
+            eng.panel_balances["whalesmm"] = 19.83
             self.assertEqual(eng.get_elastic_booster_mode("whalesmm:2399")["mode"], "CANARY_TEST")
 
             # 3) Simulate canary passing (480/500 joined, 100% Premium) -> unlocks ELASTIC_BOOST when 7Panel is PAUSED_STUCK
@@ -270,7 +272,7 @@ class TestBig5Autopilot(unittest.TestCase):
             tracker.record_external_panel_order("spiderpanel", 167, "PACE_1", "https://t.me/+Pace1", "SP167_PACE_1", 2500, 2.70, 6.75)
             bm_warm = eng.get_elastic_booster_mode("whalesmm:2399")
             self.assertEqual(bm_warm["mode"], "WARM_LOW")
-            self.assertEqual(bm_warm["target_qty_range"], (1500, 3000))
+            self.assertEqual(bm_warm["target_qty_range"], (5000, 10000))
 
             # 5) Last-drop balance drain: $4.20 (>= min_order_cost) allowed so funds never freeze; $0.10 (< min_order_cost) blocked
             eng.panel_balances["whalesmm"] = 4.20
@@ -499,8 +501,7 @@ class TestBig5Autopilot(unittest.TestCase):
             pick = eng.select_next_big5_slot()
             self.assertIsNotNone(pick)
             self.assertEqual(pick[0].slot_id, "smmttop:4443")
-            self.assertGreaterEqual(pick[1], 1500)
-            self.assertLessEqual(pick[1], 3000)
+            self.assertGreaterEqual(pick[1], 5000)
 
             # 2) PAUSED_STUCK auto-recovery when In progress resumes (>=30% delivered)
             eng._set_slot_status("whalesmm:2399", "PAUSED_STUCK", "STUCK 8h")
@@ -561,10 +562,10 @@ class TestBig5Autopilot(unittest.TestCase):
                 c.execute("UPDATE big5_service_state SET last_order_ts = 9999999999 WHERE slot_id != 'sevenpanel:21069'")
                 c.execute("UPDATE big5_service_state SET last_order_ts = 0 WHERE slot_id = 'sevenpanel:21069'")
 
-            # 1) Previous Pending order older than 4h (240m) must NOT block new 20,000 batch!
+            # 1) Closed, delivered order older than 4h (240m) allows a new 20,000 batch
             tracker.record_external_panel_order("sevenpanel", 21069, "7P_OLD", "https://t.me/+Old7p", "7P21069_OLD", 20000, 3.80, 76.0)
             with eng._connect() as c:
-                c.execute("UPDATE panel_orders SET status = 'Pending', created_at = ? WHERE order_id = '7P_OLD'", (time.time() - 14_500.0,))
+                c.execute("UPDATE panel_orders SET status = 'Completed', joins_total = 20000, created_at = ? WHERE order_id = '7P_OLD'", (time.time() - 14_500.0,))
             pick = eng.select_next_big5_slot()
             self.assertIsNotNone(pick)
             self.assertEqual(pick[0].slot_id, "sevenpanel:21069")
@@ -578,7 +579,7 @@ class TestBig5Autopilot(unittest.TestCase):
 
             # 3) 4h+ stuck 7Panel order never pauses the slot, only escalates to support
             with eng._connect() as c:
-                c.execute("UPDATE panel_orders SET created_at = ?, joins_total = 0, remains = 20000 WHERE order_id = '7P_OLD'", (time.time() - 4.2 * 3600.0,))
+                c.execute("UPDATE panel_orders SET status = 'Pending', created_at = ?, joins_total = 0, remains = 20000 WHERE order_id = '7P_OLD'", (time.time() - 4.2 * 3600.0,))
             eng.run_circuit_breaker_scaling_and_refill()
             with eng._connect() as c:
                 st = c.execute("SELECT status FROM big5_service_state WHERE slot_id = 'sevenpanel:21069'").fetchone()["status"]
@@ -587,6 +588,8 @@ class TestBig5Autopilot(unittest.TestCase):
 
             # 4) Low balance: 7Panel orders whatever fits instead of freezing
             eng.panel_balances = {"sevenpanel": 18.44}
+            with eng._connect() as c:
+                c.execute("UPDATE panel_orders SET status = 'Canceled' WHERE order_id = '7P_OLD'")
             pick_low = eng.select_next_big5_slot()
             self.assertEqual(pick_low[0].slot_id, "sevenpanel:21069")
             self.assertEqual(pick_low[1], int(18.44 / pick_low[0].rate_per_1k * 1000 * 0.998))
@@ -618,10 +621,11 @@ class TestBig5Autopilot(unittest.TestCase):
             # 1) Random 1,500 - 3,000 qty on BIG_5+ slots (50-unit steps)
             sp_slot = eng.slots["spiderpanel:167"]
             for _ in range(15):
-                q = eng._pick_random_big5_qty(sp_slot, 30.0)
-                self.assertGreaterEqual(q, 1500)
-                self.assertLessEqual(q, 3000)
-                self.assertEqual(q % 50, 0)
+                q = eng._pick_random_big5_qty(sp_slot, 100.0)
+                self.assertTrue(5000 <= q <= 10000)
+                self.assertEqual(q % 500, 0)
+            # remainder below 5,000 is folded into the same order
+            self.assertEqual(eng._pick_random_big5_qty(sp_slot, 24.0), int(24.0 / sp_slot.rate_per_1k * 1000 * 0.998))
 
             # 2) Low balance drain down to min_qty (never freezes balance!)
             # $2.00 at $2.70/1K -> int(2.0/2.7 * 1000 * 0.99) = 733 (>= min 500)
@@ -646,14 +650,14 @@ class TestBig5Autopilot(unittest.TestCase):
             tracker.record_external_panel_order("whalesmm", 2339, "WS_DONE", "https://t.me/+WsDone", "WS2339_DONE", 2000, 3.39, 6.78)
             with eng._connect() as c:
                 c.execute("UPDATE panel_orders SET status='In progress', remains=0, created_at=? WHERE order_id='WS_DONE'", (time.time() - 1500.0,))
-            self.assertFalse(eng._has_active_order("whalesmm", 2339))
+            self.assertTrue(eng._has_active_order("whalesmm", 2339))  # panelda yopilmaguncha band
             with eng._connect() as c:
                 c.execute("UPDATE panel_orders SET created_at=? WHERE order_id='WS_DONE'", (time.time() - 300.0,))
             self.assertTrue(eng._has_active_order("whalesmm", 2339))
 
             # Stale (>4h) order must NOT block _has_active_order!
-            self.assertFalse(eng._has_active_order("spiderpanel", 167))
-            self.assertFalse(eng._has_active_order("smmttop", 4443))
+            self.assertTrue(eng._has_active_order("spiderpanel", 167))  # concurrency=1
+            self.assertTrue(eng._has_active_order("smmttop", 4443))
 
             eng.run_circuit_breaker_scaling_and_refill()
             with eng._connect() as c:
@@ -678,7 +682,7 @@ class TestBig5Autopilot(unittest.TestCase):
             eng.last_slot_dispatch_ts = 0.0
             r = eng.dispatch_big5_drip_tick(is_compensation=True, requested_qty=4)
             self.assertEqual(r["slot_id"], "smmttop:4443")
-            self.assertTrue(1500 <= r["qty"] <= 3000)
+            self.assertTrue(r["qty"] >= 5000)
             eng.last_slot_dispatch_ts = 0.0
             # SmmTTop busy -> comp must NOT fall back to slow panels
             self.assertIsNone(eng.dispatch_big5_drip_tick(is_compensation=True, requested_qty=900))
@@ -705,13 +709,29 @@ class TestBig5Autopilot(unittest.TestCase):
             self.assertEqual(len(eng.send_order_watch_updates()), 1)
             self.assertEqual(eng.send_order_watch_updates(), [])
 
-    def test_no_lock_slot_does_not_wait_for_active_order(self) -> None:
+    def test_one_open_order_per_panel_and_fixed_panel_link(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            eng, _, tracker = self._make_engine(td)
-            for panel, sid, oid in (("snmspeedpanel", 2060, "A1"), ("smmttop", 4443, "A2")):
-                tracker.record_external_panel_order(panel, sid, oid, "https://t.me/+" + oid, oid, 2000, 5.0, 10.0)
-            self.assertFalse(eng._has_active_order("snmspeedpanel", 2060))
+            eng, _, tracker = self._make_engine(td, post_fn=lambda u, p, t: {"order": f"L{time.time_ns()}"})
+            eng.panel_balances = {"smmttop": 100.0}
+            link = "https://t.me/+AbCdEfGhIjKlMnOp"
+            eng.panel_invite_links = {"smmttop": link}
+            slot = eng.slots["smmttop:4443"]
+            first = eng._execute_slot_order(slot, 6000)
+            self.assertTrue(first["ok"])
+            self.assertFalse(eng._execute_slot_order(slot, 6000)["ok"])
+            with eng._connect() as c:
+                c.execute("UPDATE panel_orders SET status='Completed', joins_total=100, created_at=? WHERE order_id=?", (time.time() - 600, first["order_id"]))
             self.assertTrue(eng._has_active_order("smmttop", 4443))
+            with eng._connect() as c:
+                c.execute("UPDATE panel_orders SET joins_total=4800 WHERE order_id=?", (first["order_id"],))
+            second = eng._execute_slot_order(slot, 6000)
+            self.assertTrue(second["ok"])
+            for uid, url in ((1, link), (2, link[:22] + "…")):
+                tracker.handle_chat_member_update({"chat_member": {
+                    "old_chat_member": {"status": "left"}, "invite_link": {"invite_link": url},
+                    "new_chat_member": {"status": "member", "user": {"id": uid, "is_premium": True}}}})
+            with eng._connect() as c:
+                self.assertEqual(c.execute("SELECT joins_total FROM panel_orders WHERE order_id=?", (second["order_id"],)).fetchone()[0], 2)
 
     def test_first_order_for_new_slot_is_sent_once_despite_hourly_cap(self) -> None:
         with tempfile.TemporaryDirectory() as td:

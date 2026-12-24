@@ -319,6 +319,12 @@ class OrderAttributionTracker:
                 ),
             )
 
+    @staticmethod
+    def _link_prefix(inv_url: str) -> Tuple[int, str]:
+        base = inv_url.rstrip("…").rstrip(".")
+        prefix = base if base != inv_url else inv_url + "#"
+        return len(prefix), prefix
+
     def handle_chat_member_update(self, upd: Dict[str, Any]) -> None:
         """
         Telegram chat_member hodisasi orqali:
@@ -355,8 +361,11 @@ class OrderAttributionTracker:
                     )
                     return
                 row = conn.execute(
-                    "SELECT id, panel, service_id, order_id, link_name, joins_total, joins_premium, joins_non_premium, created_at FROM panel_orders WHERE invite_link = ?",
-                    (inv_url,),
+                    "SELECT id, panel, service_id, order_id, link_name, joins_total, joins_premium, joins_non_premium, created_at FROM panel_orders "
+                    # doimiy panel linki "link#order_id" ko'rinishida saqlanadi -> eng so'nggi zakazga yoziladi;
+                    # boshqa admin yaratgan linkni Telegram "…" bilan qisqartiradi -> boshlanishi bo'yicha moslanadi
+                    "WHERE invite_link = ? OR substr(invite_link, 1, ?) = ? ORDER BY (invite_link = ?) DESC, id DESC LIMIT 1",
+                    (inv_url, *self._link_prefix(inv_url), inv_url),
                 ).fetchone()
                 if not row:
                     return
@@ -550,7 +559,7 @@ class OrderAttributionTracker:
                       OR alert_state IN ('PENDING', 'IN_PROGRESS')
                       OR (alert_state = 'HIGH_DROP' AND alert_sent = 0)
                   )
-                ORDER BY id DESC LIMIT 100
+                ORDER BY (LOWER(status) IN ('pending', 'processing', 'in progress')) DESC, id DESC LIMIT 100
                 """,
                 (now_ts - 30 * 86400,),
             ).fetchall()]

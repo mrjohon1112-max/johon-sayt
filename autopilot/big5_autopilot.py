@@ -342,8 +342,13 @@ class Big5AutopilotEngine:
         self.dry_run = _env_bool("DRY_RUN", False)
         # False: sifat himoyasi slotni pauza/karantin qilmaydi, faqat ogohlantiradi
         self.auto_pause = _env_bool("BIG5_AUTO_PAUSE", False)
-        # Bu slotlar oldingi zakaz tugashini kutmaydi (faol zakaz qulfi yo'q)
-        self.no_lock_slots = {x.strip() for x in os.environ.get("NO_LOCK_SLOTS", "snmspeedpanel:2060").split(",") if x.strip()}
+        # Har bir panel uchun doimiy invite link: PANEL_INVITE_LINKS='{"snmspeedpanel":"https://t.me/+..."}'
+        try:
+            raw_links = json.loads(os.environ.get("PANEL_INVITE_LINKS", "") or "{}")
+            self.panel_invite_links = {str(k).strip().lower(): str(v).strip() for k, v in raw_links.items() if str(v).strip()}
+        except Exception:
+            print("[big5_config] PANEL_INVITE_LINKS JSON xato — e'tiborga olinmadi", flush=True)
+            self.panel_invite_links = {}
         self.watch_order_ids = [x.strip() for x in os.environ.get("WATCH_ORDER_IDS", "9314439").split(",") if x.strip()]
         self.target_members = int(os.environ.get("TARGET_MEMBERS", "900000"))
         self.target_365d = int(os.environ.get("TARGET_365D", "200000"))
@@ -1243,7 +1248,7 @@ class Big5AutopilotEngine:
             return {
                 "mode": "CANARY_TEST",
                 "reasons": [f"sinov zakazi ({canary_st}" + (f", Order #{canary_oid}" if canary_oid else "") + ")"],
-                "target_qty_range": (1500, 3000),
+                "target_qty_range": (5000, 10000),
                 "share_pct": "CANARY",
                 "daily_ordered": day_ord,
                 "daily_cap": day_cap,
@@ -1284,7 +1289,7 @@ class Big5AutopilotEngine:
             return {
                 "mode": "ELASTIC_BOOST",
                 "reasons": reasons,
-                "target_qty_range": (1500, 3000),
+                "target_qty_range": (5000, 10000),
                 "share_pct": "20–25%",
                 "daily_ordered": day_ord,
                 "daily_cap": day_cap,
@@ -1295,7 +1300,7 @@ class Big5AutopilotEngine:
         return {
             "mode": "WARM_LOW",
             "reasons": ["Barcha BIG_5 asosiy panellar sog'lom"],
-            "target_qty_range": (1500, 3000),
+            "target_qty_range": (5000, 10000),
             "share_pct": "5–10%",
             "daily_ordered": day_ord,
             "daily_cap": day_cap,
@@ -1365,9 +1370,9 @@ class Big5AutopilotEngine:
     SEVENPANEL_FIXED_BATCH_QTY = 20_000
     SEVENPANEL_COOLDOWN_SEC = 14_400.0  # Har 4 soatda (240 daqiqa) 1 ta 20,000 lik zakaz (kuniga 6 ta = 120K)
     BALANCE_DRAIN_FACTOR = 0.998        # yaxlitlash uchun 0.2% zaxira
-    BIG5_RANDOM_MIN_QTY = 1500
-    BIG5_RANDOM_MAX_QTY = 3000
-    BIG5_RANDOM_STEP = 50
+    BIG5_RANDOM_MIN_QTY = 5000
+    BIG5_RANDOM_MAX_QTY = 10_000
+    BIG5_RANDOM_STEP = 500
     STUCK_REORDER_HOURS = 4.0           # 4 soat (240 daq): qotgan zakazda slotni muzlatmasdan yangi random zakazga ruxsat + support xabari
 
     # Auto-Qoplash (drop / 72h pre-renewal) FAQAT tez va 100% Premium ID larga, qat'iy shu tartibda
@@ -1398,8 +1403,8 @@ class Big5AutopilotEngine:
         target = random.randrange(self.BIG5_RANDOM_MIN_QTY, self.BIG5_RANDOM_MAX_QTY + self.BIG5_RANDOM_STEP, self.BIG5_RANDOM_STEP)
         max_by_bal = int((max(0.0, float(bal)) / max(0.01, slot.rate_per_1k)) * 1000 * self.BALANCE_DRAIN_FACTOR)
         # Zakazdan keyin min_qty ga ham yetmaydigan qoldiq muzlab qolmasin
-        if 0 < max_by_bal - target < slot.min_qty:
-            target = max_by_bal if max_by_bal <= self.BIG5_RANDOM_MAX_QTY else max_by_bal - slot.min_qty
+        if 0 < max_by_bal - target < self.BIG5_RANDOM_MIN_QTY:
+            target = max_by_bal  # keyingi 5,000 ga yetmaydigan qoldiqni alohida zakaz qilmaymiz
         qty = min(target, max_by_bal, slot.max_qty)
         if daily_cap_remaining is not None:
             # Kunlik slot limiti qoldig'i 1,500 dan kam bo'lsa mayda zakaz yubormaymiz (istisno faqat balans qoldig'i)
@@ -1499,25 +1504,31 @@ class Big5AutopilotEngine:
             ).fetchone()
             return float(r["ts"] or 0.0) if r else 0.0
 
+    PANEL_DONE_RATIO = 0.80
+
     def _has_active_order(self, panel_key: str, service_id: int) -> bool:
-        if f"{panel_key}:{int(service_id)}" in self.no_lock_slots:
-            return False
+        """
+        Panel bo'yicha concurrency=1 (duplicate order blokiga qarshi): panelning istalgan servisida
+        - panelda yopilmagan (Pending/Processing/In progress) zakaz bo'lsa, YOKI
+        - Completed deyilgan, lekin real kirish <80% bo'lsa (4 soatgacha)
+        yangi zakaz yuborilmaydi. Partial/Canceled zakaz panelni band qilmaydi.
+        """
+        sids = sorted({s.service_id for s in self.slots.values() if s.panel_key == panel_key} | {int(service_id)})
+        ph = ",".join("?" for _ in sids)
         now_ts = time.time()
-        fulfilled_cutoff = now_ts - 1200.0  # 20 daq o'tib real joins >= qty bo'lsa panel API lag qilayotgan bo'ladi
-        stale_cutoff = now_ts - (self.STUCK_REORDER_HOURS * 3600.0)  # 4 soatdan oshgan zakaz yangi random zakazni bloklamaydi!
         with self._lock, self._connect() as conn:
             r = conn.execute(
-                """
+                f"""
                 SELECT 1 FROM panel_orders
-                WHERE panel = ? AND service_id = ?
-                  AND LOWER(status) IN ('pending', 'processing', 'in progress')
-                  AND order_id NOT LIKE 'DRY_%'
+                WHERE panel = ? AND service_id IN ({ph}) AND order_id NOT LIKE 'DRY_%'
                   AND created_at > ?
-                  AND NOT (joins_total >= qty AND qty > 0 AND created_at <= ?)
-                  AND NOT (LOWER(status) = 'in progress' AND remains = 0 AND created_at <= ?)
+                  AND (
+                    LOWER(status) IN ('pending', 'processing', 'in progress')
+                    OR (LOWER(status) = 'completed' AND joins_total < qty * ? AND created_at > ?)
+                  )
                 LIMIT 1
                 """,
-                (panel_key, int(service_id), stale_cutoff, fulfilled_cutoff, fulfilled_cutoff),
+                (panel_key, *sids, now_ts - 7 * 86400, self.PANEL_DONE_RATIO, now_ts - self.STUCK_REORDER_HOURS * 3600),
             ).fetchone()
             return r is not None
 
@@ -1852,8 +1863,7 @@ class Big5AutopilotEngine:
         for sid in healthy_ids:
             slot = self.slots[sid]
             is_7p_manual = (slot.slot_id == "sevenpanel:21069")
-            # 7Panel #21069 (manual 1-4h): eski Pending/In progress zakaz yangi soatlik zakazni bloklamaydi; faqat 60 daq cooldown!
-            if not is_7p_manual and self._has_active_order(slot.panel_key, slot.service_id):
+            if self._has_active_order(slot.panel_key, slot.service_id):
                 continue
 
             bal = self.panel_balances.get(slot.panel_key, 0.0)
@@ -1922,6 +1932,19 @@ class Big5AutopilotEngine:
     def _execute_slot_order(
         self, slot: Big5ServiceSlot, qty: int, mult: float = 1.0, is_compensation: bool = False
     ) -> Dict[str, Any]:
+        panel_lock = self._per_service_locks.setdefault(f"panel:{slot.panel_key}", threading.Lock())
+        if not panel_lock.acquire(blocking=False):
+            return {"ok": False, "panel": slot.display_name, "service_id": slot.service_id, "skipped": True, "error": "panel lock band"}
+        try:
+            if not self.dry_run and self._has_active_order(slot.panel_key, slot.service_id):
+                return {"ok": False, "panel": slot.display_name, "service_id": slot.service_id, "skipped": True, "error": "panelda tugamagan zakaz bor"}
+            return self._execute_slot_order_locked(slot, qty, mult=mult, is_compensation=is_compensation)
+        finally:
+            panel_lock.release()
+
+    def _execute_slot_order_locked(
+        self, slot: Big5ServiceSlot, qty: int, mult: float = 1.0, is_compensation: bool = False
+    ) -> Dict[str, Any]:
         if slot.panel_key == "whalesmm" and slot.service_id in self.whalesmm_orch.slots:
             return self.whalesmm_orch.run_slot_sync(
                 slot.service_id,
@@ -1938,11 +1961,15 @@ class Big5AutopilotEngine:
     def _execute_slot_order_unlocked(
         self, slot: Big5ServiceSlot, qty: int, mult: float = 1.0, is_compensation: bool = False
     ) -> Dict[str, Any]:
-        """Bitta BIG_5 sloti uchun 1:1 alohida private linkda zakaz yuboradi va DB ga yozadi."""
+        """Bitta BIG_5 sloti uchun private linkda (panel linki berilgan bo'lsa o'sha) zakaz yuboradi va DB ga yozadi."""
+        fixed_link = self.panel_invite_links.get(slot.panel_key, "")
         if self.dry_run:
             hhmm = datetime.now(TASHKENT_TZ).strftime("%H%M")
             inv_url = f"https://t.me/+DRY_{slot.short_code}{slot.service_id}_{int(time.time())}"
             lname = f"{slot.short_code}{slot.service_id}_{qty}_{hhmm}"[:32]
+        elif fixed_link:
+            inv_url = fixed_link
+            lname = f"{slot.short_code}{slot.service_id}_panel"
         else:
             link_info = self.panel_tracker.link_manager.create_order_link(slot.short_code, slot.service_id, qty)
             if not link_info:
@@ -1973,12 +2000,12 @@ class Big5AutopilotEngine:
         oid = oid_raw
         if self.dry_run:
             lname = f"{slot.short_code}{slot.service_id}_{oid}"[:32]
-        else:
+        elif not fixed_link:
             lname = self.panel_tracker.link_manager.rename_order_link(inv_url, slot.short_code, slot.service_id, oid, qty)
 
         est_chg = round((qty / 1000.0) * slot.rate_per_1k, 4)
         self.panel_tracker.record_external_panel_order(
-            slot.panel_key, slot.service_id, oid, inv_url, lname, qty, slot.rate_per_1k, est_chg
+            slot.panel_key, slot.service_id, oid, f"{inv_url}#{oid}" if fixed_link else inv_url, lname, qty, slot.rate_per_1k, est_chg
         )
         now_ts = time.time()
         self.last_slot_dispatch_ts = now_ts
