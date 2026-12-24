@@ -1997,6 +1997,17 @@ class Big5AutopilotEngine:
             "active_orders": active_rows,
         }
         print(f"[big5_heartbeat] {json.dumps(hb, ensure_ascii=False)}", flush=True)
+        # Faqat o'qish: so'nggi 8 soatdagi zakazlarning real kirish sifati va slot holatlari
+        with self._lock, self._connect() as conn:
+            quality = [
+                f"{x['panel']}:{x['service_id']}#{x['order_id']} {x['status']} j={x['joins_total']} p={x['joins_premium']} np={x['joins_non_premium']} left={x['left_total']}"
+                for x in conn.execute(
+                    "SELECT * FROM panel_orders WHERE created_at >= ? AND order_id NOT LIKE 'DRY_%' AND (joins_total > 0 OR panel = 'snmspeedpanel') ORDER BY id DESC LIMIT 30",
+                    (time.time() - 8 * 3600,),
+                ).fetchall()
+            ]
+            slot_states = {x["slot_id"]: x["status"] for x in conn.execute("SELECT slot_id, status FROM big5_service_state").fetchall() if x["slot_id"] in self.slots}
+        print(f"[big5_quality] {json.dumps({'slots': slot_states, 'orders': quality}, ensure_ascii=False)}", flush=True)
         return hb
 
     # ------------------------------------------------------------------
