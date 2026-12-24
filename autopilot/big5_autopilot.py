@@ -342,12 +342,12 @@ class Big5AutopilotEngine:
         self.dry_run = _env_bool("DRY_RUN", False)
         self.target_members = int(os.environ.get("TARGET_MEMBERS", "900000"))
         self.target_365d = int(os.environ.get("TARGET_365D", "200000"))
-        self.daily_budget_usd = float(os.environ.get("DAILY_BUDGET_USD", "300.0"))
+        self.daily_budget_usd = float(os.environ.get("DAILY_BUDGET_USD", "600.0"))
         self.max_daily_comp_usd = float(os.environ.get("MAX_DAILY_COMP_USD", "120.0"))
         self.target_blended_1k = float(os.environ.get("TARGET_BLENDED_RATE_1K", "3.40"))
         self.failover_mult = float(os.environ.get("FAILOVER_MULTIPLIER", "2.0"))
         self.safe_hourly_cap = int(os.environ.get("SAFE_HOURLY_CAP", "4000"))
-        self.safe_daily_cap = int(os.environ.get("SAFE_DAILY_CAP", "95000"))
+        self.safe_daily_cap = int(os.environ.get("SAFE_DAILY_CAP", "150000"))
         self.grace_minutes = int(os.environ.get("GRACE_MINUTES", "40"))
         self.staggered_slot_mode = _env_bool("STAGGERED_SLOT_MODE", True)
         self.stagger_seconds = float(os.environ.get("BIG5_STAGGER_SECONDS", "300"))
@@ -371,7 +371,7 @@ class Big5AutopilotEngine:
         self.last_balance_alert_ts: Dict[str, float] = {}
         self.pacing_throttle_mult: float = 1.0
         self.last_star_scan_result: Dict[str, Any] = {}
-        self.whalesmm_orch = WhaleSmmOrchestrator(shared_wallet_provider="whalesmm", reserve_usd=4.0)
+        self.whalesmm_orch = WhaleSmmOrchestrator(shared_wallet_provider="whalesmm", reserve_usd=0.0)
 
         # 1-config avtomatik ulanish: barcha BIG_5/extra slotlarni panel_tracker va short_code registriga ulash
         for slot in self.slots.values():
@@ -510,12 +510,12 @@ class Big5AutopilotEngine:
                 conn.execute("INSERT OR REPLACE INTO big5_runtime_meta (k, v) VALUES ('unpause_sevenpanel_21069_v1', '1')")
 
             # Yangi 4h avto-qayta zakaz qoidasi: eski PAUSED_STUCK holatida qolgan BIG_5+ slotlarni (QUARANTINED ga tegmasdan) ACTIVE ga qaytarish
-            unp_stuck = conn.execute("SELECT v FROM big5_runtime_meta WHERE k = 'unpause_all_paused_stuck_v2'").fetchone()
+            unp_stuck = conn.execute("SELECT v FROM big5_runtime_meta WHERE k = 'unpause_all_paused_stuck_v3'").fetchone()
             if not unp_stuck:
                 conn.execute(
-                    "UPDATE big5_service_state SET status = 'ACTIVE', quarantine_reason = '' WHERE status = 'PAUSED_STUCK' AND slot_id != 'sevenpanel:21069'"
+                    "UPDATE big5_service_state SET status = 'ACTIVE', quarantine_reason = '' WHERE status = 'PAUSED_STUCK'"
                 )
-                conn.execute("INSERT OR REPLACE INTO big5_runtime_meta (k, v) VALUES ('unpause_all_paused_stuck_v2', '1')")
+                conn.execute("INSERT OR REPLACE INTO big5_runtime_meta (k, v) VALUES ('unpause_all_paused_stuck_v3', '1')")
 
     def _set_meta(self, k: str, v: str) -> None:
         with self._lock, self._connect() as conn:
@@ -1222,10 +1222,10 @@ class Big5AutopilotEngine:
                 "canary_order_id": canary_oid,
             }
 
-        if bal is not None and bal < self.SHARED_WALLET_MIN_USD:
+        if bal is not None and bal < slot.min_order_cost:
             return {
                 "mode": "LOW_BAL",
-                "reasons": [f"WhaleSmm umumiy balansi ${bal:.2f} < $5.00"],
+                "reasons": [f"WhaleSmm balansi ${bal:.2f} min zakazga (${slot.min_order_cost:.2f}) yetmaydi"],
                 "target_qty_range": (0, 0),
                 "share_pct": "0%",
                 "daily_ordered": day_ord,
@@ -1359,7 +1359,7 @@ class Big5AutopilotEngine:
 
     SEVENPANEL_FIXED_BATCH_QTY = 20_000
     SEVENPANEL_COOLDOWN_SEC = 14_400.0  # Har 4 soatda (240 daqiqa) 1 ta 20,000 lik zakaz (kuniga 6 ta = 120K)
-    SEVENPANEL_STUCK_HOURS = 6.0        # 6 soat (360 daqiqa — qo'lda qo'shish kechikishida bevaqt PAUSED_STUCK bo'lmasligi uchun)
+    BALANCE_DRAIN_FACTOR = 0.998        # yaxlitlash uchun 0.2% zaxira
     BIG5_RANDOM_MIN_QTY = 1500
     BIG5_RANDOM_MAX_QTY = 3000
     BIG5_RANDOM_STEP = 50
@@ -1377,7 +1377,10 @@ class Big5AutopilotEngine:
         qolgan balansga sig'adigan maksimal miqdorni (min_qty dan kam bo'lmagan holda) qaytaradi.
         """
         target = random.randrange(self.BIG5_RANDOM_MIN_QTY, self.BIG5_RANDOM_MAX_QTY + self.BIG5_RANDOM_STEP, self.BIG5_RANDOM_STEP)
-        max_by_bal = int((max(0.0, float(bal)) / max(0.01, slot.rate_per_1k)) * 1000 * 0.99)
+        max_by_bal = int((max(0.0, float(bal)) / max(0.01, slot.rate_per_1k)) * 1000 * self.BALANCE_DRAIN_FACTOR)
+        # Zakazdan keyin min_qty ga ham yetmaydigan qoldiq muzlab qolmasin
+        if 0 < max_by_bal - target < slot.min_qty:
+            target = max_by_bal if max_by_bal <= self.BIG5_RANDOM_MAX_QTY else max_by_bal - slot.min_qty
         qty = min(target, max_by_bal, slot.max_qty)
         if daily_cap_remaining is not None:
             qty = min(qty, max(0, int(daily_cap_remaining)))
@@ -1435,11 +1438,7 @@ class Big5AutopilotEngine:
 
         parsed = urllib.parse.urlparse(slot.client.api_url or "")
         support_url = f"{parsed.scheme}://{parsed.netloc}/tickets" if parsed.scheme and parsed.netloc else ""
-        requeue_note = (
-            "Slot PAUSED_STUCK qilinmadi — yangi random (1,500–3,000) zakazga ruxsat berildi."
-            if slot.slot_id != "sevenpanel:21069"
-            else "7Panel #21069 manual 6h STUCK_TIMEOUT ogohlantirishi."
-        )
+        requeue_note = "Slot PAUSED_STUCK qilinmadi — yangi zakazga ruxsat berildi."
 
         if api_sent:
             msg = (
@@ -1663,7 +1662,10 @@ class Big5AutopilotEngine:
                 db_last_ts = max(last_ts, self._last_slot_order_created_at(slot.panel_key, slot.service_id))
                 if db_last_ts > 0.0 and (now_ts - db_last_ts) < self.SEVENPANEL_COOLDOWN_SEC:
                     continue
-                qty = self.SEVENPANEL_FIXED_BATCH_QTY
+                max_by_bal = int((max(0.0, bal) / max(0.01, slot.rate_per_1k)) * 1000 * self.BALANCE_DRAIN_FACTOR)
+                qty = min(self.SEVENPANEL_FIXED_BATCH_QTY, max_by_bal, slot.max_qty)
+                if qty < slot.min_qty:
+                    continue
                 est_c = round((qty / 1000.0) * slot.rate_per_1k, 4)
                 ok_w, _ = self._wallet_allows_order(slot, est_cost=est_c)
                 if not ok_w:
@@ -1868,8 +1870,7 @@ class Big5AutopilotEngine:
         if not pick:
             return None
         slot, qty, mult = pick
-        if requested_qty is not None and slot.slot_id != "sevenpanel:21069":
-            qty = max(slot.min_qty, min(int(requested_qty), qty))
+        # requested_qty (qoplash/pre-renew ehtiyoji) zakazni maydalamaydi: hajm doim random 1,500–3,000 / balans qoldig'i
 
         # Per-service stagger (7Panel #21069: qat'iy 60 daq / 3600s; qolganlari 300s / comp 60s) + global anti-burst qavat (45s)
         now_ts = time.time()
@@ -2167,20 +2168,13 @@ class Big5AutopilotEngine:
             #    - 7Panel #21069: alohida 6 soat manual STUCK_TIMEOUT + supportga avto-xabar.
             if st_low in ("pending", "processing", "in progress"):
                 delivered_ratio = max(0.0, (qty - remains) / float(qty), joins / float(qty))
-                if sid_key == "sevenpanel:21069":
-                    if (age_h >= self.SEVENPANEL_STUCK_HOURS and joins == 0 and remains >= qty) or (age_h >= 8.0 and delivered_ratio < 0.30):
-                        self._set_slot_status(sid_key, "PAUSED_STUCK", f"STUCK {age_h:.1f}h (joins={joins}, remains={remains})")
-                        sup_msg = self._escalate_stuck_order_to_support(slot, oid, qty, remains, joins, age_h)
-                        if sup_msg:
-                            events.append(sup_msg)
-                else:
-                    if age_h >= self.STUCK_REORDER_HOURS and (remains > 0 or delivered_ratio < 0.90):
-                        if slot.is_elastic_booster and self._get_meta(f"booster_canary_order_{sid_key}", "") == oid and joins == 0:
-                            self._set_meta(f"booster_canary_state_{sid_key}", "FAILED")
-                        # Slotni muzlatib qo'ymaymiz (PAUSED_STUCK yo'q) — yangi random zakazga ruxsat beriladi
-                        sup_msg = self._escalate_stuck_order_to_support(slot, oid, qty, remains, joins, age_h)
-                        if sup_msg:
-                            events.append(sup_msg)
+                if age_h >= self.STUCK_REORDER_HOURS and (remains > 0 or delivered_ratio < 0.90):
+                    if slot.is_elastic_booster and self._get_meta(f"booster_canary_order_{sid_key}", "") == oid and joins == 0:
+                        self._set_meta(f"booster_canary_state_{sid_key}", "FAILED")
+                    # Slotni muzlatib qo'ymaymiz (PAUSED_STUCK yo'q) — yangi zakazga ruxsat beriladi
+                    sup_msg = self._escalate_stuck_order_to_support(slot, oid, qty, remains, joins, age_h)
+                    if sup_msg:
+                        events.append(sup_msg)
                 continue
 
             # 4) Completed + GRACE_MINUTES=40: Circuit Breaker & Adaptive Scaling

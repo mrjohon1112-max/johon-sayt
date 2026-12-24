@@ -575,21 +575,28 @@ class TestBig5Autopilot(unittest.TestCase):
             pick_cd = eng.select_next_big5_slot()
             self.assertTrue(pick_cd is None or pick_cd[0].slot_id != "sevenpanel:21069")
 
-            # 3) STUCK_TIMEOUT at 5.5h (330m) must NOT pause 7Panel #21069 (threshold is 6.0h / 360m)
+            # 3) 4h+ stuck 7Panel order never pauses the slot, only escalates to support
             with eng._connect() as c:
-                c.execute("UPDATE panel_orders SET created_at = ?, joins_total = 0, remains = 20000 WHERE order_id = '7P_OLD'", (time.time() - 5.5 * 3600.0,))
+                c.execute("UPDATE panel_orders SET created_at = ?, joins_total = 0, remains = 20000 WHERE order_id = '7P_OLD'", (time.time() - 4.2 * 3600.0,))
             eng.run_circuit_breaker_scaling_and_refill()
             with eng._connect() as c:
-                st_55 = c.execute("SELECT status FROM big5_service_state WHERE slot_id = 'sevenpanel:21069'").fetchone()["status"]
-            self.assertEqual(st_55, "ACTIVE")
+                st = c.execute("SELECT status FROM big5_service_state WHERE slot_id = 'sevenpanel:21069'").fetchone()["status"]
+            self.assertEqual(st, "ACTIVE")
+            self.assertTrue(any("7P_OLD" in m for m in tg.messages))
 
-            # 4) At 6.1h (366m) with 0 joins -> PAUSED_STUCK triggers
-            with eng._connect() as c:
-                c.execute("UPDATE panel_orders SET created_at = ? WHERE order_id = '7P_OLD'", (time.time() - 6.1 * 3600.0,))
-            eng.run_circuit_breaker_scaling_and_refill()
-            with eng._connect() as c:
-                st_61 = c.execute("SELECT status FROM big5_service_state WHERE slot_id = 'sevenpanel:21069'").fetchone()["status"]
-            self.assertEqual(st_61, "PAUSED_STUCK")
+            # 4) Low balance: 7Panel orders whatever fits instead of freezing
+            eng.panel_balances = {"sevenpanel": 18.44}
+            pick_low = eng.select_next_big5_slot()
+            self.assertEqual(pick_low[0].slot_id, "sevenpanel:21069")
+            self.assertEqual(pick_low[1], int(18.44 / pick_low[0].rate_per_1k * 1000 * 0.998))
+
+            # 5) No unorderable leftover: balance for 1,800 never leaves < min_qty behind
+            sp = eng.slots["spiderpanel:167"]
+            bal = 1800 * sp.rate_per_1k / 1000
+            for _ in range(30):
+                q = eng._pick_random_big5_qty(sp, bal)
+                left = int(1800 * 0.998) - q
+                self.assertTrue(left == 0 or left >= sp.min_qty)
 
     def test_random_1500_3000_balance_drain_4h_reorder_and_support_escalation(self) -> None:
         ticket_calls = []
@@ -620,7 +627,7 @@ class TestBig5Autopilot(unittest.TestCase):
             q_drain = eng._pick_random_big5_qty(sp_slot, 2.00)
             self.assertGreaterEqual(q_drain, 500)
             self.assertLess(q_drain, 1500)
-            self.assertEqual(q_drain, 733)
+            self.assertEqual(q_drain, int(2.00 / sp_slot.rate_per_1k * 1000 * 0.998))
 
             # 3) 4h+ stuck order on BIG_5+ does NOT pause slot, allows fresh re-order, AND sends support escalation
             tracker.record_external_panel_order("spiderpanel", 167, "SP_STUCK", "https://t.me/+SpStuck", "SP167_STUCK", 2000, 2.70, 5.40)
