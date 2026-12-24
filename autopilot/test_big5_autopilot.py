@@ -1,3 +1,5 @@
+from unittest import mock
+import os
 import tempfile
 import time
 import unittest
@@ -710,6 +712,15 @@ class TestBig5Autopilot(unittest.TestCase):
                 tracker.record_external_panel_order(panel, sid, oid, "https://t.me/+" + oid, oid, 2000, 5.0, 10.0)
             self.assertFalse(eng._has_active_order("snmspeedpanel", 2060))
             self.assertTrue(eng._has_active_order("smmttop", 4443))
+
+    def test_first_order_for_new_slot_is_sent_once_despite_hourly_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            eng, _, _ = self._make_engine(td, post_fn=lambda u, p, t: {"balance": "25.67"} if p.get("action") == "balance" else {"order": "F1"})
+            eng.safe_hourly_cap = 0
+            with mock.patch.dict(os.environ, {"FIRST_ORDER_SPEC": "smmttop:4443=1000"}):
+                r = eng.dispatch_big5_drip_tick()
+                self.assertEqual((r["slot_id"], r["qty"]), ("smmttop:4443", 1000))
+                self.assertIsNone(eng.dispatch_big5_drip_tick())
 
 
 if __name__ == "__main__":

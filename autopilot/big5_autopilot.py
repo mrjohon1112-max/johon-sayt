@@ -1553,10 +1553,43 @@ class Big5AutopilotEngine:
         self._notify(msg)
         return msg
 
+    def dispatch_first_order_for_new_slot(self) -> Optional[Dict[str, Any]]:
+        """
+        FIRST_ORDER_SPEC="panel:service_id=qty": yangi slot uchun bir martalik darhol sinov zakazi
+        (soatlik/kunlik limitni kutmaydi). Shu slotda zakaz bo'lsa qayta yuborilmaydi.
+        """
+        for part in os.environ.get("FIRST_ORDER_SPEC", "").split(","):
+            sid, _, raw_qty = part.strip().partition("=")
+            slot = self.slots.get(sid)
+            if not slot or not raw_qty.isdigit() or not slot.client.is_configured:
+                continue
+            if self._get_meta(f"first_order_done_{sid}", ""):
+                continue
+            with self._lock, self._connect() as conn:
+                if conn.execute("SELECT 1 FROM panel_orders WHERE panel = ? AND service_id = ? LIMIT 1", (slot.panel_key, slot.service_id)).fetchone():
+                    continue
+                st = conn.execute("SELECT status FROM big5_service_state WHERE slot_id = ?", (sid,)).fetchone()
+            if st and str(st["status"]) != "ACTIVE":
+                continue
+            bal, _err = slot.client.get_balance()
+            if bal is None:
+                continue
+            self.panel_balances[slot.panel_key] = bal
+            qty = min(int(raw_qty), int(bal / max(0.01, slot.rate_per_1k) * 1000 * self.BALANCE_DRAIN_FACTOR))
+            if qty < slot.min_qty:
+                continue
+            res = self._execute_slot_order(slot, qty)
+            if res and res.get("ok"):
+                oid = str(res["order_id"])
+                self._set_meta(f"first_order_done_{sid}", oid)
+                self._set_meta("watch_extra", ",".join(filter(None, [self._get_meta("watch_extra", ""), oid])))
+                return res
+        return None
+
     def send_order_watch_updates(self) -> List[str]:
         """Kuzatuvdagi zakaz linki bo'yicha kirganlar soni o'zgarsa Telegram'ga yangi hisobot yuboradi."""
         sent: List[str] = []
-        for oid in self.watch_order_ids:
+        for oid in self.watch_order_ids + [x for x in self._get_meta("watch_extra", "").split(",") if x]:
             with self._lock, self._connect() as conn:
                 r = conn.execute("SELECT * FROM panel_orders WHERE order_id = ? LIMIT 1", (oid,)).fetchone()
             if not r:
@@ -1924,6 +1957,10 @@ class Big5AutopilotEngine:
         """
         if not self.autopilot_enabled:
             return None
+        if not is_compensation:
+            first = self.dispatch_first_order_for_new_slot()
+            if first:
+                return first
         hr_qty, _ = self._recent_ordered_qty(1.0, exclude_manual_7p=True)
         day_qty, day_usd = self._recent_ordered_qty(24.0)
         eff_hr_cap = int(self.safe_hourly_cap * self.pacing_throttle_mult)
