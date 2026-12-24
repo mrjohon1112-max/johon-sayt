@@ -703,6 +703,14 @@ class TestBig5Autopilot(unittest.TestCase):
             self.assertEqual(len(eng.send_order_watch_updates()), 1)
             self.assertEqual(eng.send_order_watch_updates(), [])
 
+    def test_no_lock_slot_does_not_wait_for_active_order(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            eng, _, tracker = self._make_engine(td)
+            for panel, sid, oid in (("snmspeedpanel", 2060, "A1"), ("smmttop", 4443, "A2")):
+                tracker.record_external_panel_order(panel, sid, oid, "https://t.me/+" + oid, oid, 2000, 5.0, 10.0)
+            self.assertFalse(eng._has_active_order("snmspeedpanel", 2060))
+            self.assertTrue(eng._has_active_order("smmttop", 4443))
+
 
 if __name__ == "__main__":
     unittest.main()

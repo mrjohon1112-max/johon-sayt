@@ -342,6 +342,8 @@ class Big5AutopilotEngine:
         self.dry_run = _env_bool("DRY_RUN", False)
         # False: sifat himoyasi slotni pauza/karantin qilmaydi, faqat ogohlantiradi
         self.auto_pause = _env_bool("BIG5_AUTO_PAUSE", False)
+        # Bu slotlar oldingi zakaz tugashini kutmaydi (faol zakaz qulfi yo'q)
+        self.no_lock_slots = {x.strip() for x in os.environ.get("NO_LOCK_SLOTS", "snmspeedpanel:2060").split(",") if x.strip()}
         self.watch_order_ids = [x.strip() for x in os.environ.get("WATCH_ORDER_IDS", "9314439").split(",") if x.strip()]
         self.target_members = int(os.environ.get("TARGET_MEMBERS", "900000"))
         self.target_365d = int(os.environ.get("TARGET_365D", "200000"))
@@ -1498,6 +1500,8 @@ class Big5AutopilotEngine:
             return float(r["ts"] or 0.0) if r else 0.0
 
     def _has_active_order(self, panel_key: str, service_id: int) -> bool:
+        if f"{panel_key}:{int(service_id)}" in self.no_lock_slots:
+            return False
         now_ts = time.time()
         fulfilled_cutoff = now_ts - 1200.0  # 20 daq o'tib real joins >= qty bo'lsa panel API lag qilayotgan bo'ladi
         stale_cutoff = now_ts - (self.STUCK_REORDER_HOURS * 3600.0)  # 4 soatdan oshgan zakaz yangi random zakazni bloklamaydi!
