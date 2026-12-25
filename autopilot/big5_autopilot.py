@@ -417,6 +417,7 @@ class Big5AutopilotEngine:
 
         self._init_db()
         self._record_manual_order()
+        self._register_manual_links()
         print(
             f"[mp_env] names={sorted(k for k in os.environ if 'MOTH' in k.upper())} "
             f"key_set={bool(os.environ.get('MOTHERPANNEL_API_KEY', '').strip())}",
@@ -1793,6 +1794,39 @@ class Big5AutopilotEngine:
         with self._lock, self._connect() as conn:
             conn.execute("UPDATE panel_orders SET status='Completed', remains=0, alert_state='MANUAL' WHERE order_id='MANUAL-1'")
 
+    def _manual_links(self) -> List[Dict[str, Any]]:
+        """MANUAL_TRACK_LINKS='[{"id":"UZBEK","link":"https://t.me/+...","name":"Uzbek","service_id":0,"qty":15000}]'"""
+        try:
+            items = json.loads(os.environ.get("MANUAL_TRACK_LINKS", "") or "[]")
+            return [x for x in items if x.get("id") and x.get("link")]
+        except Exception:
+            print("[big5_config] MANUAL_TRACK_LINKS JSON xato", flush=True)
+            return []
+
+    def _register_manual_links(self) -> None:
+        """Qo'lda yaratilgan linklarni faqat kuzatuvga qo'shadi: panel='manual' hech bir slot/byudjet hisobiga kirmaydi."""
+        if self.dry_run or self.panel_tracker is None:
+            return
+        for x in self._manual_links():
+            oid = f"MANUAL-{x['id']}"
+            self.panel_tracker.record_external_panel_order(
+                "manual", int(x.get("service_id") or 0), oid, f"{x['link']}#{oid}", str(x.get("name") or x["id"]), int(x.get("qty") or 0), 0.0, 0.0
+            )
+            with self._lock, self._connect() as conn:
+                conn.execute("UPDATE panel_orders SET status='Completed', remains=0, alert_state='MANUAL' WHERE panel='manual' AND order_id=?", (oid,))
+
+    def _log_manual_links(self) -> None:
+        """Har bir qo'lda qo'shilgan link bo'yicha (kuzatuv boshlangandan beri) kirganlar va umumiy dublikatsiz Premium."""
+        with self._lock, self._connect() as conn:
+            rows = [dict(r) for r in conn.execute(
+                "SELECT order_id, link_name, joins_total, joins_premium, left_total FROM panel_orders WHERE panel='manual' ORDER BY id")]
+            if not rows:
+                return
+            total = None
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='user_joins'").fetchone():
+                total = conn.execute("SELECT COUNT(*) FROM user_joins WHERE is_premium = 1 AND status != 'left'").fetchone()[0]
+        print(f"[manual_links] {json.dumps({'links': rows, 'total_real_premium': total}, ensure_ascii=False)}", flush=True)
+
     def _notify_closed_orders(self) -> List[str]:
         """Zakaz Completed/Partial/Canceled bo'lganda bir marta xabar beradi (birinchi ishga tushishda eskilari jim belgilanadi)."""
         with self._lock, self._connect() as conn:
@@ -2314,6 +2348,7 @@ class Big5AutopilotEngine:
     def log_live_heartbeat(self) -> Dict[str, Any]:
         """Har 5 daqiqada (va boot da) WhaleSmm #2399 canary, Auto-Qoplash navbati va BIG_5 jonli balanslarini logga chiqaradi."""
         self.refresh_big5_balances_if_due(force=True, send_alerts=False)
+        self._log_manual_links()
         c_oid = self._get_meta("booster_canary_order_whalesmm:2399", "")
         canary_info: Dict[str, Any] = {"order_id": c_oid}
         with self._lock, self._connect() as conn:
