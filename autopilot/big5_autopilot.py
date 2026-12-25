@@ -2139,6 +2139,11 @@ class Big5AutopilotEngine:
             f"[big5_order] ✅ {slot.display_name} #{slot.service_id} | Order #{oid} | {qty:,} ta | ${est_chg:.3f} | {lname} | {inv_url}",
             flush=True,
         )
+        if not self.dry_run:
+            self._notify(
+                f"🆕 YANGI ZAKAZ: {slot.display_name} #{slot.service_id} | Order #{oid}\n"
+                f"• {qty:,} ta | ${est_chg:.2f}\n• Link: {inv_url}"
+            )
         return {
             "ok": True,
             "slot_id": slot.slot_id,
