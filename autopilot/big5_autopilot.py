@@ -1753,11 +1753,13 @@ class Big5AutopilotEngine:
                     self.panel_balances[slot.panel_key] = after
                 print(
                     f"[drain] {sid} ok={res.get('ok')} order={res.get('order_id')} qty={res.get('qty')} "
-                    f"rate={slot.rate_per_1k} max={slot.max_qty} bal={bal} after={after} err={res.get('error', '')}",
+                    f"rate={slot.rate_per_1k} min={slot.min_qty} max={slot.max_qty} bal={bal} after={after} err={res.get('error', '')}",
                     flush=True,
                 )
                 if res.get("ok"):
                     done.append(res)
+                elif bal >= slot.min_order_cost:
+                    self._notify(f"⚠️ ZAKAZ KETMADI: {slot.display_name} #{slot.service_id} | balans ${bal:.2f}\n• Xato: {str(res.get('error', ''))[:200]}")
             print(f"[drain_end] {run_id} orders={len(done)} usd={sum(r['charge'] for r in done):.2f}", flush=True)
             return done
         finally:
@@ -2055,7 +2057,8 @@ class Big5AutopilotEngine:
         if not panel_lock.acquire(blocking=False):
             return {"ok": False, "panel": slot.display_name, "service_id": slot.service_id, "skipped": True, "error": "panel lock band"}
         try:
-            if not self.dry_run and self._has_active_order(slot.panel_key, slot.service_id):
+            forced = drain and slot.slot_id in {x.strip() for x in os.environ.get("DRAIN_FORCE", "").split(",")}
+            if not self.dry_run and not forced and self._has_active_order(slot.panel_key, slot.service_id):
                 return {"ok": False, "panel": slot.display_name, "service_id": slot.service_id, "skipped": True, "error": "panelda tugamagan zakaz bor"}
             return self._execute_slot_order_locked(slot, qty, mult=mult, is_compensation=is_compensation)
         finally:

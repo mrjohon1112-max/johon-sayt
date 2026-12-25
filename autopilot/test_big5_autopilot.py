@@ -810,6 +810,17 @@ class TestBig5Autopilot(unittest.TestCase):
             self.assertEqual(len(eng._notify_closed_orders()), 1)
             self.assertEqual(eng._notify_closed_orders(), [])
 
+    def test_drain_force_bypasses_open_order_once(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            eng, _, tracker = self._make_engine(td, post_fn=lambda u, p, t: {"balance": "20"} if p.get("action") == "balance" else ({"order": f"F{time.time_ns()}"} if p.get("action") == "add" else {}))
+            tracker.record_external_panel_order("smmttop", 4443, "OPEN", "https://t.me/+Open", "o", 5000, 2.5, 12.5)
+            env = {"DRAIN_RUN_ID": "f1", "DRAIN_SLOTS": "smmttop:4443"}
+            with mock.patch.dict(os.environ, env):
+                self.assertEqual(eng.run_drain_once(), [])
+            with mock.patch.dict(os.environ, {**env, "DRAIN_RUN_ID": "f2", "DRAIN_FORCE": "smmttop:4443"}):
+                self.assertEqual(len(eng.run_drain_once()), 1)
+                self.assertFalse(eng._execute_slot_order(eng.slots["smmttop:4443"], 1000)["ok"])
+
     def test_each_slot_gets_its_own_persistent_link(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             eng, _, _ = self._make_engine(td)
