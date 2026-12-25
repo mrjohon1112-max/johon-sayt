@@ -2374,6 +2374,14 @@ class Big5AutopilotEngine:
         self.ensure_all_slot_links()
         self.run_audit_once()
         self.run_drain_once()
+        run_id = os.environ.get("FULL_AUDIT_ID", "").strip()
+        if run_id and self._get_meta("full_audit_done", "") != run_id:
+            self._set_meta("full_audit_done", run_id)
+            try:
+                import full_audit
+                full_audit.run(self, TASHKENT_TZ)
+            except Exception as exc:
+                print(f"[fa_err] {type(exc).__name__}: {exc}", flush=True)
         print(f"[big5_quality] {json.dumps({'slots': slot_states, 'orders': quality}, ensure_ascii=False)}", flush=True)
         return hb
 
