@@ -248,6 +248,16 @@ def build_big5_slots(
             float(os.environ.get("MOTHERPANNEL_MAX_RATE_PER_1K", "6.00")), 5.85, 500, 300_000, False, False, False, 0,
         ))
 
+    if os.environ.get("SMMRZ_API_KEY", "").strip():
+        specs.append((
+            "smmrz", "SmmRz", "RZ",
+            os.environ.get("SMMRZ_API_URL", "https://smmrz.com/api/v2"),
+            os.environ.get("SMMRZ_API_KEY", ""),
+            [6674],
+            _env_bool("ENABLE_SMMRZ_6674", True),
+            float(os.environ.get("SMMRZ_MAX_RATE_PER_1K", "4.50")), 4.078, 10, 150_000, False, False, False, 0,
+        ))
+
     slots: Dict[str, Big5ServiceSlot] = {}
     for pkey, dname, scode, url, key, sids, en, mrate, frate, fmin, fmax, imm, hbase, eboost, dcap in specs:
         register_panel_short_code(pkey, scode)
@@ -1430,6 +1440,11 @@ class Big5AutopilotEngine:
         """
         target = random.randrange(self.BIG5_RANDOM_MIN_QTY, self.BIG5_RANDOM_MAX_QTY + self.BIG5_RANDOM_STEP, self.BIG5_RANDOM_STEP)
         max_by_bal = int((max(0.0, float(bal)) / max(0.01, slot.rate_per_1k)) * 1000 * self.BALANCE_DRAIN_FACTOR)
+        if slot.slot_id == "smmrz:6674":  # har zakaz 5,000 dan; oxirgi qoldiq to'liq ketadi
+            qty = min(5000, max_by_bal, slot.max_qty)
+            if daily_cap_remaining is not None:
+                qty = min(qty, int(daily_cap_remaining))
+            return qty if qty >= slot.min_qty else 0
         if self.active_slots:
             # Qat'iy rejim: 5,000–10,000; qoldiq 5,000 dan kam bo'lib qolmasligi uchun ikkiga mos bo'linadi
             hi, lo = self.BIG5_RANDOM_MAX_QTY, self.BIG5_RANDOM_MIN_QTY

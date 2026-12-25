@@ -821,6 +821,15 @@ class TestBig5Autopilot(unittest.TestCase):
                 self.assertEqual(len(eng.run_drain_once()), 1)
                 self.assertFalse(eng._execute_slot_order(eng.slots["smmttop:4443"], 1000)["ok"])
 
+    def test_smmrz_fixed_5000_batches(self) -> None:
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"SMMRZ_API_KEY": "k"}):
+            eng, _, _ = self._make_engine(td)
+            from big5_autopilot import build_big5_slots
+            slot = build_big5_slots()["smmrz:6674"]
+            slot.client.meta.update({"rate": 4.078, "min": 10})
+            self.assertEqual(eng._pick_random_big5_qty(slot, 40.844), 5000)
+            self.assertEqual(eng._pick_random_big5_qty(slot, 0.84), 205)
+
     def test_each_slot_gets_its_own_persistent_link(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             eng, _, _ = self._make_engine(td)
