@@ -1712,6 +1712,7 @@ class Big5AutopilotEngine:
                     continue
                 self.panel_balances[slot.panel_key] = bal
                 res: Dict[str, Any] = {"ok": False, "error": "balans min porsiyadan kam"}
+                self._set_meta(f"slot_link_{sid}", "")  # drain zakazi doim yangi alohida linkda
                 for factor in (1.0, 0.998):
                     qty = min(int(bal / slot.rate_per_1k * 1000 * factor), slot.max_qty)
                     if qty < slot.min_qty:
