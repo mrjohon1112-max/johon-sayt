@@ -57,6 +57,7 @@ ADAPTIVE_STEP_LADDER = [500, 1000, 1500, 2000]
 BANNED_BIG5_SLOTS = {
     ("smmttop", 4424),      # Ketma-ket 5 marta Partial — BUTUNLAY O'CHIRILGAN
     ("spiderpanel", 117),   # Zaxira/o'chiq — faqat #167 faol
+    ("whalesmm", 2399),     # Real kirish ~0% — butunlay o'chirilgan
 }
 
 
@@ -393,6 +394,12 @@ class Big5AutopilotEngine:
                 )
 
         self._init_db()
+        # One-shot drain tugaguncha tanlangan slotlarga oddiy (bo'lakli) zakaz yuborilmaydi
+        self._drain_lock = threading.Lock()
+        run_id = os.environ.get("DRAIN_RUN_ID", "").strip()
+        self._drain_hold = set()
+        if run_id and self._get_meta("drain_done", "") != run_id:
+            self._drain_hold = {x.strip() for x in os.environ.get("DRAIN_SLOTS", "").split(",") if x.strip()}
 
     def _active_panel_keys(self) -> List[str]:
         keys = sorted({s.panel_key for s in self.slots.values()})
@@ -1685,32 +1692,50 @@ class Big5AutopilotEngine:
         return f"NO_API: {last}"
 
     def run_drain_once(self) -> List[Dict[str, Any]]:
-        """DRAIN_RUN_ID + DRAIN_SLOTS: bir marta, faol zakaz qulfi va limitni kutmay, tanlangan slot balansini sarflaydi."""
+        """DRAIN_RUN_ID + DRAIN_SLOTS: bir marta, har slotga butun balans BITTA zakazda (soatlik limitsiz, concurrency=1 saqlanadi)."""
         run_id = os.environ.get("DRAIN_RUN_ID", "").strip()
         done: List[Dict[str, Any]] = []
-        if not run_id or not self.autopilot_enabled or self._get_meta("drain_done", "") == run_id:
+        if not run_id or not self.autopilot_enabled or not self._drain_lock.acquire(blocking=False):
             return done
-        self._set_meta("drain_done", run_id)
-        for sid in [x.strip() for x in os.environ.get("DRAIN_SLOTS", "").split(",") if x.strip()]:
-            slot = self.slots.get(sid)
-            if not slot or not slot.client.is_configured:
-                continue
-            for _ in range(6):
-                bal, _err = slot.client.get_balance()
-                if bal is None:
-                    break
+        try:
+            if self._get_meta("drain_done", "") == run_id:
+                return done
+            self._set_meta("drain_done", run_id)
+            self.sync_all_big5_live()  # jonli narx/min/max
+            for sid in [x.strip() for x in os.environ.get("DRAIN_SLOTS", "").split(",") if x.strip()]:
+                slot = self.slots.get(sid)
+                if not slot or not slot.client.is_configured:
+                    continue
+                bal, err = slot.client.get_balance()
+                if bal is None or slot.rate_per_1k <= 0:
+                    print(f"[drain] {sid} balans/narx noma'lum: {err}", flush=True)
+                    continue
                 self.panel_balances[slot.panel_key] = bal
-                qty = self._pick_random_big5_qty(slot, bal)
-                if qty < slot.min_qty:
-                    break
-                res = self._execute_slot_order(slot, qty)
-                if not res.get("ok"):
-                    print(f"[drain] {sid} to'xtadi: {res.get('error')}", flush=True)
-                    break
-                done.append(res)
-                time.sleep(3)
-        print(f"[drain_end] {run_id} orders={len(done)} usd={sum(r['charge'] for r in done):.2f}", flush=True)
-        return done
+                res: Dict[str, Any] = {"ok": False, "error": "balans min porsiyadan kam"}
+                for factor in (1.0, 0.998):
+                    qty = min(int(bal / slot.rate_per_1k * 1000 * factor), slot.max_qty)
+                    if qty < slot.min_qty:
+                        break
+                    res = self._execute_slot_order(slot, qty, drain=True)
+                    err_l = str(res.get("error", "")).lower()
+                    if res.get("ok") or not ("fund" in err_l or "balance" in err_l):
+                        break
+                    self.panel_balances[slot.panel_key] = bal
+                after, _ = slot.client.get_balance()
+                if after is not None:
+                    self.panel_balances[slot.panel_key] = after
+                print(
+                    f"[drain] {sid} ok={res.get('ok')} order={res.get('order_id')} qty={res.get('qty')} "
+                    f"rate={slot.rate_per_1k} max={slot.max_qty} bal={bal} after={after} err={res.get('error', '')}",
+                    flush=True,
+                )
+                if res.get("ok"):
+                    done.append(res)
+            print(f"[drain_end] {run_id} orders={len(done)} usd={sum(r['charge'] for r in done):.2f}", flush=True)
+            return done
+        finally:
+            self._drain_hold = set()
+            self._drain_lock.release()
 
     def send_order_watch_updates(self) -> List[str]:
         """Kuzatuvdagi zakaz linki bo'yicha kirganlar soni o'zgarsa Telegram'ga yangi hisobot yuboradi."""
@@ -1952,8 +1977,10 @@ class Big5AutopilotEngine:
         return chosen_slot, chosen_qty, fo["effective_multiplier"]
 
     def _execute_slot_order(
-        self, slot: Big5ServiceSlot, qty: int, mult: float = 1.0, is_compensation: bool = False
+        self, slot: Big5ServiceSlot, qty: int, mult: float = 1.0, is_compensation: bool = False, drain: bool = False
     ) -> Dict[str, Any]:
+        if slot.slot_id in self._drain_hold and not drain:
+            return {"ok": False, "panel": slot.display_name, "service_id": slot.service_id, "skipped": True, "error": "drain kutilmoqda"}
         panel_lock = self._per_service_locks.setdefault(f"panel:{slot.panel_key}", threading.Lock())
         if not panel_lock.acquire(blocking=False):
             return {"ok": False, "panel": slot.display_name, "service_id": slot.service_id, "skipped": True, "error": "panel lock band"}
@@ -2007,6 +2034,19 @@ class Big5AutopilotEngine:
 
         res = slot.client.add_order(inv_url, qty, dry_run=self.dry_run)
         oid_raw = str(res.get("order") or "").strip() if isinstance(res, dict) else ""
+        if (
+            not oid_raw
+            and not self.dry_run
+            and "active order with this link" in str(res).lower()
+            and slot.slot_id not in self.panel_invite_links
+        ):
+            # Panel shu linkda ochiq zakaz borligi uchun rad etdi: o'sha panelga yangi link ochib bir marta qayta urinamiz
+            new_url = self.panel_tracker.link_manager.create_named_link(lname)
+            if new_url:
+                inv_url = new_url
+                self._set_meta(f"slot_link_{slot.slot_id}", new_url)
+                res = slot.client.add_order(inv_url, qty, dry_run=False)
+                oid_raw = str(res.get("order") or "").strip() if isinstance(res, dict) else ""
         if not oid_raw or oid_raw == "0":
             err = str(res.get("error", res) if isinstance(res, dict) else res)
             print(f"[big5_order_err] ❌ {slot.display_name} #{slot.service_id} API javob: {err}", flush=True)

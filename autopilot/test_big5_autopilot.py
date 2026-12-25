@@ -128,12 +128,10 @@ class TestBig5Autopilot(unittest.TestCase):
         clean_slots = build_big5_slots()
         self.assertEqual(
             set(clean_slots.keys()),
-            {"spiderpanel:167", "smmttop:4443", "whalesmm:2339", "whalesmm:2399", "smmmain:1091", "sevenpanel:21069"},
+            {"spiderpanel:167", "smmttop:4443", "whalesmm:2339", "smmmain:1091", "sevenpanel:21069"},
         )
         self.assertNotIn("smmttop:4424", clean_slots)
         self.assertNotIn("spiderpanel:117", clean_slots)
-        self.assertTrue(clean_slots["whalesmm:2399"].is_elastic_booster)
-        self.assertEqual(clean_slots["whalesmm:2399"].daily_qty_cap, 20_000)
 
         calls = []
         def fake_post(url, payload, timeout):
@@ -748,6 +746,8 @@ class TestBig5Autopilot(unittest.TestCase):
             def post(u, p, t):
                 if p.get("action") == "balance":
                     return {"balance": str(bal["v"])}
+                if p.get("action") != "add":
+                    return {}
                 bal["v"] = round(bal["v"] - int(p["quantity"]) / 1000.0 * eng.slots["smmttop:4443"].rate_per_1k, 4)
                 return {"order": f"D{time.time_ns()}"}
             eng, _, _ = self._make_engine(td, post_fn=post)
@@ -755,6 +755,21 @@ class TestBig5Autopilot(unittest.TestCase):
                 self.assertTrue(eng.run_drain_once())
                 self.assertLess(bal["v"], eng.slots["smmttop:4443"].min_order_cost)
                 self.assertEqual(eng.run_drain_once(), [])
+
+    def test_link_rotates_when_panel_rejects_active_link(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            seen = []
+            def post(u, p, t):
+                if p.get("action") != "add":
+                    return {}
+                seen.append(p["link"])
+                return {"error": "You have active order with this link."} if len(seen) == 1 else {"order": "R1"}
+            eng, _, _ = self._make_engine(td, post_fn=post)
+            eng.panel_balances = {"smmttop": 50.0}
+            r = eng._execute_slot_order(eng.slots["smmttop:4443"], 5000)
+            self.assertTrue(r["ok"])
+            self.assertNotEqual(seen[0], seen[1])
+            self.assertEqual(eng.get_slot_link(eng.slots["smmttop:4443"]), seen[1])
 
     def test_each_slot_gets_its_own_persistent_link(self) -> None:
         with tempfile.TemporaryDirectory() as td:
