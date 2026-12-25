@@ -407,6 +407,11 @@ class Big5AutopilotEngine:
 
         self._init_db()
         self._record_manual_order()
+        print(
+            f"[mp_env] names={sorted(k for k in os.environ if 'MOTH' in k.upper())} "
+            f"key_set={bool(os.environ.get('MOTHERPANNEL_API_KEY', '').strip())}",
+            flush=True,
+        )
         # One-shot drain tugaguncha tanlangan slotlarga oddiy (bo'lakli) zakaz yuborilmaydi
         self._drain_lock = threading.Lock()
         run_id = os.environ.get("DRAIN_RUN_ID", "").strip()
