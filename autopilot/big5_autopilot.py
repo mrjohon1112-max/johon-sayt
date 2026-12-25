@@ -238,6 +238,16 @@ def build_big5_slots(
         ),
     ]
 
+    if os.environ.get("MOTHERPANNEL_API_KEY", "").strip():
+        specs.append((
+            "motherpannel", "MotherPannel", "MP",
+            os.environ.get("MOTHERPANNEL_API_URL", "https://motherpannel.com/api/v2"),
+            os.environ.get("MOTHERPANNEL_API_KEY", ""),
+            [8500],
+            _env_bool("ENABLE_MOTHERPANNEL_8500", True),
+            float(os.environ.get("MOTHERPANNEL_MAX_RATE_PER_1K", "6.00")), 5.85, 500, 300_000, False, False, False, 0,
+        ))
+
     slots: Dict[str, Big5ServiceSlot] = {}
     for pkey, dname, scode, url, key, sids, en, mrate, frate, fmin, fmax, imm, hbase, eboost, dcap in specs:
         register_panel_short_code(pkey, scode)
@@ -396,6 +406,7 @@ class Big5AutopilotEngine:
                 )
 
         self._init_db()
+        self._record_manual_order()
         # One-shot drain tugaguncha tanlangan slotlarga oddiy (bo'lakli) zakaz yuborilmaydi
         self._drain_lock = threading.Lock()
         run_id = os.environ.get("DRAIN_RUN_ID", "").strip()
@@ -1748,8 +1759,49 @@ class Big5AutopilotEngine:
             self._drain_hold = set()
             self._drain_lock.release()
 
+    def _record_manual_order(self) -> None:
+        """Qo'lda berilgan motherpannel zakazini hisob daftariga bir marta yozadi (kirishlar Telegramdan sanaladi)."""
+        qty = int(os.environ.get("MOTHERPANNEL_MANUAL_QTY", "0") or 0)
+        link = self.panel_invite_links.get("motherpannel:8500", "")
+        if qty <= 0 or not link or self.dry_run or self.panel_tracker is None:
+            return
+        self.panel_tracker.record_external_panel_order(
+            "motherpannel", 8500, "MANUAL-1", f"{link}#MANUAL-1", "MotherPannel_manual", qty, 0.0, 0.0
+        )
+        with self._lock, self._connect() as conn:
+            conn.execute("UPDATE panel_orders SET status='Completed', remains=0, alert_state='MANUAL' WHERE order_id='MANUAL-1'")
+
+    def _notify_closed_orders(self) -> List[str]:
+        """Zakaz Completed/Partial/Canceled bo'lganda bir marta xabar beradi (birinchi ishga tushishda eskilari jim belgilanadi)."""
+        with self._lock, self._connect() as conn:
+            rows = [dict(r) for r in conn.execute(
+                """
+                SELECT * FROM panel_orders WHERE created_at >= ? AND order_id NOT LIKE 'DRY_%' AND order_id NOT LIKE 'MANUAL%'
+                  AND LOWER(status) IN ('completed', 'partial', 'canceled', 'cancelled', 'refunded')
+                """,
+                (time.time() - 7 * 86400,),
+            ).fetchall()]
+        first_run = not self._get_meta("closed_notify_init", "")
+        lines: List[str] = []
+        for r in rows:
+            key = f"closed_notified_{r['panel']}_{r['order_id']}"
+            if self._get_meta(key, ""):
+                continue
+            self._set_meta(key, "1")
+            if not first_run:
+                lines.append(
+                    f"• {r['panel']} #{r['service_id']} | Order #{r['order_id']}: {r['status']} | "
+                    f"{int(r['qty']):,} ta, remains={int(r['remains']):,}, real kirgan={int(r['joins_total']):,}"
+                )
+        self._set_meta("closed_notify_init", "1")
+        if lines:
+            self._notify("🔔 ZAKAZ YOPILDI:\n" + "\n".join(lines))
+            print(f"[order_closed] {' || '.join(lines)}", flush=True)
+        return lines
+
     def send_order_watch_updates(self) -> List[str]:
         """Kuzatuvdagi zakaz linki bo'yicha kirganlar soni o'zgarsa Telegram'ga yangi hisobot yuboradi."""
+        self._notify_closed_orders()
         sent: List[str] = []
         for oid in self.watch_order_ids + [x for x in self._get_meta("watch_extra", "").split(",") if x]:
             with self._lock, self._connect() as conn:

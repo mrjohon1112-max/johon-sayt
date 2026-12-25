@@ -794,6 +794,22 @@ class TestBig5Autopilot(unittest.TestCase):
             slot = eng.slots["sevenpanel:21069"]
             self.assertAlmostEqual(eng._pick_random_big5_qty(slot, 12.0 * slot.rate_per_1k / 0.998 + 0.01) + 5000, 12000, delta=5)
 
+    def test_motherpannel_slot_manual_record_and_close_notice(self) -> None:
+        from big5_autopilot import build_big5_slots
+        link = "https://t.me/+MotherLink"
+        env = {"MOTHERPANNEL_API_KEY": "k", "MOTHERPANNEL_MANUAL_QTY": "2000",
+               "PANEL_INVITE_LINKS": '{"motherpannel:8500": "%s"}' % link}
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, env):
+            self.assertIn("motherpannel:8500", build_big5_slots())
+            eng, tg, tracker = self._make_engine(td)
+            self.assertFalse(eng._has_active_order("motherpannel", 8500))
+            eng._notify_closed_orders()
+            tracker.record_external_panel_order("smmttop", 4443, "N1", "https://t.me/+N1", "n", 1000, 2.5, 2.5)
+            with eng._connect() as c:
+                c.execute("UPDATE panel_orders SET status='Partial' WHERE order_id='N1'")
+            self.assertEqual(len(eng._notify_closed_orders()), 1)
+            self.assertEqual(eng._notify_closed_orders(), [])
+
     def test_each_slot_gets_its_own_persistent_link(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             eng, _, _ = self._make_engine(td)
