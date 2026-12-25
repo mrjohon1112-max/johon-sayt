@@ -1528,8 +1528,8 @@ class Big5AutopilotEngine:
         yoki remains=0, yoki real kirish >=90%. Aks holda panelga yangi zakaz yuborilmaydi.
         """
         sids = sorted({s.service_id for s in self.slots.values() if s.panel_key == panel_key} | {int(service_id)})
-        # Qat'iy rejim: panel zakazni to'liq yopmaguncha (remains/joins hisobga olinmaydi) band
-        done_rule = "" if self.active_slots else "AND remains > 0 AND joins_total < qty * ?"
+        # Qat'iy rejim: panel zakazni yopmaguncha yoki remains=0 bo'lmaguncha band (joins hisobga olinmaydi)
+        done_rule = "AND remains > 0" if self.active_slots else "AND remains > 0 AND joins_total < qty * ?"
         extra = () if self.active_slots else (self.PANEL_DONE_RATIO,)
         ph = ",".join("?" for _ in sids)
         with self._lock, self._connect() as conn:

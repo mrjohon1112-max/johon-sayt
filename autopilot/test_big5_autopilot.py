@@ -781,8 +781,13 @@ class TestBig5Autopilot(unittest.TestCase):
             r = eng.dispatch_big5_drip_tick()
             self.assertEqual((r["slot_id"], r["qty"]), ("sevenpanel:21069", 10000))
             with eng._connect() as c:
-                c.execute("UPDATE panel_orders SET status='In progress', remains=0, joins_total=qty")
+                c.execute("UPDATE panel_orders SET status='In progress', remains=100, joins_total=qty")
             self.assertTrue(eng._has_active_order("sevenpanel", 21069))
+            with eng._connect() as c:
+                c.execute("UPDATE panel_orders SET remains=0")
+            self.assertFalse(eng._has_active_order("sevenpanel", 21069))
+            with eng._connect() as c:
+                c.execute("UPDATE panel_orders SET remains=100")
             with eng._connect() as c:
                 c.execute("UPDATE panel_orders SET status='Partial'")
             self.assertFalse(eng._has_active_order("sevenpanel", 21069))
