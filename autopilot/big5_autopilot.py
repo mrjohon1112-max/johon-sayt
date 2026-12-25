@@ -351,6 +351,8 @@ class Big5AutopilotEngine:
         except Exception:
             print("[big5_config] PANEL_INVITE_LINKS JSON xato — e'tiborga olinmadi", flush=True)
             self.panel_invite_links = {}
+        # Qat'iy rejim: ACTIVE_SLOTS berilsa faqat shu slotlarga yangi zakaz boradi, qolganlari pauza
+        self.active_slots = {x.strip() for x in os.environ.get("ACTIVE_SLOTS", "").split(",") if x.strip()}
         self.watch_order_ids = [x.strip() for x in os.environ.get("WATCH_ORDER_IDS", "9314439").split(",") if x.strip()]
         self.target_members = int(os.environ.get("TARGET_MEMBERS", "900000"))
         self.target_365d = int(os.environ.get("TARGET_365D", "200000"))
@@ -1164,6 +1166,8 @@ class Big5AutopilotEngine:
         with self._lock, self._connect() as conn:
             st_map = {r["slot_id"]: dict(r) for r in conn.execute("SELECT * FROM big5_service_state").fetchall()}
         for sid, slot in self.slots.items():
+            if self.active_slots and sid not in self.active_slots:
+                continue
             if not slot.is_elastic_booster:
                 primary_total += 1
             db_st = st_map.get(sid, {})
@@ -1410,8 +1414,12 @@ class Big5AutopilotEngine:
         """
         target = random.randrange(self.BIG5_RANDOM_MIN_QTY, self.BIG5_RANDOM_MAX_QTY + self.BIG5_RANDOM_STEP, self.BIG5_RANDOM_STEP)
         max_by_bal = int((max(0.0, float(bal)) / max(0.01, slot.rate_per_1k)) * 1000 * self.BALANCE_DRAIN_FACTOR)
+        if self.active_slots:
+            # Qat'iy rejim: 5,000–10,000; qoldiq 5,000 dan kam bo'lib qolmasligi uchun ikkiga mos bo'linadi
+            hi, lo = self.BIG5_RANDOM_MAX_QTY, self.BIG5_RANDOM_MIN_QTY
+            target = max_by_bal if max_by_bal <= hi else (max_by_bal - lo if max_by_bal - hi < lo else hi)
         # Zakazdan keyin min_qty ga ham yetmaydigan qoldiq muzlab qolmasin
-        if 0 < max_by_bal - target < self.BIG5_RANDOM_MIN_QTY:
+        if not self.active_slots and 0 < max_by_bal - target < self.BIG5_RANDOM_MIN_QTY:
             target = max_by_bal  # keyingi 5,000 ga yetmaydigan qoldiqni alohida zakaz qilmaymiz
         qty = min(target, max_by_bal, slot.max_qty)
         if daily_cap_remaining is not None:
@@ -1520,6 +1528,9 @@ class Big5AutopilotEngine:
         yoki remains=0, yoki real kirish >=90%. Aks holda panelga yangi zakaz yuborilmaydi.
         """
         sids = sorted({s.service_id for s in self.slots.values() if s.panel_key == panel_key} | {int(service_id)})
+        # Qat'iy rejim: panel zakazni to'liq yopmaguncha (remains/joins hisobga olinmaydi) band
+        done_rule = "" if self.active_slots else "AND remains > 0 AND joins_total < qty * ?"
+        extra = () if self.active_slots else (self.PANEL_DONE_RATIO,)
         ph = ",".join("?" for _ in sids)
         with self._lock, self._connect() as conn:
             r = conn.execute(
@@ -1528,11 +1539,10 @@ class Big5AutopilotEngine:
                 WHERE panel = ? AND service_id IN ({ph}) AND order_id NOT LIKE 'DRY_%'
                   AND created_at > ?
                   AND LOWER(status) IN ('pending', 'processing', 'in progress')
-                  AND remains > 0
-                  AND joins_total < qty * ?
+                  {done_rule}
                 LIMIT 1
                 """,
-                (panel_key, *sids, time.time() - 7 * 86400, self.PANEL_DONE_RATIO),
+                (panel_key, *sids, time.time() - 7 * 86400, *extra),
             ).fetchone()
             return r is not None
 
@@ -1910,7 +1920,7 @@ class Big5AutopilotEngine:
         now_ts = time.time()
         for sid in healthy_ids:
             slot = self.slots[sid]
-            is_7p_manual = (slot.slot_id == "sevenpanel:21069")
+            is_7p_manual = (slot.slot_id == "sevenpanel:21069") and not self.active_slots
             if self._has_active_order(slot.panel_key, slot.service_id):
                 continue
 
@@ -1980,6 +1990,8 @@ class Big5AutopilotEngine:
     def _execute_slot_order(
         self, slot: Big5ServiceSlot, qty: int, mult: float = 1.0, is_compensation: bool = False, drain: bool = False
     ) -> Dict[str, Any]:
+        if self.active_slots and slot.slot_id not in self.active_slots:
+            return {"ok": False, "panel": slot.display_name, "service_id": slot.service_id, "skipped": True, "error": "slot pauzada"}
         if slot.slot_id in self._drain_hold and not drain:
             return {"ok": False, "panel": slot.display_name, "service_id": slot.service_id, "skipped": True, "error": "drain kutilmoqda"}
         panel_lock = self._per_service_locks.setdefault(f"panel:{slot.panel_key}", threading.Lock())
@@ -2171,7 +2183,7 @@ class Big5AutopilotEngine:
 
         # Per-service stagger (7Panel #21069: qat'iy 60 daq / 3600s; qolganlari 300s / comp 60s) + global anti-burst qavat (45s)
         now_ts = time.time()
-        if slot.slot_id == "sevenpanel:21069":
+        if slot.slot_id == "sevenpanel:21069" and not self.active_slots:
             per_svc_gap = self.SEVENPANEL_COOLDOWN_SEC
         else:
             per_svc_gap = 60.0 if is_compensation else (max(300.0, self.stagger_seconds) if self.staggered_slot_mode else 30.0)

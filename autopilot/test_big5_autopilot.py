@@ -771,6 +771,24 @@ class TestBig5Autopilot(unittest.TestCase):
             self.assertNotEqual(seen[0], seen[1])
             self.assertEqual(eng.get_slot_link(eng.slots["smmttop:4443"]), seen[1])
 
+    def test_strict_mode_only_active_slots_wait_for_close(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(os.environ, {"ACTIVE_SLOTS": "sevenpanel:21069"}):
+                eng, _, tracker = self._make_engine(td, post_fn=lambda u, p, t: {"order": f"S{time.time_ns()}"})
+            eng.panel_balances = {"spiderpanel": 90.0, "smmttop": 90.0, "sevenpanel": 500.0}
+            self.assertEqual(eng.get_failover_status()["healthy_slots"], ["sevenpanel:21069"])
+            self.assertFalse(eng._execute_slot_order(eng.slots["smmttop:4443"], 5000)["ok"])
+            r = eng.dispatch_big5_drip_tick()
+            self.assertEqual((r["slot_id"], r["qty"]), ("sevenpanel:21069", 10000))
+            with eng._connect() as c:
+                c.execute("UPDATE panel_orders SET status='In progress', remains=0, joins_total=qty")
+            self.assertTrue(eng._has_active_order("sevenpanel", 21069))
+            with eng._connect() as c:
+                c.execute("UPDATE panel_orders SET status='Partial'")
+            self.assertFalse(eng._has_active_order("sevenpanel", 21069))
+            slot = eng.slots["sevenpanel:21069"]
+            self.assertAlmostEqual(eng._pick_random_big5_qty(slot, 12.0 * slot.rate_per_1k / 0.998 + 0.01) + 5000, 12000, delta=5)
+
     def test_each_slot_gets_its_own_persistent_link(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             eng, _, _ = self._make_engine(td)
