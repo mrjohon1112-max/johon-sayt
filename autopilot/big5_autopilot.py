@@ -226,7 +226,7 @@ def build_big5_slots(
             os.environ.get("SMMMAIN_API_KEY", ""),
             _parse_int_list(os.environ.get("SMMMAIN_SERVICE_ID", ""), [1091]),
             _env_bool("ENABLE_SMMMAIN_1091", _env_bool("ENABLE_SMMMAIN", True)),
-            std_max, 2.99, 500, 100_000, False, False, False, 0,
+            float(os.environ.get("SMMMAIN_MAX_RATE_PER_1K", "") or std_max), 2.99, 500, 100_000, False, False, False, 0,
         ),
         (
             "sevenpanel", "7Panel", "7P",
