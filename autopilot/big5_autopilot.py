@@ -1575,11 +1575,11 @@ class Big5AutopilotEngine:
         # Qat'iy rejim: panel zakazni yopmaguncha yoki remains=0 bo'lmaguncha band (joins hisobga olinmaydi)
         done_rule = "AND remains > 0" if self.active_slots else "AND remains > 0 AND joins_total < qty * ?"
         extra = () if self.active_slots else (self.PANEL_DONE_RATIO,)
-        # Qo'lda tanlangan SmmMain servisi: faqat Completed/Partial/Canceled bo'lgach keyingisi
-        # SmmRz uchun ham (SMMRZ_INVITE_LINK berilganda) xuddi shu qoida
-        if (panel_key == "smmmain" and os.environ.get("SMMMAIN_SERVICE_ID", "").strip() == str(service_id)) or (
-            panel_key == "smmrz" and os.environ.get("SMMRZ_INVITE_LINK", "").strip()
-        ):
+        # SmmMain (qo'lda tanlangan servis): remains=0 bo'lsa "In progress" holatida ham tugagan hisoblanadi
+        if panel_key == "smmmain" and os.environ.get("SMMMAIN_SERVICE_ID", "").strip() == str(service_id):
+            done_rule, extra = "AND (remains > 0 OR LOWER(status) != 'in progress')", ()
+        # SmmRz (SMMRZ_INVITE_LINK berilganda): faqat Completed/Partial/Canceled bo'lgach keyingisi
+        if panel_key == "smmrz" and os.environ.get("SMMRZ_INVITE_LINK", "").strip():
             done_rule, extra = "", ()
         ph = ",".join("?" for _ in sids)
         with self._lock, self._connect() as conn:
