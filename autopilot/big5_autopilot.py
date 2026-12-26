@@ -380,6 +380,11 @@ class Big5AutopilotEngine:
             self.panel_invite_links[f"smmmain:{sm_sid}"] = sm_link
         if sm_sid and self.active_slots:
             self.active_slots.add(f"smmmain:{sm_sid}")
+        rz_link = os.environ.get("SMMRZ_INVITE_LINK", "").strip()
+        if rz_link:
+            self.panel_invite_links["smmrz:6674"] = rz_link
+            if self.active_slots:
+                self.active_slots.add("smmrz:6674")
         self.watch_order_ids = [x.strip() for x in os.environ.get("WATCH_ORDER_IDS", "9314439").split(",") if x.strip()]
         self.target_members = int(os.environ.get("TARGET_MEMBERS", "900000"))
         self.target_365d = int(os.environ.get("TARGET_365D", "200000"))
@@ -1571,7 +1576,10 @@ class Big5AutopilotEngine:
         done_rule = "AND remains > 0" if self.active_slots else "AND remains > 0 AND joins_total < qty * ?"
         extra = () if self.active_slots else (self.PANEL_DONE_RATIO,)
         # Qo'lda tanlangan SmmMain servisi: faqat Completed/Partial/Canceled bo'lgach keyingisi
-        if panel_key == "smmmain" and os.environ.get("SMMMAIN_SERVICE_ID", "").strip() == str(service_id):
+        # SmmRz uchun ham (SMMRZ_INVITE_LINK berilganda) xuddi shu qoida
+        if (panel_key == "smmmain" and os.environ.get("SMMMAIN_SERVICE_ID", "").strip() == str(service_id)) or (
+            panel_key == "smmrz" and os.environ.get("SMMRZ_INVITE_LINK", "").strip()
+        ):
             done_rule, extra = "", ()
         ph = ",".join("?" for _ in sids)
         with self._lock, self._connect() as conn:
