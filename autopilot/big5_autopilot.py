@@ -2194,6 +2194,9 @@ class Big5AutopilotEngine:
             print(f"[big5_order_err] ❌ {slot.display_name} #{slot.service_id} API javob: {err}", flush=True)
             if "balance" in err.lower() or "fund" in err.lower():
                 self.panel_balances[slot.panel_key] = 0.0
+            # Rad etilgan slot navbat oxiriga o'tadi, aks holda har tick faqat o'zi tanlanib qolganlarni to'sadi
+            with self._lock, self._connect() as conn:
+                conn.execute("UPDATE big5_service_state SET last_order_ts = ? WHERE slot_id = ?", (time.time(), slot.slot_id))
             return {"ok": False, "panel": slot.display_name, "service_id": slot.service_id, "error": err}
 
         oid = oid_raw
