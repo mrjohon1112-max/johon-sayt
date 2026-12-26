@@ -224,7 +224,7 @@ def build_big5_slots(
             "smmmain", "SmmMain", "SM",
             os.environ.get("SMMMAIN_API_URL", "https://smmmain.com/api/v2"),
             os.environ.get("SMMMAIN_API_KEY", ""),
-            [1091],
+            _parse_int_list(os.environ.get("SMMMAIN_SERVICE_ID", ""), [1091]),
             _env_bool("ENABLE_SMMMAIN_1091", _env_bool("ENABLE_SMMMAIN", True)),
             std_max, 2.99, 500, 100_000, False, False, False, 0,
         ),
@@ -373,6 +373,13 @@ class Big5AutopilotEngine:
             self.panel_invite_links = {}
         # Qat'iy rejim: ACTIVE_SLOTS berilsa faqat shu slotlarga yangi zakaz boradi, qolganlari pauza
         self.active_slots = {x.strip() for x in os.environ.get("ACTIVE_SLOTS", "").split(",") if x.strip()}
+        # SMMMAIN_SERVICE_ID + SMMMAIN_INVITE_LINK: SmmMain zakazlari shu servis va qo'lda berilgan linkka boradi
+        sm_sid = os.environ.get("SMMMAIN_SERVICE_ID", "").strip()
+        sm_link = os.environ.get("SMMMAIN_INVITE_LINK", "").strip()
+        if sm_sid and sm_link:
+            self.panel_invite_links[f"smmmain:{sm_sid}"] = sm_link
+        if sm_sid and self.active_slots:
+            self.active_slots.add(f"smmmain:{sm_sid}")
         self.watch_order_ids = [x.strip() for x in os.environ.get("WATCH_ORDER_IDS", "9314439").split(",") if x.strip()]
         self.target_members = int(os.environ.get("TARGET_MEMBERS", "900000"))
         self.target_365d = int(os.environ.get("TARGET_365D", "200000"))
@@ -1563,6 +1570,9 @@ class Big5AutopilotEngine:
         # Qat'iy rejim: panel zakazni yopmaguncha yoki remains=0 bo'lmaguncha band (joins hisobga olinmaydi)
         done_rule = "AND remains > 0" if self.active_slots else "AND remains > 0 AND joins_total < qty * ?"
         extra = () if self.active_slots else (self.PANEL_DONE_RATIO,)
+        # Qo'lda tanlangan SmmMain servisi: faqat Completed/Partial/Canceled bo'lgach keyingisi
+        if panel_key == "smmmain" and os.environ.get("SMMMAIN_SERVICE_ID", "").strip() == str(service_id):
+            done_rule, extra = "", ()
         ph = ",".join("?" for _ in sids)
         with self._lock, self._connect() as conn:
             r = conn.execute(
@@ -1819,12 +1829,14 @@ class Big5AutopilotEngine:
         """Har bir qo'lda qo'shilgan link bo'yicha (kuzatuv boshlangandan beri) kirganlar va umumiy dublikatsiz Premium."""
         with self._lock, self._connect() as conn:
             rows = [dict(r) for r in conn.execute(
-                "SELECT order_id, link_name, joins_total, joins_premium, left_total FROM panel_orders WHERE panel='manual' ORDER BY id")]
+                "SELECT order_id, link_name, invite_link FROM panel_orders WHERE panel='manual' ORDER BY id")]
             if not rows:
                 return
             total = None
             if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='user_joins'").fetchone():
                 total = conn.execute("SELECT COUNT(*) FROM user_joins WHERE is_premium = 1 AND status != 'left'").fetchone()[0]
+        for r in rows:
+            r.update(self.panel_tracker.link_stats(r.pop("invite_link")))
         print(f"[manual_links] {json.dumps({'links': rows, 'total_real_premium': total}, ensure_ascii=False)}", flush=True)
 
     def _notify_closed_orders(self) -> List[str]:

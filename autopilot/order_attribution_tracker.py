@@ -621,6 +621,19 @@ class OrderAttributionTracker:
                     alerts.append(alert_msg)
         return alerts
 
+    def link_stats(self, invite_link: str) -> Dict[str, int]:
+        """Bitta link bo'yicha (shu linkdagi barcha zakazlar ichida) dublikatsiz kirganlar/Premium/chiqqanlar."""
+        base = str(invite_link).split("#", 1)[0]
+        with self._lock, self._connect() as conn:
+            r = conn.execute(
+                "SELECT COUNT(*), COALESCE(SUM(p), 0), COALESCE(SUM(l), 0) FROM ("
+                "SELECT MAX(is_premium_on_join) p, MIN(left_at) > 0 l FROM order_link_members "
+                # boshqa admin linkini Telegram "…" bilan qisqartiradi
+                "WHERE instr(?, rtrim(invite_link, '….')) = 1 AND invite_link != '' GROUP BY user_id)",
+                (base,),
+            ).fetchone()
+        return {"joins_total": int(r[0]), "joins_premium": int(r[1]), "left_total": int(r[2])}
+
     def format_proof_command(self, order_id: str) -> str:
         oid = str(order_id or "").strip().lstrip("#")
         if not oid:
@@ -630,6 +643,15 @@ class OrderAttributionTracker:
         if not row:
             return f"Order #{oid} panel_orders bazasida topilmadi."
         r = dict(row)
+        if str(r["order_id"]).startswith("MANUAL-"):
+            s = self.link_stats(r["invite_link"])
+            pct = 100.0 * s["joins_premium"] / s["joins_total"] if s["joins_total"] else 0.0
+            return "\n".join([
+                f"📊 {r['link_name']} | {str(r['invite_link']).split('#', 1)[0]}",
+                f"• Kuzatuv boshlangandan beri kirgan: {s['joins_total']:,}",
+                f"• ⭐ Real Premium: {s['joins_premium']:,} ({pct:.1f}%)",
+                f"• Chiqib ketgan: {s['left_total']:,}",
+            ])
         joins = int(r["joins_total"])
         prem_pct = (int(r["joins_premium"]) / float(joins) * 100.0) if joins > 0 else 0.0
         reason = "fake complete" if r["alert_state"] == "FAKE_COMPLETE" else ("refill" if r["alert_state"] == "HIGH_DROP" else "less delivery")
