@@ -5,6 +5,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List
 
@@ -146,7 +147,7 @@ class PremiumWatch:
         return sent
 
     # ---------------- getChatMember tekshiruvi ----------------
-    def check_batch(self, size: int = 100, pause: float = 0.1) -> Dict[str, int]:
+    def check_batch(self, size: int = 400, pause: float = 0.06) -> Dict[str, int]:
         now = time.time()
         alive = "u.status != 'left' AND u.is_premium = 1 AND u.star_lost = 0"
         with self._connect() as c:
@@ -159,17 +160,33 @@ class PremiumWatch:
                     if len(ids) < limit and r[0] not in ids:
                         ids.append(r[0])
         stats = {"checked": 0, "left": 0, "star": 0}
-        for uid in ids:
+        flood: List[float] = []
+
+        def fetch(uid: int):
+            if flood:
+                return uid, None
             res = self.tg.get_chat_member(uid)
             wait = (res.get("parameters") or {}).get("retry_after")
             if wait:
-                time.sleep(float(wait) + 1)
-                break
-            cm = res.get("result") or {}
-            st, user = str(cm.get("status") or ""), cm.get("user") or {}
-            gone = st in ("left", "kicked") or (st == "restricted" and cm.get("is_member") is False)
-            ts = time.time()
-            with DB_WRITE_LOCK, self._connect() as c:
+                flood.append(float(wait))
+                return uid, None
+            return uid, res
+
+        # parallel so'rovlar, lekin boshlanishlar orasida pause (~16/s) — Telegram limitidan past
+        with ThreadPoolExecutor(max_workers=12) as pool:
+            jobs = []
+            for uid in ids:
+                jobs.append(pool.submit(fetch, uid))
+                time.sleep(pause)
+            results = [j.result() for j in jobs]
+        ts = time.time()
+        with DB_WRITE_LOCK, self._connect() as c:
+            for uid, res in results:
+                if res is None:
+                    continue
+                cm = res.get("result") or {}
+                st, user = str(cm.get("status") or ""), cm.get("user") or {}
+                gone = st in ("left", "kicked") or (st == "restricted" and cm.get("is_member") is False)
                 if res.get("ok") and gone:
                     c.execute("UPDATE user_joins SET status='left', left_ts=?, last_star_check_ts=? WHERE user_id=? AND status!='left'", (ts, ts, uid))
                     stats["left"] += 1
@@ -178,8 +195,10 @@ class PremiumWatch:
                     stats["star"] += 1
                 else:
                     c.execute("UPDATE user_joins SET last_star_check_ts=? WHERE user_id=?", (ts, uid))
-            stats["checked"] += 1
-            time.sleep(pause)
+                stats["checked"] += 1
+        if flood:
+            print(f"[nazorat] FloodWait {flood[0]:.0f}s", flush=True)
+            time.sleep(flood[0] + 1)
         return stats
 
     # ---------------- hisobot ----------------
