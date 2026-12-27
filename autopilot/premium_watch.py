@@ -250,6 +250,36 @@ class PremiumWatch:
         out.append("\nRejim: faqat kuzatuv, avto-zakaz va qoplash O'CHIQ." if monitor_only() else "")
         return "\n".join(out)[:4000]
 
+    def probe(self, hours: int = 10) -> None:
+        """Bir martalik: oxirgi N soatda har bir panel/servisning soatbay kirishlari va ochiq zakazlari logga."""
+        now = time.time()
+        rows: Dict[str, Dict[str, Any]] = {}
+        def rec(k: str) -> Dict[str, Any]:
+            return rows.setdefault(k, {"k": k, "h": [0] * hours, "p": 0, "last": 0.0, "open": [], "orders": []})
+        with self._connect() as c:
+            for r in c.execute(
+                "SELECT o.panel, o.service_id, m.joined_at, m.is_premium_on_join p FROM order_link_members m "
+                "JOIN panel_orders o ON o.order_id = m.order_id WHERE m.joined_at > ?", (now - hours * 3600,)):
+                x = rec(f"{r['panel']}:{r['service_id']}")
+                x["h"][hours - 1 - min(hours - 1, int((now - r["joined_at"]) // 3600))] += 1
+                x["p"] += r["p"]
+                x["last"] = max(x["last"], r["joined_at"])
+            for r in c.execute("SELECT * FROM panel_orders WHERE panel != 'manual' AND order_id NOT LIKE 'DRY_%' AND (created_at > ? "
+                               "OR (created_at > ? AND LOWER(status) IN ('pending','processing','in progress'))) ORDER BY created_at",
+                               (now - 24 * 3600, now - 7 * 86400)):
+                x = rec(f"{r['panel']}:{r['service_id']}")
+                item = [r["order_id"], r["status"], r["qty"], r["remains"], r["joins_total"], round((now - r["created_at"]) / 3600, 1)]
+                (x["open"] if str(r["status"]).lower() in ("pending", "processing", "in progress") else x["orders"]).append(item)
+            meta = dict(c.execute("SELECT k, v FROM big5_runtime_meta WHERE k IN ('comp_deficit_2x')").fetchall())
+            comp = c.execute("SELECT COALESCE(SUM(qty_needed - qty_filled), 0) FROM compensation_queue WHERE qty_needed > qty_filled").fetchone()[0]
+            drip = [list(r) for r in c.execute("SELECT tier_group, COUNT(*), SUM(qty) FROM drip_queue WHERE executed = 0 GROUP BY 1")]
+        for x in rows.values():
+            x["last"] = round((now - x["last"]) / 60) if x["last"] else None
+            x["orders"] = x["orders"][-6:]
+            x["open"] = x["open"][-6:]
+            print(f"[probe] {json.dumps(x)}", flush=True)
+        print(f"[probe_q] {json.dumps({'comp_queue': comp, 'meta': meta, 'drip': drip})}", flush=True)
+
     # ---------------- ishga tushirish ----------------
     def start(self) -> None:
         def scan() -> None:
@@ -287,5 +317,11 @@ class PremiumWatch:
         chat = self._alert_chat()
         info = self.tg._call("getChat", {"chat_id": chat}) if chat else {}
         print(f"[nazorat] boshlandi | monitor_only={monitor_only()} | alert_chat_type={(info.get('result') or {}).get('type')} ok={info.get('ok')}", flush=True)
-        for fn in (scan, alerts):
+        def probe_once() -> None:
+            try:
+                self.probe()
+            except Exception as exc:
+                print(f"[probe] xato: {exc!r}", flush=True)
+
+        for fn in (scan, alerts, probe_once):
             threading.Thread(target=fn, daemon=True).start()
