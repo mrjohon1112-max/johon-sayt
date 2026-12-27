@@ -11,6 +11,7 @@ from deep_audit import run_and_send_deep_audit
 from farm_scanner import default_farms_json_path, scan_all_16_farms, scan_all_real_premium_under_2usd
 from invite_link_manager import PrivateInviteLinkManager, panel_short_code
 from smmdevil_744_drip import start_smmdevil_744_drip
+from premium_watch import PremiumWatch, install_order_block, monitor_only
 from failover_autopilot import (
     FailoverAutopilot16,
     SmmFailoverClient,
@@ -29,7 +30,7 @@ def default_db_path() -> str:
     return "data/autopilot.db"
 
 
-def start_command_listener(bot: FailoverAutopilot16, cleaner: AntiRaidCleaner, tg: TgBotReporter, dry_run: bool) -> None:
+def start_command_listener(bot: FailoverAutopilot16, cleaner: AntiRaidCleaner, tg: TgBotReporter, watch: PremiumWatch, dry_run: bool) -> None:
     """
     Telegram bot komandalari (/holat, /48h, /rank1, /hujum, /comp, /start_auto, /pause):
     1) Lokal HTTP ko'prik (127.0.0.1:8788/command)
@@ -104,6 +105,7 @@ def start_command_listener(bot: FailoverAutopilot16, cleaner: AntiRaidCleaner, t
         {"command": "fake", "description": "Oxirgi 24h FAKE_COMPLETE / HIGH_DROP ro'yxati"},
         {"command": "test_order", "description": "Alohida private link bilan test zakaz (/test_order smmttop 500)"},
         {"command": "cleanup_old_links", "description": "30+ kunlik eski OK linklarni tekshirish/tozalash (dry-run)"},
+        {"command": "nazorat", "description": "Premium nazorat: 48h/72h, chiqqanlar, linklar, ochilish jadvali"},
         {"command": "rank1", "description": "1-o'ringa chiqdik! 1.15x Monopoliya Qulfini yoqish"},
         {"command": "hujum", "description": "Qalqon radarini qo'lda 1.85x ga ko'tarish"},
         {"command": "comp", "description": "Raqiblar razvedkasi (/comp TOP1 @link azolar osish)"},
@@ -128,6 +130,10 @@ def start_command_listener(bot: FailoverAutopilot16, cleaner: AntiRaidCleaner, t
                 if res.get("ok"):
                     for upd in res.get("result", []):
                         offset = max(offset, int(upd.get("update_id", 0)) + 1)
+                        try:
+                            watch.on_update(upd)
+                        except Exception as we:
+                            print(f"[nazorat] update xato: {we}", flush=True)
                         # 1. Anti-Raid & Auto-Cleaner (0.2s ichida guruhni tozalash)
                         try:
                             cleaner.handle_update(upd, dry_run=dry_run)
@@ -150,7 +156,10 @@ def start_command_listener(bot: FailoverAutopilot16, cleaner: AntiRaidCleaner, t
                         if text.startswith("/") and chat_id:
                             if not tg.chat_id or chat_id == tg.chat_id:
                                 print(f"[cmd_bridge] Komanda qabul qilindi: {text} (chat_id={chat_id})", flush=True)
-                                reply = bot.handle_command(text, dry_run=dry_run)
+                                if text.split()[0].split("@")[0] == "/nazorat":
+                                    reply = watch.report()
+                                else:
+                                    reply = bot.handle_command(text, dry_run=dry_run)
                                 if reply:
                                     tg.send(reply, chat_id=chat_id)
                 else:
@@ -222,6 +231,8 @@ def main() -> None:
     target_link = (os.environ.get("TARGET_LINK") or os.environ.get("TARGET_GROUP_LINK") or "").strip()
     daily_budget = float(os.environ.get("DAILY_BUDGET_USD", "50.0"))
     tg = TgBotReporter()
+    if monitor_only():
+        install_order_block()
 
     bot = FailoverAutopilot16(
         db_path=db_path,
@@ -231,7 +242,11 @@ def main() -> None:
         tg=tg,
     )
     cleaner = AntiRaidCleaner(db_path=db_path, tg=tg, drip_engine=bot.drip_engine, shield=bot.shield)
-    start_command_listener(bot, cleaner, tg, dry_run=(mode != "live"))
+    if monitor_only():
+        bot.big5.autopilot_enabled = False
+    watch = PremiumWatch(db_path, tg)
+    start_command_listener(bot, cleaner, tg, watch, dry_run=(mode != "live"))
+    watch.start()
 
     if mode == "live":
         threading.Thread(

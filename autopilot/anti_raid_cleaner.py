@@ -476,7 +476,7 @@ class AntiRaidCleaner:
                     fname = f"{u.get('first_name', '')} {u.get('last_name', '')}".strip()
                     uname = str(u.get("username", "") or "")
                     self._record_join(uid, uname, fname, now_ts, is_premium=bool(u.get("is_premium")))
-                elif new_st == "left" and old_st in ("member", "restricted"):
+                elif new_st in ("left", "kicked") and old_st in ("member", "restricted"):
                     l_res = self._record_leave(u, now_ts, dry_run=dry_run)
                     if l_res:
                         actions.append(f"RECORD_LEFT({l_res['user_id']}{',PREM' if l_res['is_premium'] else ''})")
