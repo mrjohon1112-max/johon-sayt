@@ -16,6 +16,8 @@ from db_utils import DB_WRITE_LOCK, connect_sqlite
 TZ = timezone(timedelta(hours=5))
 MAIN_LINK = "https://t.me/+yN-ams4BCr84ZDRi"
 H48, H72 = 48 * 3600, 72 * 3600
+# doimiy kuzatuvdagi linklar: alohida blok, barcha a'zolar (oddiy + Premium) va bir martalik to'liq skaner
+TRACKED_LINKS = {"https://t.me/+o8cL2J-aaBJmMDMy": "🎯 o8cL2J LINK"}
 
 
 def monitor_only() -> bool:
@@ -105,6 +107,102 @@ class PremiumWatch:
             c.execute("UPDATE watch_alerts SET queued = 1 WHERE queued = 0 AND ts <= ?", (self.started,))
             # mavjud linklar "yangi" deb xabar qilinmaydi
             c.execute("INSERT OR IGNORE INTO watch_links SELECT link, '', MIN(ts) FROM member_link WHERE link != '' GROUP BY link")
+        self._import_tracked()
+
+    def _import_tracked(self) -> None:
+        """Eski yozuvlardagi (to'liq yoki "…" bilan qisqargan) kirishlarni TRACKED_LINKS ostiga yig'adi."""
+        cut = "rtrim({0}, '….')"
+        with DB_WRITE_LOCK, self._connect() as c:
+            c.execute("CREATE TABLE IF NOT EXISTS link_scans (link TEXT PRIMARY KEY, ts REAL NOT NULL, result TEXT NOT NULL)")
+            has_orders = c.execute("SELECT 1 FROM sqlite_master WHERE name='order_link_members'").fetchone()
+            for link in TRACKED_LINKS:
+                c.execute(f"UPDATE member_link SET link = ? WHERE link != '' AND instr(?, {cut.format('link')}) = 1", (link, link))
+                if has_orders:
+                    c.execute(
+                        "INSERT INTO member_link SELECT user_id, ?, MAX(joined_at) FROM order_link_members "
+                        f"WHERE invite_link != '' AND instr(?, {cut.format('invite_link')}) = 1 GROUP BY user_id "
+                        "ON CONFLICT(user_id) DO UPDATE SET link = excluded.link, ts = excluded.ts WHERE excluded.ts >= member_link.ts",
+                        (link, link))
+                c.execute("INSERT OR IGNORE INTO watch_links VALUES (?, ?, ?)", (link, TRACKED_LINKS[link], time.time()))
+
+    def scan_link(self, link: str, pause: float = 0.2) -> Dict[str, int]:
+        """Shu linkdan kirgani ma'lum BARCHA a'zolarni bir marta getChatMember bilan tekshiradi."""
+        had_premium = "u.is_premium = 1 OR u.star_lost = 1"
+        with self._connect() as c:
+            has_orders = c.execute("SELECT 1 FROM sqlite_master WHERE name='order_link_members'").fetchone()
+            prem_join = ("EXISTS (SELECT 1 FROM order_link_members o WHERE o.user_id = m.user_id AND o.is_premium_on_join = 1)"
+                         if has_orders else "0")
+            rows = [dict(r) for r in c.execute(
+                f"SELECT m.user_id, m.ts, u.user_id known, u.status, COALESCE({had_premium}, 0) OR {prem_join} prem "
+                "FROM member_link m LEFT JOIN user_joins u ON u.user_id = m.user_id WHERE m.link = ?", (link,))]
+        out = {"aniqlangan": len(rows), "guruhda": 0, "chiqqan": 0, "premium_bor": 0, "yulduzi_ochgan": 0, "tekshirib_bolmadi": 0}
+        for r in rows:
+            res = self.tg.get_chat_member(r["user_id"])
+            for _ in range(3):
+                wait = (res.get("parameters") or {}).get("retry_after")
+                if not wait:
+                    break
+                time.sleep(float(wait) + 1)
+                res = self.tg.get_chat_member(r["user_id"])
+            time.sleep(pause)
+            cm = res.get("result") or {}
+            st = str(cm.get("status") or "")
+            if not res.get("ok") or not st:
+                out["tekshirib_bolmadi"] += 1
+                continue
+            now = time.time()
+            with DB_WRITE_LOCK, self._connect() as c:
+                if st in ("left", "kicked") or (st == "restricted" and cm.get("is_member") is False):
+                    out["chiqqan"] += 1
+                    c.execute("UPDATE user_joins SET status='left', left_ts=?, last_star_check_ts=? WHERE user_id=? AND status!='left'",
+                              (now, now, r["user_id"]))
+                    continue
+                out["guruhda"] += 1
+                premium = bool((cm.get("user") or {}).get("is_premium"))
+                if r["known"] is None:
+                    c.execute("INSERT OR IGNORE INTO user_joins (user_id, username, full_name, joined_ts, is_premium, status) "
+                              "VALUES (?, '', '', ?, ?, 'member')", (r["user_id"], r["ts"], int(premium or r["prem"])))
+                elif r["status"] == "left":
+                    c.execute("UPDATE user_joins SET status='member', left_ts=0 WHERE user_id=?", (r["user_id"],))
+                if premium:
+                    out["premium_bor"] += 1
+                elif r["prem"]:
+                    out["yulduzi_ochgan"] += 1
+                    c.execute("UPDATE user_joins SET is_premium=0, star_lost=1, star_lost_ts=? WHERE user_id=? AND star_lost=0",
+                              (now, r["user_id"]))
+        return out
+
+    def scan_tracked(self) -> None:
+        for link in TRACKED_LINKS:
+            with self._connect() as c:
+                if c.execute("SELECT 1 FROM link_scans WHERE link = ?", (link,)).fetchone():
+                    continue
+            out = self.scan_link(link)
+            print(f"[link_scan] {json.dumps({'link': link, **out})}", flush=True)
+            with DB_WRITE_LOCK, self._connect() as c:
+                c.execute("INSERT OR REPLACE INTO link_scans VALUES (?, ?, ?)", (link, time.time(), json.dumps(out)))
+            chat = self._alert_chat()
+            if chat:
+                self.tg._call("sendMessage", {"chat_id": chat, "disable_web_page_preview": True, "text":
+                    f"🔎 SKANER: {link}\nBazada shu link ostida aniqlangan: {out['aniqlangan']:,}\n"
+                    f"Guruhda: {out['guruhda']:,} | Chiqqan: {out['chiqqan']:,}\n"
+                    f"⭐ Premium: {out['premium_bor']:,} | 💫 Yulduzi o'chgan: {out['yulduzi_ochgan']:,}\n"
+                    f"Tekshirib bo'lmadi: {out['tekshirib_bolmadi']:,}\n"
+                    "Linki saqlanmagan eski a'zolarni Telegram bot API orqali bu linkka bog'lab bo'lmaydi."})
+
+    def link_detail(self, link: str) -> Dict[str, int]:
+        now = time.time()
+        live = "u.status != 'left'"
+        with self._connect() as c:
+            r = c.execute(
+                f"""SELECT COUNT(*) joined, SUM({live}) active, SUM(u.status = 'left') gone,
+                    SUM({live} AND u.is_premium = 1 AND u.star_lost = 0) prem, SUM(u.star_lost = 1) star,
+                    SUM({live} AND u.joined_ts <= ?) p72,
+                    SUM({live} AND u.joined_ts > ? AND u.joined_ts <= ?) p48,
+                    SUM({live} AND u.joined_ts > ?) young
+                    FROM member_link m LEFT JOIN user_joins u ON u.user_id = m.user_id WHERE m.link = ?""",
+                (now - H72, now - H72, now - H48, now - H48, link)).fetchone()
+        return {k: r[k] or 0 for k in r.keys()}
 
     # ---------------- link ----------------
     def _known_links(self) -> Dict[str, str]:
@@ -116,6 +214,7 @@ class PremiumWatch:
             for r in c.execute("SELECT link, name FROM watch_links WHERE name != ''"):
                 names.setdefault(str(r["link"]), str(r["name"]))
         names[self.main] = "⭐ ASOSIY LINK"
+        names.update(TRACKED_LINKS)
         return names
 
     def resolve(self, url: str) -> str:
@@ -217,6 +316,11 @@ class PremiumWatch:
         now = time.time()
         alive = "u.status != 'left' AND u.is_premium = 1 AND u.star_lost = 0"
         with self._connect() as c:
+            marks = ",".join("?" * len(TRACKED_LINKS))
+            tracked = [r[0] for r in c.execute(
+                f"SELECT u.user_id FROM member_link m JOIN user_joins u ON u.user_id = m.user_id WHERE m.link IN ({marks}) "
+                "AND u.status != 'left' AND u.last_star_check_ts < ? ORDER BY u.last_star_check_ts LIMIT ?",
+                (*TRACKED_LINKS, now - 600, size // 4))]
             ids: List[int] = [r[0] for r in c.execute(
                 f"SELECT u.user_id FROM member_link m JOIN user_joins u ON u.user_id = m.user_id WHERE m.link = ? AND {alive} "
                 "AND u.last_star_check_ts < ? ORDER BY u.last_star_check_ts LIMIT ?", (self.main, now - 600, size // 2))]
@@ -225,6 +329,7 @@ class PremiumWatch:
                                    "ORDER BY u.last_star_check_ts LIMIT ?", (*args, now - 600, limit)):
                     if len(ids) < limit and r[0] not in ids:
                         ids.append(r[0])
+        ids = tracked + [i for i in ids if i not in set(tracked)]
         stats = {"checked": 0, "left": 0, "star": 0}
         flood: List[float] = []
 
@@ -257,8 +362,11 @@ class PremiumWatch:
                     c.execute("UPDATE user_joins SET status='left', left_ts=?, last_star_check_ts=? WHERE user_id=? AND status!='left'", (ts, ts, uid))
                     stats["left"] += 1
                 elif res.get("ok") and st and not user.get("is_premium"):
-                    c.execute("UPDATE user_joins SET is_premium=0, star_lost=1, star_lost_ts=?, last_star_check_ts=? WHERE user_id=?", (ts, ts, uid))
-                    stats["star"] += 1
+                    c.execute("UPDATE user_joins SET is_premium=0, star_lost=1, star_lost_ts=?, last_star_check_ts=? WHERE user_id=? AND is_premium=1", (ts, ts, uid))
+                    stars = c.execute("SELECT changes()").fetchone()[0]
+                    if not stars:
+                        c.execute("UPDATE user_joins SET last_star_check_ts=? WHERE user_id=?", (ts, uid))
+                    stats["star"] += stars
                 else:
                     c.execute("UPDATE user_joins SET last_star_check_ts=? WHERE user_id=?", (ts, uid))
                 stats["checked"] += 1
@@ -301,6 +409,12 @@ class PremiumWatch:
                f"❌ Chiqqan: {t['gone']:,} | 💫 Yulduzi o'chgan: {t['star']:,}",
                "", "📅 Ochilish jadvali (hozirgi a'zolar, chiqmasa):"]
         out += [f"• {d[8:]}.{d[5:7]}: 48h → +{v[0]:,} | 72h → +{v[1]:,}" for d, v in s["plan"].items()] or ["• kutilayotgani yo'q"]
+        for link, label in TRACKED_LINKS.items():
+            d = self.link_detail(link)
+            out += ["", f"{label}: {link}",
+                    f"• Kirgan: {d['joined']:,} | Faol: {d['active']:,} | ❌Chiqqan: {d['gone']:,}",
+                    f"• ⭐Premium: {d['prem']:,} | 💫Yulduzi o'chgan: {d['star']:,}",
+                    f"• 72h+: {d['p72']:,} | 48–72h: {d['p48']:,} | <48h: {d['young']:,}"]
         out += ["", "🔗 Linklar: ✅48h+ | ⏳<48h | ❌chiqdi | 💫o'chdi"]
         def row(label: str, x: Dict[str, Any]) -> str:
             return f"• {label}: {(x['p72'] or 0) + (x['p48'] or 0):,} | {x['young'] or 0:,} | {x['gone'] or 0:,} | {x['star'] or 0:,}"
@@ -308,6 +422,8 @@ class PremiumWatch:
         zero = {"p72": 0, "p48": 0, "young": 0, "gone": 0, "star": 0}
         out.append(row(names[self.main], by.pop(self.main, zero)))
         unknown = by.pop("", zero)
+        for link in TRACKED_LINKS:
+            by.pop(link, None)
         rest = sorted(by.items(), key=lambda kv: -((kv[1]["p72"] or 0) + (kv[1]["p48"] or 0) + (kv[1]["young"] or 0)))
         out += [row(names.get(k, k), v) for k, v in rest[:12]]
         if rest[12:]:
@@ -385,11 +501,11 @@ class PremiumWatch:
         chat = self._alert_chat()
         info = self.tg._call("getChat", {"chat_id": chat}) if chat else {}
         print(f"[nazorat] boshlandi | monitor_only={monitor_only()} | alert_chat_type={(info.get('result') or {}).get('type')} ok={info.get('ok')}", flush=True)
-        def probe_once() -> None:
+        def tracked_once() -> None:
             try:
-                self.probe()
+                self.scan_tracked()
             except Exception as exc:
-                print(f"[probe] xato: {exc!r}", flush=True)
+                print(f"[link_scan] xato: {exc!r}", flush=True)
 
-        for fn in (scan, alerts, probe_once):
+        for fn in (scan, alerts, tracked_once):
             threading.Thread(target=fn, daemon=True).start()
