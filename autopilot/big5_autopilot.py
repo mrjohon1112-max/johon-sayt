@@ -589,6 +589,76 @@ class Big5AutopilotEngine:
             pass
 
     # ------------------------------------------------------------------
+    # MUHIM (CRITICAL) XABARLAR
+    def alert_once(self, key: str, text: str, repeat_sec: float = 0.0) -> None:
+        """Bitta hodisa uchun bir marta (repeat_sec > 0 bo'lsa shu oraliqdan keyin yana)."""
+        try:
+            last = float(self._get_meta(f"crit_{key}", "0") or 0)
+            if last and (not repeat_sec or time.time() - last < repeat_sec):
+                return
+            if self.tg is not None and hasattr(self.tg, "alert") and self.tg.alert(text):
+                self._set_meta(f"crit_{key}", str(time.time()))
+        except Exception as exc:
+            print(f"[alert] xato: {exc!r}", flush=True)
+
+    def _alert_clear(self, key: str) -> None:
+        if self._get_meta(f"crit_{key}", ""):
+            self._set_meta(f"crit_{key}", "")
+
+    def run_critical_alerts(self) -> None:
+        """Faqat yoqilgan slot(lar): panel javob bermasligi, qotgan/xatoli zakaz, balans, katta qoplash navbati."""
+        try:
+            now = time.time()
+            for sid, slot in self.slots.items():
+                if (self.active_slots and sid not in self.active_slots) or not slot.client.is_configured:
+                    continue
+                name = f"{slot.display_name} #{slot.service_id}"
+                bal, err = slot.client.get_balance()
+                if bal is None:
+                    fails = int(self._get_meta(f"balfail_{sid}", "0") or 0) + 1
+                    self._set_meta(f"balfail_{sid}", str(fails))
+                    if fails >= 3:
+                        self.alert_once(f"down_{sid}", f"🚨 PANEL ISHLAMAYAPTI: {name}\n• Xato: {str(err)[:200]}", 6 * 3600)
+                else:
+                    self._set_meta(f"balfail_{sid}", "0")
+                    self._alert_clear(f"down_{sid}")
+                    need = slot.rate_per_1k * 5
+                    if bal < need:
+                        self.alert_once(f"bal_{sid}", f"💸 BALANS YETMAYDI: {name}\n• Qoldiq: ${bal:.2f} (~{int(bal / slot.rate_per_1k * 1000):,} ta)\n• 5,000 talik zakaz uchun ${need:.2f} kerak")
+                    else:
+                        self._alert_clear(f"bal_{sid}")
+                with self._lock, self._connect() as conn:
+                    st = conn.execute("SELECT status, quarantine_reason FROM big5_service_state WHERE slot_id = ?", (sid,)).fetchone()
+                    orders = [dict(r) for r in conn.execute(
+                        "SELECT o.order_id, o.status, o.qty, o.remains, o.created_at, "
+                        "(SELECT MAX(m.joined_at) FROM order_link_members m WHERE m.order_id = o.order_id) last_join "
+                        "FROM panel_orders o WHERE o.panel = ? AND o.service_id = ? AND o.created_at > ? AND o.order_id NOT LIKE 'DRY_%'",
+                        (slot.panel_key, slot.service_id, now - 7 * 86400))]
+                if st and str(st["status"]) != "ACTIVE":
+                    self.alert_once(f"slot_{sid}", f"🚨 PANEL TO'XTATILDI: {name}\n• Holat: {st['status']} {str(st['quarantine_reason'])[:200]}")
+                else:
+                    self._alert_clear(f"slot_{sid}")
+                for o in orders:
+                    status, oid = str(o["status"]).lower(), o["order_id"]
+                    age = now - float(o["created_at"])
+                    if status in ("pending", "processing", "in progress"):
+                        if int(o["remains"] or 0) > 0 and age > 2 * 3600 and now - float(o["last_join"] or 0) > 2 * 3600:
+                            self.alert_once(f"stuck_{oid}", f"🚨 ZAKAZ QOTIB QOLDI: {name} #{oid}\n• {age / 3600:.1f} soat bo'ldi, 2 soatdan beri yangi kirish yo'q\n• Holat: {o['status']}, qoldiq {int(o['remains']):,} / {int(o['qty']):,}")
+                    elif status in ("partial", "canceled", "cancelled", "refunded") and age < 24 * 3600:
+                        self.alert_once(f"bad_{oid}", f"🚨 PANEL XATOSI: {name} #{oid} — {o['status']}\n• Qoldiq {int(o['remains'] or 0):,} / {int(o['qty']):,}")
+            # katta qoplash: birinchi marta >= 5,000, keyin har +10,000 da
+            queue = self.get_unified_comp_queue_pending()
+            last = int(self._get_meta("crit_comp_level", "0") or 0)
+            if queue < 5000:
+                if last:
+                    self._set_meta("crit_comp_level", "0")
+            elif (not last or queue >= last + 10000) and self.tg is not None and hasattr(self.tg, "alert"):
+                if self.tg.alert(f"♻️ KATTA QOPLASH KERAK: navbatda {queue:,} ta\nBalans yetishini tekshiring."):
+                    self._set_meta("crit_comp_level", str(queue))
+        except Exception as exc:
+            print(f"[alert] tekshiruv xato: {exc!r}", flush=True)
+
+    # ------------------------------------------------------------------
     # 1. BIR MARTALIK 31 TA DB vs API STATUS SINXRONLASH
     # ------------------------------------------------------------------
     def sync_legacy_db_api_mismatches_once(self) -> int:
@@ -2190,6 +2260,8 @@ class Big5AutopilotEngine:
                 oid_raw = str(res.get("order") or "").strip() if isinstance(res, dict) else ""
         if not oid_raw or oid_raw == "0":
             err = str(res.get("error", res) if isinstance(res, dict) else res)
+            if "ORDER_BLOCKED" not in err and (not self.active_slots or slot.slot_id in self.active_slots):
+                self.alert_once(f"add_{slot.slot_id}", f"🚨 ZAKAZ XATOSI: {slot.display_name} #{slot.service_id}\n• {err[:250]}", 6 * 3600)
             print(f"[big5_order_err] ❌ {slot.display_name} #{slot.service_id} API javob: {err}", flush=True)
             if "balance" in err.lower() or "fund" in err.lower():
                 self.panel_balances[slot.panel_key] = 0.0

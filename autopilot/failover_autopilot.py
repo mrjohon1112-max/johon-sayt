@@ -137,8 +137,18 @@ class TgBotReporter:
             return {"ok": False}
         return self._call("getChatMember", {"chat_id": self.group_id, "user_id": int(user_id)})
 
+    def alert(self, text: str) -> bool:
+        """Faqat MUHIM xabar: shaxsiy chatga darhol ketadi."""
+        if not self.chat_id or self.chat_id == self.group_id:
+            return False
+        print(f"[alert] {' | '.join(text.splitlines())}", flush=True)
+        return bool(self._call("sendMessage", {"chat_id": self.chat_id, "text": text[:3800], "disable_web_page_preview": True}).get("ok"))
+
     def send(self, text: str, chat_id: Optional[str] = None) -> None:
-        target = (chat_id or self.chat_id).strip()
+        if chat_id is None:  # o'z-o'zidan chiqadigan texnik xabarlar faqat logda; chatga faqat komanda javobi
+            print(f"[chat_muted] {' | '.join(text.splitlines())[:1500]}", flush=True)
+            return
+        target = chat_id.strip()
         if not target:
             return
         for start in range(0, len(text), 3800):
@@ -3580,6 +3590,7 @@ class FailoverAutopilot16:
                     self.big5.dispatch_2x_compensation_if_ready()
                     self.big5.dispatch_big5_drip_tick(is_compensation=False)
                     self.big5.log_live_heartbeat()
+                    self.big5.run_critical_alerts()
                     self.big5.run_refund_watch_if_due()
                     last_retry_ts = now_ts
 
@@ -3591,5 +3602,6 @@ class FailoverAutopilot16:
                     self.check_low_balances(send_alerts=True)
                     last_bal_ts = now_ts
             except Exception as exc:
-                self.tg.send(f"⚠️ Avtopilot xatosi: {exc}")
+                print(f"[autopilot] loop xato: {exc!r}", flush=True)
+                self.big5.alert_once("loop", f"🚨 BOT XATOSI (avtopilot sikli): {str(exc)[:300]}", 6 * 3600)
             time.sleep(60)

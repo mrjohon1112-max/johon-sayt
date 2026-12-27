@@ -78,7 +78,7 @@ class PremiumWatch:
     def _init_db(self) -> None:
         with DB_WRITE_LOCK, self._connect() as c:
             cols = {r["name"] for r in c.execute("PRAGMA table_info(user_joins)")}
-            for col, typ in (("star_lost", "INTEGER"), ("star_lost_ts", "REAL"), ("last_star_check_ts", "REAL")):
+            for col, typ in (("star_lost", "INTEGER"), ("star_lost_ts", "REAL"), ("last_star_check_ts", "REAL"), ("star_on_ts", "REAL")):
                 if col not in cols:
                     c.execute(f"ALTER TABLE user_joins ADD COLUMN {col} {typ} NOT NULL DEFAULT 0")
             c.execute("CREATE TABLE IF NOT EXISTS member_link (user_id INTEGER PRIMARY KEY, link TEXT NOT NULL, ts REAL NOT NULL)")
@@ -87,6 +87,7 @@ class PremiumWatch:
             if "queued" not in {r["name"] for r in c.execute("PRAGMA table_info(watch_alerts)")}:
                 c.execute("ALTER TABLE watch_alerts ADD COLUMN queued INTEGER NOT NULL DEFAULT 0")
             c.execute("CREATE INDEX IF NOT EXISTS idx_wa_unqueued ON watch_alerts(ts) WHERE queued = 0")
+            c.execute("CREATE TABLE IF NOT EXISTS watch_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
             c.execute("CREATE INDEX IF NOT EXISTS idx_uj_check ON user_joins(last_star_check_ts)")
             c.execute("CREATE INDEX IF NOT EXISTS idx_uj_joined ON user_joins(joined_ts)")
             c.execute("CREATE INDEX IF NOT EXISTS idx_uj_left ON user_joins(left_ts) WHERE status = 'left'")
@@ -181,14 +182,6 @@ class PremiumWatch:
             print(f"[link_scan] {json.dumps({'link': link, **out})}", flush=True)
             with DB_WRITE_LOCK, self._connect() as c:
                 c.execute("INSERT OR REPLACE INTO link_scans VALUES (?, ?, ?)", (link, time.time(), json.dumps(out)))
-            chat = self._alert_chat()
-            if chat:
-                self.tg._call("sendMessage", {"chat_id": chat, "disable_web_page_preview": True, "text":
-                    f"🔎 SKANER: {link}\nBazada shu link ostida aniqlangan: {out['aniqlangan']:,}\n"
-                    f"Guruhda: {out['guruhda']:,} | Chiqqan: {out['chiqqan']:,}\n"
-                    f"⭐ Premium: {out['premium_bor']:,} | 💫 Yulduzi o'chgan: {out['yulduzi_ochgan']:,}\n"
-                    f"Tekshirib bo'lmadi: {out['tekshirib_bolmadi']:,}\n"
-                    "Linki saqlanmagan eski a'zolarni Telegram bot API orqali bu linkka bog'lab bo'lmaydi."})
 
     def link_detail(self, link: str) -> Dict[str, int]:
         now = time.time()
@@ -253,7 +246,9 @@ class PremiumWatch:
             c.execute("INSERT OR IGNORE INTO watch_alerts (user_id, kind, ts, joined_ts) SELECT user_id, 'left', left_ts, joined_ts "
                       "FROM user_joins WHERE status = 'left' AND left_ts > 0 AND (is_premium = 1 OR star_lost = 1)")
             c.execute("INSERT OR IGNORE INTO watch_alerts (user_id, kind, ts, joined_ts) SELECT user_id, 'star', star_lost_ts, joined_ts "
-                      "FROM user_joins WHERE star_lost = 1 AND star_lost_ts > 0")
+                      "FROM user_joins WHERE star_lost = 1 AND star_lost_ts > 0 "
+                      # qayta o'chsa ikkinchi marta qoplanmaydi
+                      "AND user_id NOT IN (SELECT user_id FROM watch_alerts WHERE kind = 'star')")
 
     def queue_compensation(self) -> int:
         """Yangi chiqish/yulduz o'chishini COMP_MULTIPLIER bilan qoplash navbatiga qo'shadi (MONITOR_ONLY da emas)."""
@@ -280,37 +275,6 @@ class PremiumWatch:
         # foydalanuvchi ID lari guruhning o'ziga ketmasin
         return os.environ.get("ADMIN_ID", "").strip() if chat == group else chat
 
-    def send_alerts(self) -> int:
-        with self._connect() as c:
-            rows = [dict(r) for r in c.execute(
-                "SELECT a.user_id, a.kind, a.ts, a.joined_ts, COALESCE(m.link, '') link FROM watch_alerts a "
-                "LEFT JOIN member_link m ON m.user_id = a.user_id WHERE a.sent = 0 ORDER BY (m.link = ?) DESC, a.ts LIMIT 75", (self.main,))]
-            pending = c.execute("SELECT COUNT(*) FROM watch_alerts WHERE sent = 0").fetchone()[0]
-        chat = self._alert_chat()
-        if not rows or not chat:
-            return 0
-        names, sent = self._known_links(), 0
-        for i in range(0, len(rows), 25):
-            part = rows[i:i + 25]
-            lines = [f"🚨 PREMIUM NAZORAT (navbatda jami {pending - sent:,})"]
-            for r in part:
-                what = "❌ chiqdi" if r["kind"] == "left" else "💫 yulduzi o'chdi"
-                if 0 < r["joined_ts"] < r["ts"] - 1:
-                    h = (r["ts"] - r["joined_ts"]) / 3600
-                    since = f"kirgan {datetime.fromtimestamp(r['joined_ts'], TZ):%d.%m %H:%M}, {int(h // 24)} kun {int(h % 24)} soat"
-                else:
-                    since = "kirgan vaqti noma'lum"
-                label = names.get(r["link"], r["link"]) if r["link"] else "link noma'lum"
-                lines.append(f"• ID {r['user_id']} | {what} | {label} | {since}")
-            res = self.tg._call("sendMessage", {"chat_id": chat, "text": "\n".join(lines)[:4000]})
-            if not res.get("ok"):
-                break
-            with DB_WRITE_LOCK, self._connect() as c:
-                c.executemany("UPDATE watch_alerts SET sent = 1 WHERE user_id = ? AND kind = ? AND ts = ?",
-                              [(r["user_id"], r["kind"], r["ts"]) for r in part])
-            sent += len(part)
-        return sent
-
     # ---------------- getChatMember tekshiruvi ----------------
     def check_batch(self, size: int = 400, pause: float = 0.06) -> Dict[str, int]:
         now = time.time()
@@ -330,6 +294,11 @@ class PremiumWatch:
                     if len(ids) < limit and r[0] not in ids:
                         ids.append(r[0])
         ids = tracked + [i for i in ids if i not in set(tracked)]
+        with self._connect() as c:
+            # yulduzi qaytganlarni ("Yondi") soatda bir marta qayta tekshirish
+            ids += [r[0] for r in c.execute(
+                "SELECT user_id FROM user_joins WHERE star_lost = 1 AND status != 'left' AND last_star_check_ts < ? "
+                "ORDER BY last_star_check_ts LIMIT ?", (now - 3600, max(1, size // 20))) if r[0] not in ids]
         stats = {"checked": 0, "left": 0, "star": 0}
         flood: List[float] = []
 
@@ -368,6 +337,8 @@ class PremiumWatch:
                         c.execute("UPDATE user_joins SET last_star_check_ts=? WHERE user_id=?", (ts, uid))
                     stats["star"] += stars
                 else:
+                    if res.get("ok") and st and user.get("is_premium"):
+                        c.execute("UPDATE user_joins SET is_premium=1, star_lost=0, star_on_ts=? WHERE user_id=? AND star_lost=1", (ts, uid))
                     c.execute("UPDATE user_joins SET last_star_check_ts=? WHERE user_id=?", (ts, uid))
                 stats["checked"] += 1
         if flood:
@@ -433,6 +404,52 @@ class PremiumWatch:
                    else f"\nAvto-zakaz: {', '.join(sorted(order_allow())) or 'barcha panellar'} | qoplash {os.environ.get('COMP_MULTIPLIER') or 2}×")
         return "\n".join(out)[:4000]
 
+    def hourly_report(self, end: float) -> str:
+        """[end-1 soat, end) oralig'i bo'yicha qisqa hisobot (faqat Premium)."""
+        t = self.stats()["total"]
+        rng = (end - 3600, end)
+        with self._connect() as c:
+            def count(where: str) -> int:
+                return c.execute(f"SELECT COUNT(*) FROM user_joins WHERE {where}", rng).fetchone()[0]
+            joined = count("joined_ts >= ? AND joined_ts < ? AND (is_premium = 1 OR star_lost = 1)")
+            left = count("left_ts >= ? AND left_ts < ? AND status = 'left' AND (is_premium = 1 OR star_lost = 1)")
+            off = count("star_lost_ts >= ? AND star_lost_ts < ?")
+            on = count("star_on_ts >= ? AND star_on_ts < ?")
+            queue = 0
+            if c.execute("SELECT 1 FROM sqlite_master WHERE name='compensation_queue'").fetchone():
+                queue = c.execute("SELECT COALESCE(SUM(qty_needed - qty_filled), 0) FROM compensation_queue "
+                                  "WHERE tier_group = 'prem' AND qty_needed > qty_filled").fetchone()[0]
+            if c.execute("SELECT 1 FROM sqlite_master WHERE name='big5_runtime_meta'").fetchone():
+                d = c.execute("SELECT v FROM big5_runtime_meta WHERE k = 'comp_deficit_2x'").fetchone()
+                queue += int(d[0] or 0) if d else 0
+        return "\n".join([
+            f"📊 SOATLIK HISOBOT | {datetime.fromtimestamp(end, TZ):%d.%m.%Y, %H:%M}",
+            f"⭐ Faol Real Premium: {t['p72'] + t['p48'] + t['young']:,}",
+            f"✅ Pishgan (48h+ / 72h+): {t['p72'] + t['p48']:,} / {t['p72']:,}",
+            f"⏳ Pishmoqda (<48h): {t['young']:,}",
+            f"📥 Kirdi (1 soatda): +{joined:,}",
+            f"📤 Chiqib ketdi: -{left:,}",
+            f"💫 Yulduzi o'chdi: -{off:,} | 🔥 Yondi: +{on:,}",
+            f"♻️ Qoplash navbati: {queue:,} ta",
+        ])
+
+    def hourly_tick(self, now: float) -> bool:
+        """Har soat boshida (dastlabki 10 daqiqada) bir marta; qayta ishga tushsa takrorlanmaydi."""
+        end = now - now % 3600  # Toshkent UTC+5: soat boshi UTC bilan bir xil
+        if now - end >= 600:
+            return False
+        with self._connect() as c:
+            r = c.execute("SELECT v FROM watch_meta WHERE k = 'hourly'").fetchone()
+        chat = self._alert_chat()
+        if (r and float(r[0]) >= end) or not chat:
+            return False
+        if not self.tg._call("sendMessage", {"chat_id": chat, "text": self.hourly_report(end)}).get("ok"):
+            return False
+        with DB_WRITE_LOCK, self._connect() as c:
+            c.execute("INSERT OR REPLACE INTO watch_meta VALUES ('hourly', ?)", (str(end),))
+        print("[hourly] yuborildi", flush=True)
+        return True
+
     def probe(self, hours: int = 10) -> None:
         """Bir martalik: oxirgi N soatda har bir panel/servisning soatbay kirishlari va ochiq zakazlari logga."""
         now = time.time()
@@ -488,9 +505,7 @@ class PremiumWatch:
                 try:
                     self.collect()
                     self.queue_compensation()
-                    sent = self.send_alerts()
-                    if sent:
-                        print(f"[nazorat_alert] yuborildi={sent}", flush=True)
+                    self.hourly_tick(time.time())
                     if n % 30 == 0:
                         print(f"[nazorat] {json.dumps(self.report(), ensure_ascii=False)}", flush=True)
                 except Exception as exc:
