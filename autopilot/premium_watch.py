@@ -1,9 +1,11 @@
 """Premium a'zolar nazorati (FAQAT KUZATUV): 48h/72h, chiqish, yulduz o'chishi, linklar kesimida hisobot."""
 import json
+import math
 import os
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -20,16 +22,44 @@ def monitor_only() -> bool:
     return os.environ.get("MONITOR_ONLY", "").strip().lower() in ("1", "true", "yes", "on")
 
 
+def order_allow() -> set:
+    """ORDER_ALLOW="smmrz.com:6674,..." — faqat shu (sayt, service_id) ga zakaz ketadi. Bo'sh bo'lsa cheklov yo'q."""
+    return {x.strip().lower() for x in os.environ.get("ORDER_ALLOW", "").split(",") if x.strip()}
+
+
+def _host(url: str) -> str:
+    return (urllib.parse.urlparse(url).hostname or "").lower().removeprefix("www.")
+
+
+def order_allowed(url: str, service_id: Any = None) -> bool:
+    allow = order_allow()
+    if not allow:
+        return True
+    if service_id is None:  # refill: servis raqami yo'q, sayt bo'yicha
+        return any(x.split(":")[0] == _host(url) for x in allow)
+    return f"{_host(url)}:{service_id}" in allow
+
+
+def _order_fields(body: bytes) -> Dict[str, str]:
+    try:
+        data = json.loads(body)
+    except Exception:
+        data = dict(urllib.parse.parse_qsl(body.decode("utf-8", "replace")))
+    return {str(k): str(v) for k, v in data.items()} if isinstance(data, dict) else {}
+
+
 def install_order_block() -> None:
-    """Panellarga action=add / action=refill so'rovlarini jarayon darajasida to'sadi."""
+    """Jarayon darajasida: MONITOR_ONLY da hamma, ORDER_ALLOW da ro'yxatdan tashqari add/refill to'siladi."""
     real = urllib.request.urlopen
 
     def guarded(req: Any, *a: Any, **kw: Any) -> Any:
         body = getattr(req, "data", None) or (a[0] if a else kw.get("data")) or b""
         url = str(getattr(req, "full_url", req))
-        blob = (url.encode() + b"&" + (body if isinstance(body, bytes) else b"")).replace(b" ", b"")
-        if any(x in blob for x in (b"action=add", b"action=refill", b'"action":"add"', b'"action":"refill"')):
-            raise urllib.error.URLError("MONITOR_ONLY: zakaz/refill o'chirilgan")
+        f = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(url).query))
+        f.update(_order_fields(body) if isinstance(body, bytes) and body else {})
+        action = f.get("action")
+        if action in ("add", "refill") and (monitor_only() or not order_allowed(url, f.get("service", "") if action == "add" else None)):
+            raise urllib.error.URLError(f"ORDER_BLOCKED: {_host(url)} zakaz/refill o'chirilgan")
         return real(req, *a, **kw)
 
     urllib.request.urlopen = guarded
@@ -51,6 +81,10 @@ class PremiumWatch:
                     c.execute(f"ALTER TABLE user_joins ADD COLUMN {col} {typ} NOT NULL DEFAULT 0")
             c.execute("CREATE TABLE IF NOT EXISTS member_link (user_id INTEGER PRIMARY KEY, link TEXT NOT NULL, ts REAL NOT NULL)")
             c.execute("CREATE TABLE IF NOT EXISTS watch_alerts (user_id INTEGER, kind TEXT, ts REAL, joined_ts REAL, sent INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (user_id, kind, ts))")
+            c.execute("CREATE TABLE IF NOT EXISTS watch_links (link TEXT PRIMARY KEY, name TEXT NOT NULL, first_seen REAL NOT NULL)")
+            if "queued" not in {r["name"] for r in c.execute("PRAGMA table_info(watch_alerts)")}:
+                c.execute("ALTER TABLE watch_alerts ADD COLUMN queued INTEGER NOT NULL DEFAULT 0")
+            c.execute("CREATE INDEX IF NOT EXISTS idx_wa_unqueued ON watch_alerts(ts) WHERE queued = 0")
             c.execute("CREATE INDEX IF NOT EXISTS idx_uj_check ON user_joins(last_star_check_ts)")
             c.execute("CREATE INDEX IF NOT EXISTS idx_uj_joined ON user_joins(joined_ts)")
             c.execute("CREATE INDEX IF NOT EXISTS idx_uj_left ON user_joins(left_ts) WHERE status = 'left'")
@@ -68,6 +102,9 @@ class PremiumWatch:
                 c.execute("INSERT INTO watch_started VALUES (?)", (time.time(),))
         with DB_WRITE_LOCK, self._connect() as c:
             self.started = float(c.execute("SELECT ts FROM watch_started").fetchone()[0])
+            c.execute("UPDATE watch_alerts SET queued = 1 WHERE queued = 0 AND ts <= ?", (self.started,))
+            # mavjud linklar "yangi" deb xabar qilinmaydi
+            c.execute("INSERT OR IGNORE INTO watch_links SELECT link, '', MIN(ts) FROM member_link WHERE link != '' GROUP BY link")
 
     # ---------------- link ----------------
     def _known_links(self) -> Dict[str, str]:
@@ -76,6 +113,8 @@ class PremiumWatch:
             if c.execute("SELECT 1 FROM sqlite_master WHERE name='panel_orders'").fetchone():
                 for r in c.execute("SELECT invite_link, link_name FROM panel_orders ORDER BY id"):
                     names[str(r["invite_link"]).split("#", 1)[0]] = str(r["link_name"])
+            for r in c.execute("SELECT link, name FROM watch_links WHERE name != ''"):
+                names.setdefault(str(r["link"]), str(r["name"]))
         names[self.main] = "⭐ ASOSIY LINK"
         return names
 
@@ -98,9 +137,16 @@ class PremiumWatch:
         uid = int((new.get("user") or {}).get("id") or 0)
         if not uid or old not in ("left", "kicked") or str(new.get("status")) not in ("member", "restricted"):
             return
-        link = self.resolve(str((cm.get("invite_link") or {}).get("invite_link") or ""))
+        inv = cm.get("invite_link") or {}
+        link = self.resolve(str(inv.get("invite_link") or ""))
+        known = self._known_links() if link else {}
         with DB_WRITE_LOCK, self._connect() as c:
             c.execute("INSERT OR REPLACE INTO member_link VALUES (?, ?, ?)", (uid, link, time.time()))
+            new = bool(link) and c.execute("INSERT OR IGNORE INTO watch_links VALUES (?, ?, ?)",
+                                           (link, str(inv.get("name") or ""), time.time())).rowcount == 1
+        if new and link not in known and self._alert_chat():
+            self.tg._call("sendMessage", {"chat_id": self._alert_chat(), "disable_web_page_preview": True,
+                                          "text": f"🆕 YANGI INVITE LINK aniqlandi: {inv.get('name') or 'nomsiz'}\n{link}\nKuzatuvga avtomatik qo'shildi (48h/72h, chiqish, yulduz)."})
 
     # ---------------- hodisalar ----------------
     def collect(self) -> None:
@@ -109,6 +155,26 @@ class PremiumWatch:
                       "FROM user_joins WHERE status = 'left' AND left_ts > 0 AND (is_premium = 1 OR star_lost = 1)")
             c.execute("INSERT OR IGNORE INTO watch_alerts (user_id, kind, ts, joined_ts) SELECT user_id, 'star', star_lost_ts, joined_ts "
                       "FROM user_joins WHERE star_lost = 1 AND star_lost_ts > 0")
+
+    def queue_compensation(self) -> int:
+        """Yangi chiqish/yulduz o'chishini COMP_MULTIPLIER bilan qoplash navbatiga qo'shadi (MONITOR_ONLY da emas)."""
+        if monitor_only():
+            return 0
+        mult = float(os.environ.get("COMP_MULTIPLIER", "") or 2)
+        now = time.time()
+        with DB_WRITE_LOCK, self._connect() as c:
+            if not c.execute("SELECT 1 FROM sqlite_master WHERE name='compensation_queue'").fetchone():
+                return 0
+            # 25+ kunliklarni eski yulduz skaneri o'zi navbatga qo'yadi
+            n = c.execute("SELECT COUNT(DISTINCT user_id) FROM watch_alerts WHERE queued = 0 AND (joined_ts <= 0 OR ts - joined_ts < ?)", (25 * 86400,)).fetchone()[0]
+            c.execute("UPDATE watch_alerts SET queued = 1 WHERE queued = 0")
+            qty = math.ceil(n * mult)
+            if qty:
+                c.execute("INSERT INTO compensation_queue (date_str, tier_group, qty_needed, qty_filled, source_window, created_ts) VALUES (?, 'prem', ?, 0, ?, ?)",
+                          (f"{datetime.now(TZ):%Y-%m-%d}", qty, f"nazorat {n} x {mult}", now))
+        if qty:
+            print(f"[nazorat_comp] yo'qotilgan={n} navbatga=+{qty}", flush=True)
+        return qty
 
     def _alert_chat(self) -> str:
         chat, group = str(getattr(self.tg, "chat_id", "")), str(getattr(self.tg, "group_id", ""))
@@ -247,7 +313,8 @@ class PremiumWatch:
         if rest[12:]:
             out.append(row(f"boshqa {len(rest) - 12} link", {k: sum(v[k] or 0 for _, v in rest[12:]) for k in zero}))
         out.append(row("link noma'lum", unknown))
-        out.append("\nRejim: faqat kuzatuv, avto-zakaz va qoplash O'CHIQ." if monitor_only() else "")
+        out.append("\nRejim: faqat kuzatuv, avto-zakaz va qoplash O'CHIQ." if monitor_only()
+                   else f"\nAvto-zakaz: {', '.join(sorted(order_allow())) or 'barcha panellar'} | qoplash {os.environ.get('COMP_MULTIPLIER') or 2}×")
         return "\n".join(out)[:4000]
 
     def probe(self, hours: int = 10) -> None:
@@ -304,6 +371,7 @@ class PremiumWatch:
             while True:
                 try:
                     self.collect()
+                    self.queue_compensation()
                     sent = self.send_alerts()
                     if sent:
                         print(f"[nazorat_alert] yuborildi={sent}", flush=True)

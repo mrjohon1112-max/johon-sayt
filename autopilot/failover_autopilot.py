@@ -8,6 +8,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from premium_watch import order_allow, order_allowed
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -1491,6 +1492,9 @@ class FailoverAutopilot16:
         failover_notes: List[str] = []
         spent = 0.0
         dispatched_total = 0
+        candidates = [s for s in candidates if order_allowed(str(s.get("api_url", "")), s.get("service_id"))]
+        if not candidates and order_allow():
+            return logs, failover_notes, spent, dispatched_total
 
         enriched: List[tuple[tuple[int, int, int, int, float, float], Dict[str, Any], int]] = []
         with self._lock, self._connect() as c_read:
@@ -2498,7 +2502,8 @@ class FailoverAutopilot16:
             live_prem = int(ripen["ripe_48h_plus"]) + int(ripen["ripening_in_progress"])
         target = max(100_000, int(getattr(self.big5, "target_members", 900_000)))
         if int(live_prem) < target:
-            return {"mult": 2, "label": "2× GROWTH", "live_prem": int(live_prem), "target": target}
+            m = float(os.environ.get("COMP_MULTIPLIER", "") or 2)
+            return {"mult": m, "label": f"{m:g}× GROWTH", "live_prem": int(live_prem), "target": target}
         return {"mult": 1, "label": "1× HOLD", "live_prem": int(live_prem), "target": target}
 
     def mark_users_pre_renewed(self, order_id: str, qty: int) -> int:
@@ -2549,7 +2554,7 @@ class FailoverAutopilot16:
         today = today_str()
         t_win = now_tashkent()
         comp_mode = self.get_comp_multiplier_mode()
-        mult = int(comp_mode["mult"])
+        mult = float(comp_mode["mult"])
         dropped_prem = 0
         dropped_base = 0
         skipped_pre_renewed = 0
@@ -2596,7 +2601,7 @@ class FailoverAutopilot16:
                     dropped_prem = int(row["prem"]) if row else 0
                     dropped_base = max(0, tot_left - dropped_prem)
             if dropped_prem > 0:
-                qty_to_queue = dropped_prem * mult
+                qty_to_queue = math.ceil(dropped_prem * mult)
                 conn.execute(
                     "INSERT INTO compensation_queue (date_str, tier_group, qty_needed, qty_filled, source_window, created_ts) VALUES (?, 'prem', ?, 0, ?, ?)",
                     (today, qty_to_queue, f"{t_win} [{comp_mode['label']}]", now_ts),
@@ -2605,7 +2610,7 @@ class FailoverAutopilot16:
             conn.execute("UPDATE autopilot_state SET last_comp_check_ts = ? WHERE id = ?", (now_ts, 1))
         return {
             "dropped_premium": dropped_prem,
-            "queued_premium": dropped_prem * mult,
+            "queued_premium": math.ceil(dropped_prem * mult),
             "skipped_pre_renewed": skipped_pre_renewed,
             "dropped_base": dropped_base,
             "mult": mult,
@@ -3427,7 +3432,7 @@ class FailoverAutopilot16:
         queued_qty = 0
         if comp_need_unrenewed > 0:
             comp_mode = self.get_comp_multiplier_mode()
-            queued_qty = comp_need_unrenewed * int(comp_mode["mult"])
+            queued_qty = math.ceil(comp_need_unrenewed * float(comp_mode["mult"]))
             t_win = now_tashkent()
             today = today_str()
             with self._lock, self._connect() as conn:

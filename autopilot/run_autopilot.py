@@ -11,7 +11,7 @@ from deep_audit import run_and_send_deep_audit
 from farm_scanner import default_farms_json_path, scan_all_16_farms, scan_all_real_premium_under_2usd
 from invite_link_manager import PrivateInviteLinkManager, panel_short_code
 from smmdevil_744_drip import start_smmdevil_744_drip
-from premium_watch import PremiumWatch, install_order_block, monitor_only
+from premium_watch import PremiumWatch, install_order_block, monitor_only, order_allow
 from failover_autopilot import (
     FailoverAutopilot16,
     SmmFailoverClient,
@@ -231,7 +231,7 @@ def main() -> None:
     target_link = (os.environ.get("TARGET_LINK") or os.environ.get("TARGET_GROUP_LINK") or "").strip()
     daily_budget = float(os.environ.get("DAILY_BUDGET_USD", "50.0"))
     tg = TgBotReporter()
-    if monitor_only():
+    if monitor_only() or order_allow():
         install_order_block()
 
     bot = FailoverAutopilot16(

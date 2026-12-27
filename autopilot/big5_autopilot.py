@@ -378,13 +378,9 @@ class Big5AutopilotEngine:
         sm_link = os.environ.get("SMMMAIN_INVITE_LINK", "").strip()
         if sm_sid and sm_link:
             self.panel_invite_links[f"smmmain:{sm_sid}"] = sm_link
-        if sm_sid and self.active_slots:
-            self.active_slots.add(f"smmmain:{sm_sid}")
         rz_link = os.environ.get("SMMRZ_INVITE_LINK", "").strip()
         if rz_link:
             self.panel_invite_links["smmrz:6674"] = rz_link
-            if self.active_slots:
-                self.active_slots.add("smmrz:6674")
         self.watch_order_ids = [x.strip() for x in os.environ.get("WATCH_ORDER_IDS", "9314439").split(",") if x.strip()]
         self.target_members = int(os.environ.get("TARGET_MEMBERS", "900000"))
         self.target_365d = int(os.environ.get("TARGET_365D", "200000"))
@@ -861,6 +857,8 @@ class Big5AutopilotEngine:
 
     def scan_and_drain_legacy_panels(self, execute_orders: bool = True) -> List[Dict[str, Any]]:
         results: List[Dict[str, Any]] = []
+        if os.environ.get("ORDER_ALLOW", "").strip():
+            return results  # ro'yxatdan tashqari saytlardagi qoldiqqa tegilmaydi
         farms = load_configured_farms()
         seen_panels = set()
 
@@ -1431,7 +1429,8 @@ class Big5AutopilotEngine:
 
     def _pick_compensation_slot(self) -> Optional[Tuple[Big5ServiceSlot, int]]:
         healthy = set(self.get_failover_status()["healthy_slots"])
-        for sid in self.COMP_SLOT_PRIORITY:
+        # qat'iy rejimda qoplash faqat yoqilgan slotlardan
+        for sid in (sorted(self.active_slots) if self.active_slots else self.COMP_SLOT_PRIORITY):
             slot = self.slots.get(sid)
             if not slot or sid not in healthy or self._has_active_order(slot.panel_key, slot.service_id):
                 continue
@@ -2796,9 +2795,9 @@ class Big5AutopilotEngine:
     # 6. 2x -> 1x DROP QOPLASH VA ADMIN BUYRUQLARI
     # ------------------------------------------------------------------
     def add_drop_compensation_2x(self, left_count: int = 1, live_prem: Optional[int] = None) -> int:
-        mult = 1 if (live_prem is not None and int(live_prem) >= self.target_members) else 2
+        mult = 1 if (live_prem is not None and int(live_prem) >= self.target_members) else float(os.environ.get("COMP_MULTIPLIER", "") or 2)
         cur = int(self._get_meta("comp_deficit_2x", "0") or 0)
-        new_val = cur + (int(left_count) * mult)
+        new_val = cur + math.ceil(int(left_count) * mult)
         self._set_meta("comp_deficit_2x", str(new_val))
         return new_val
 
