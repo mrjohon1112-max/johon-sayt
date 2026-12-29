@@ -433,6 +433,41 @@ class PremiumWatch:
             f"♻️ Qoplash navbati: {queue:,} ta",
         ])
 
+    def day_report(self, since: float) -> Dict[str, Any]:
+        """since dan beri kirganlar: link bilan / linksiz, Premium / oddiy (kirgan kun kesimida)."""
+        prem = "u.is_premium = 1 AND u.star_lost = 0 AND u.status != 'left'"
+        linked = "COALESCE(m.link, '') != ''"
+        sql = f"""SELECT date(u.joined_ts + 18000, 'unixepoch') day, COUNT(*) joined,
+            SUM({prem} AND {linked}) prem_link, SUM({prem} AND NOT {linked}) prem_open,
+            SUM(u.status != 'left' AND u.is_premium = 0 AND u.star_lost = 0) plain,
+            SUM(u.status = 'left') gone, SUM(u.status != 'left' AND u.star_lost = 1) star_off,
+            SUM(m.user_id IS NULL) no_event
+            FROM user_joins u LEFT JOIN member_link m ON m.user_id = u.user_id WHERE u.joined_ts >= ? GROUP BY 1 ORDER BY 1"""
+        with self._connect() as c:
+            days = [dict(r) for r in c.execute(sql, (since,))]
+            every = c.execute("SELECT COUNT(*), SUM(status != 'left') FROM user_joins").fetchone()
+        t = self.stats()["total"]
+        return {"days": days, "db_all": every[0], "db_active": every[1], "active_premium": t["p72"] + t["p48"] + t["young"]}
+
+    def joins_between(self, a: float, b: float) -> int:
+        with self._connect() as c:
+            return c.execute("SELECT COUNT(*) FROM user_joins WHERE joined_ts >= ? AND joined_ts < ?", (a, b)).fetchone()[0]
+
+    def log_day_report(self) -> None:
+        """Bir martalik tekshiruv logga: kecha+bugun filtri va linksiz kirishlar yozilayotganini solishtirish."""
+        def at(d: int, h: int, m: int) -> float:
+            return datetime(2026, 12, d, h, m, tzinfo=TZ).timestamp()
+        data = self.day_report(at(28, 0, 0))
+        group = str(getattr(self.tg, "group_id", ""))
+        info = (self.tg._call("getChat", {"chat_id": group}).get("result") or {})
+        data.update(
+            now=f"{datetime.now(TZ):%d.%m %H:%M}", username=info.get("username"),
+            members=self.tg._call("getChatMemberCount", {"chat_id": group}).get("result"),
+            pending_updates=(self.tg._call("getWebhookInfo", {}).get("result") or {}).get("pending_update_count"),
+            # guruh a'zolari 27.12 22:01 da 689,168 -> 29.12 08:00 da 749,725 edi
+            rec_joins_window=self.joins_between(at(27, 22, 1), at(29, 8, 0)))
+        print(f"[day_report] {json.dumps(data)}", flush=True)
+
     def hourly_tick(self, now: float) -> bool:
         """Har soat boshida (dastlabki 10 daqiqada) bir marta; qayta ishga tushsa takrorlanmaydi."""
         end = now - now % 3600  # Toshkent UTC+5: soat boshi UTC bilan bir xil
@@ -519,6 +554,8 @@ class PremiumWatch:
         def tracked_once() -> None:
             try:
                 self.scan_tracked()
+                time.sleep(120)  # restartdan keyingi update navbati bo'shasin
+                self.log_day_report()
             except Exception as exc:
                 print(f"[link_scan] xato: {exc!r}", flush=True)
 

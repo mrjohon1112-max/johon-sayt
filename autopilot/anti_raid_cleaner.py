@@ -472,7 +472,8 @@ class AntiRaidCleaner:
             u = cm.get("new_chat_member", {}).get("user") or {}
             uid = int(u.get("id", 0) or 0)
             if is_target_group and uid:
-                if old_st in ("left", "kicked") and new_st == "member":
+                # linkli ham, linksiz (ochiq username) ham; "restricted" bo'lib kirgan a'zo ham hisobga olinadi
+                if old_st in ("left", "kicked") and (new_st == "member" or (new_st == "restricted" and cm["new_chat_member"].get("is_member"))):
                     fname = f"{u.get('first_name', '')} {u.get('last_name', '')}".strip()
                     uname = str(u.get("username", "") or "")
                     self._record_join(uid, uname, fname, now_ts, is_premium=bool(u.get("is_premium")))
