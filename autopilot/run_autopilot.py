@@ -219,6 +219,24 @@ def run_micro_test(farms_json: str, target_link: str, tg: TgBotReporter, qty: in
     tg.send(msg)
 
 
+def cancel_open_orders(bot: FailoverAutopilot16, panel: str) -> None:
+    """Egasining buyrug'i bilan: shu panelning ochiq zakazlariga action=cancel (natija logga)."""
+    try:
+        client = next(s.client for s in bot.big5.slots.values() if s.panel_key == panel)
+        with bot.big5._connect() as c:
+            ids = [str(r[0]) for r in c.execute(
+                "SELECT order_id FROM panel_orders WHERE panel = ? AND LOWER(status) IN ('pending','processing','in progress')", (panel,))]
+        for oid in ids:
+            before = client._raw_post({"action": "status", "order": oid})
+            res = client._raw_post({"action": "cancel", "orders": oid})
+            time.sleep(20)
+            after = client._raw_post({"action": "status", "order": oid})
+            print(f"[cancel_open] {panel} #{oid} before={before} cancel={res} after={after}", flush=True)
+        print(f"[cancel_open] {panel} ochiq zakazlar={len(ids)}", flush=True)
+    except Exception as exc:
+        print(f"[cancel_open] xato: {exc!r}", flush=True)
+
+
 def main() -> None:
     enabled = os.environ.get("AUTOPILOT_ENABLED", "true").strip().lower()
     if enabled in ("0", "false", "no", "off"):
@@ -247,6 +265,10 @@ def main() -> None:
     watch = PremiumWatch(db_path, tg)
     start_command_listener(bot, cleaner, tg, watch, dry_run=(mode != "live"))
     watch.start()
+
+    cancel_panel = os.environ.get("CANCEL_OPEN_PANEL", "").strip().lower()
+    if cancel_panel:
+        threading.Thread(target=cancel_open_orders, args=(bot, cancel_panel), daemon=True).start()
 
     if mode == "live":
         threading.Thread(
