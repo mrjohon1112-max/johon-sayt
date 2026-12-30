@@ -124,7 +124,8 @@ class CleanupTest(unittest.TestCase):
         self.assertEqual((self.log()[1]["reason"], self.status(1)), ("bot_removed", "left"))
         self.event(1, "member", "kicked", premium=False, actor=999)  # botning o'z eventi
         self.assertEqual([r["reason"] for r in self.log().values()], ["bot_removed"])
-        self.assertIn("FloodWait: 1 marta", "\n".join(self.c.hourly_lines(time.time() - 60, time.time() + 60)))
+        with self.w._connect() as c:
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM watch_floods").fetchone()[0], 1)
 
     def test_batch_hourly_and_daily_limits(self):
         os.environ.update(CLEANUP_DRY_RUN="false", CLEANUP_BATCH="2", CLEANUP_HOURLY_LIMIT="3")
@@ -175,9 +176,26 @@ class CleanupTest(unittest.TestCase):
         self.assertEqual((log[3]["site"], log[3]["invite_link"], log[3]["is_premium"]), ("username/linksiz", None, 0))
         now = time.time()
         text = self.w.hourly_report(now + 1)
-        for part in ("link +1 (⭐1) | username/linksiz +2 (⭐1)", "O'zi chiqdi: Premium 1 | oddiy 1",
-                     "• smmrz #6674: 1 | 1 | 1", "blokdan yechildi: 0 ta", "FloodWait: yo‘q", "DRY_RUN (hech kim chiqarilmaydi) | navbatda 0"):
+        for part in ("➕ Kirdi: +2 (link: 1 | @username: 1)", "➖ Chiqdi: -1 (o'zi chiqqan: 1 | yulduzi o'chgan: 0)",
+                     "🧹 Tozalandi: 0 ta", "• 48s: -1", "• 72s: -1", "~", "• smmrz #6674: -1 (qoldi 1)"):
             self.assertIn(part, text)
+        self.assertNotIn("username/linksiz", text)
+        quiet = self.w.hourly_report(now + 7200)  # yo'qotishsiz soatda sayt ro'yxati umuman chiqmaydi
+        self.assertNotIn("#", quiet)
+        self.assertIn("➖ Chiqdi: -0", quiet)
+
+    def test_removed_members_are_not_counted_as_new_losses_and_sample_sends_once(self):
+        self.real()
+        self.star_lost(1, age=3 * 3600)
+        self.w.started = 0
+        self.assertEqual(self.c.step(), 1)
+        text = self.w.hourly_report(time.time() + 1)
+        self.assertIn("➖ Chiqdi: -0", text)
+        self.assertIn("• 48s: -1", text)
+        self.assertIn("🧹 Tozalandi: 1 ta", text)
+        self.w.send_sample()
+        self.w.send_sample()
+        self.assertEqual(len(self.tg.did("sendMessage")), 1)
 
     def test_blacklist_unbans_only_after_48_hours(self):
         self.event(5, "member", "kicked", actor=999)  # admin bloklagan
@@ -190,7 +208,8 @@ class CleanupTest(unittest.TestCase):
         self.assertEqual(self.c.unban_step(), 1)
         self.assertIn(10, self.waits)
         self.assertEqual(set(self.tg.did("unbanChatMember")), {5})
-        self.assertIn("blokdan yechildi: 1 ta (kutmoqda: 1)", "\n".join(self.c.hourly_lines(time.time() - 60, time.time() + 60)))
+        with self.w._connect() as c:
+            self.assertEqual(c.execute("SELECT SUM(unbanned_at > 0), SUM(unbanned_at = 0) FROM banned_users").fetchone()[:], (1, 1))
 
     def test_old_bans_are_discovered_and_wait_48_hours(self):
         with self.w._connect() as c:

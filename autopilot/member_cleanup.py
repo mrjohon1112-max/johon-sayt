@@ -510,41 +510,19 @@ class MemberCleanup:
             out.setdefault(src, Counter()).update(v)
         return out
 
-    def hourly_lines(self, a: float, b: float) -> List[str]:
-        with self.w._connect() as c:
-            j = c.execute(
-                "SELECT COALESCE(SUM(l), 0) l, COALESCE(SUM(l AND p), 0) lp, COALESCE(SUM(NOT l), 0) o, COALESCE(SUM(NOT l AND p), 0) op "
-                "FROM (SELECT COALESCE(m.link, '') != '' l, (u.is_premium = 1 OR u.star_lost = 1) p FROM user_joins u "
-                "LEFT JOIN member_link m ON m.user_id = u.user_id WHERE u.joined_ts >= ? AND u.joined_ts < ?)", (a, b)).fetchone()
-            ex = {(r[0], r[1]): r[2] for r in c.execute(
-                "SELECT reason, is_premium, COUNT(*) FROM member_exit_log WHERE ts >= ? AND ts < ? GROUP BY 1, 2", (a, b))}
-            fl = c.execute("SELECT COUNT(*), COALESCE(MAX(seconds), 0) FROM watch_floods WHERE ts >= ? AND ts < ?", (a, b)).fetchone()
-            unbanned = c.execute("SELECT COUNT(*) FROM banned_users WHERE unbanned_at >= ? AND unbanned_at < ?", (a, b)).fetchone()[0]
-            waiting = c.execute("SELECT COUNT(*) FROM banned_users WHERE unbanned_at = 0").fetchone()[0]
-        out = [f"📥 Qo'shildi (1 soatda): link +{j['l']:,} (⭐{j['lp']:,}) | username/linksiz +{j['o']:,} (⭐{j['op']:,})",
-               f"🧹 Qat'iy filtr bilan tozalandi: {ex.get(('bot_removed', 1), 0) + ex.get(('bot_removed', 0), 0):,}",
-               f"🚶 O'zi chiqdi: Premium {ex.get(('left', 1), 0):,} | oddiy {ex.get(('left', 0), 0):,}",
-               f"🔓 Qora ro'yxatdan blokdan yechildi: {unbanned:,} ta (kutmoqda: {waiting:,})"]
-        admin = ex.get(("admin", 1), 0) + ex.get(("admin", 0), 0)
-        if admin:
-            out.append(f"👮 Admin chiqargan: {admin:,}")
-        out += ["", *self.source_table()]
-        state = "DRY_RUN (hech kim chiqarilmaydi)" if dry_run() else "YOQILGAN (faqat oldin Premium, yulduzi o'chgan)"
-        out += ["", f"🤖 FloodWait: {'yo‘q' if not fl[0] else f'{fl[0]} marta (eng uzun {fl[1]:.0f}s)'}",
-                f"🧹 Tozalash: {state}{' — TO‘XTAGAN: ' + self.stopped if self.stopped else ''} | navbatda {self.queue_size():,}"]
-        return out
+    def source_rows(self) -> Dict[Tuple[str, int], Tuple[int, int, int]]:
+        """{(sayt, ID): (yo'qotilgan, qoplandi, qoldi)}."""
+        mult = float(os.environ.get("COMP_MULTIPLIER", "") or 2)
+        return {src: (v["lost"], v["covered"], max(0, math.ceil(v["lost"] * mult) - v["covered"]))
+                for src, v in self._by_source(self.breakdown(0, 0)).items() if v["lost"] or v["covered"]}
 
     def source_table(self) -> List[str]:
         """SAYT #ID | yo'qotilgan | qoplandi | qoldi (faqat sonlar)."""
         mult = float(os.environ.get("COMP_MULTIPLIER", "") or 2)
-        rows = []
-        for src, v in self._by_source(self.breakdown(0, 0)).items():
-            if v["lost"] or v["covered"]:
-                rows.append((src, v["lost"], v["covered"], max(0, math.ceil(v["lost"] * mult) - v["covered"])))
-        rows.sort(key=lambda r: (-r[3], -r[1], -r[2]))
+        rows = sorted(self.source_rows().items(), key=lambda r: (-r[1][2], -r[1][0], -r[1][1]))
         out = [f"🗂 SAYT #ID: yo'qotilgan | qoplandi | qoldi (×{mult:g})"]
-        out += [f"• {label(s)}: {l:,} | {c:,} | {r:,}" for s, l, c, r in rows] or ["• yo'q"]
-        out.append(f"Σ Jami: {sum(r[1] for r in rows):,} | {sum(r[2] for r in rows):,} | {sum(r[3] for r in rows):,}")
+        out += [f"• {label(s)}: {l:,} | {c:,} | {r:,}" for s, (l, c, r) in rows] or ["• yo'q"]
+        out.append("Σ Jami: " + " | ".join(f"{sum(v[i] for _, v in rows):,}" for i in range(3)))
         return out
 
 

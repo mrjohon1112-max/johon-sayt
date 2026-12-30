@@ -7,12 +7,13 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List
 
 from db_utils import DB_WRITE_LOCK, connect_sqlite
-from member_cleanup import GONE_ERRORS, MemberCleanup, api_check, split_message
+from member_cleanup import GONE_ERRORS, MemberCleanup, api_check, label as source_label, split_message
 
 TZ = timezone(timedelta(hours=5))
 MAIN_LINK = "https://t.me/+yN-ams4BCr84ZDRi"
@@ -498,26 +499,53 @@ class PremiumWatch:
                    else f"\nAvto-zakaz: {', '.join(sorted(order_allow())) or 'barcha panellar'} | qoplash {os.environ.get('COMP_MULTIPLIER') or 2}×")
         return "\n".join(out)[:4000]
 
+    # bitta odam bir marta: yulduzi o'chgan vaqt, aks holda Premium a'zo chiqqan vaqt (bot chiqarganlari qayta sanalmaydi)
+    LOSSES = ("SELECT user_id, star_lost_ts ts, 1 star FROM user_joins WHERE star_lost = 1 AND star_lost_ts > 0 UNION ALL "
+              "SELECT user_id, left_ts, 0 FROM user_joins WHERE status = 'left' AND left_ts > 0 AND is_premium = 1 AND star_lost = 0 "
+              "AND user_id NOT IN (SELECT user_id FROM member_exit_log WHERE reason = 'bot_removed')")
+
     def hourly_report(self, end: float) -> str:
-        """[end-1 soat, end) oralig'i bo'yicha qisqa hisobot (faqat Premium)."""
+        """[end-1 soat, end) bo'yicha bir ekranli qisqa hisobot (faqat Premium)."""
         t = self.stats()["total"]
-        rng = (end - 3600, end)
         self.cleanup.sync_exits()
+        a = max(end - 3600, self.started)
         with self._connect() as c:
-            def count(where: str) -> int:
-                return c.execute(f"SELECT COUNT(*) FROM user_joins WHERE {where}", rng).fetchone()[0]
-            off = count("star_lost_ts >= ? AND star_lost_ts < ?")
-            on = count("star_on_ts >= ? AND star_on_ts < ?")
-        return "\n".join([
-            f"📊 SOATLIK HISOBOT | {datetime.fromtimestamp(end, TZ):%d.%m.%Y, %H:%M}",
-            f"⭐ Faol Real Premium: {t['p72'] + t['p48'] + t['young']:,}",
-            f"✅ Pishgan (48h+ / 72h+): {t['p72'] + t['p48']:,} / {t['p72']:,}",
-            f"⏳ Pishmoqda (<48h): {t['young']:,}",
-            f"💫 Yulduzi o'chdi: -{off:,} | 🔥 Yondi: +{on:,}",
-            *self.cleanup.hourly_lines(*rng),
-            "",
-            *self.ledger_lines(),
-        ])
+            def losses(since: float):
+                r = c.execute(f"SELECT COUNT(*), COALESCE(SUM(star), 0) FROM ({self.LOSSES}) WHERE ts >= ? AND ts < ?",
+                              (max(since, self.started), end)).fetchone()
+                return r[0], r[1]
+            (hour, star), (l48, _), (l72, _) = losses(end - 3600), losses(end - H48), losses(end - H72)
+            j = c.execute(
+                "SELECT COUNT(*) n, COALESCE(SUM(COALESCE(m.link, '') != ''), 0) linked FROM user_joins u "
+                "LEFT JOIN member_link m ON m.user_id = u.user_id "
+                "WHERE u.joined_ts >= ? AND u.joined_ts < ? AND (u.is_premium = 1 OR u.star_lost = 1)", (end - 3600, end)).fetchone()
+            cleaned = c.execute("SELECT COUNT(*) FROM member_exit_log WHERE reason = 'bot_removed' AND ts >= ? AND ts < ?",
+                                (end - 3600, end)).fetchone()[0]
+        per_day = round(l48 / max(3600, min(H48, end - self.started)) * 86400)
+        d = self.ledger()
+        out = [f"📊 SOATLIK HISOBOT | {datetime.fromtimestamp(end, TZ):%d.%m.%Y, %H:%M}",
+               f"⭐ Faol Premium: {t['p72'] + t['p48'] + t['young']:,}",
+               f"✅ Pishgan: 48s: {t['p72'] + t['p48']:,} | 72s: {t['p72']:,}",
+               "", "📉 OXIRGI 1 SOAT:",
+               f"➕ Kirdi: +{j['n']:,} (link: {j['linked']:,} | @username: {j['n'] - j['linked']:,})",
+               f"➖ Chiqdi: -{hour:,} (o'zi chiqqan: {hour - star:,} | yulduzi o'chgan: {star:,})",
+               f"🧹 Tozalandi: {cleaned:,} ta",
+               "", "⏳ 48 SOAT / 72 SOAT JAMI:", f"• 48s: -{l48:,}", f"• 72s: -{l72:,}",
+               "", "🔮 PROGNOZ (Kuniga o'rtacha):", f"• Kunlik chiqish taxmini: ~{per_day:,} ta/kun",
+               "", "♻️ QOPLASH HOLATI:", f"• Qoplandi: {d['covered']:,} | Qoldi: {d['left']:,}"]
+        top = self._top_losses(a, end)
+        if top:
+            out += ["", "🔻 1 soatda yo'qotgan saytlar:", *top]
+        return "\n".join(out)
+
+    def _top_losses(self, a: float, b: float, limit: int = 5) -> List[str]:
+        """Oxirgi soatda real yo'qotishi bor SAYT #ID lar (ID si yo'q manbalar chiqmaydi)."""
+        rows = self.cleanup._rows(f"u.user_id IN (SELECT user_id FROM ({self.LOSSES}) WHERE ts >= {float(a)} AND ts < {float(b)})", ())
+        top = Counter(r["src"] for r in rows if r["src"][1]).most_common(limit)
+        if not top:
+            return []
+        totals = self.cleanup.source_rows()
+        return [f"• {source_label(src)}: -{n:,} (qoldi {totals.get(src, (0, 0, 0))[2]:,})" for src, n in top]
 
     def day_report(self, since: float) -> Dict[str, Any]:
         """since dan beri kirganlar: link bilan / linksiz, Premium / oddiy (kirgan kun kesimida)."""
@@ -572,6 +600,18 @@ class PremiumWatch:
             c.execute("INSERT OR REPLACE INTO watch_meta VALUES ('hourly', ?)", (str(end),))
         print("[hourly] yuborildi", flush=True)
         return True
+
+    def send_sample(self) -> None:
+        """Yangi qisqa shablon namunasi: bir marta adminga yuboriladi."""
+        with self._connect() as c:
+            if c.execute("SELECT 1 FROM watch_meta WHERE k = 'hourly_sample_v2'").fetchone():
+                return
+        chat, text = self._alert_chat(), self.hourly_report(time.time())
+        ok = bool(chat) and self.tg._call("sendMessage", {"chat_id": chat, "text": "🧪 NAMUNA (yangi qisqa shablon)\n\n" + text}).get("ok")
+        print(f"[hourly_sample] ok={bool(ok)} {json.dumps(text, ensure_ascii=False)}", flush=True)
+        if ok:
+            with DB_WRITE_LOCK, self._connect() as c:
+                c.execute("INSERT OR REPLACE INTO watch_meta VALUES ('hourly_sample_v2', ?)", (str(time.time()),))
 
     def probe(self, hours: int = 10) -> None:
         """Bir martalik: oxirgi N soatda har bir panel/servisning soatbay kirishlari va ochiq zakazlari logga."""
@@ -648,6 +688,7 @@ class PremiumWatch:
                 api_check(self.tg, [(o[0], o[1]) for o in MANUAL_ORDERS])
                 print(f"[summary] {json.dumps(self.summary(), ensure_ascii=False)}", flush=True)
                 print(f"[unmapped] {json.dumps(self.cleanup.unmapped(), ensure_ascii=False)}", flush=True)
+                self.send_sample()
                 self.scan_tracked()
                 time.sleep(120)  # restartdan keyingi update navbati bo'shasin
                 self.log_day_report()
