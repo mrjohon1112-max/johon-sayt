@@ -146,7 +146,8 @@ def start_command_listener(bot: FailoverAutopilot16, cleaner: AntiRaidCleaner, t
                             print(f"[global1_shield] xato: {se}", flush=True)
                         # 1b. 1:1 Private Invite Link Attribution (chat_member -> exact order_id, overlap, is_premium)
                         try:
-                            bot.panel_tracker.handle_chat_member_update(upd)
+                            if not watch.cleanup.is_own_removal(upd):
+                                bot.panel_tracker.handle_chat_member_update(upd)
                         except Exception as pe:
                             print(f"[panel_tracker] xato: {pe}", flush=True)
                         # 2. Admin komandalari

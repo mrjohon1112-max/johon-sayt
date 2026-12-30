@@ -109,13 +109,14 @@ class LedgerTest(unittest.TestCase):
     def test_old_queue_is_replaced_and_open_order_subtracted(self):
         with self.w._connect() as c:
             c.execute("INSERT INTO compensation_queue (tier_group, qty_needed, qty_filled, source_window) VALUES ('prem', 23804, 0, 'nazorat')")
-            c.execute("CREATE TABLE IF NOT EXISTS panel_orders (panel TEXT, service_id INTEGER, remains INTEGER, status TEXT, created_at REAL)")
+            c.execute("CREATE TABLE IF NOT EXISTS panel_orders (id INTEGER PRIMARY KEY, panel TEXT, service_id INTEGER, order_id TEXT, "
+                      "invite_link TEXT, remains INTEGER, status TEXT, created_at REAL)")
         self.old_member(*range(100, 110))
         for u in range(100, 110):
             self.event(u, "member", "left")
         self.assertEqual((self.w.sync_queue(), self.queue()), (15, 15))
         with self.w._connect() as c:
-            c.execute("INSERT INTO panel_orders VALUES ('smmrz', 6674, 5, 'In progress', ?)", (time.time(),))
+            c.execute("INSERT INTO panel_orders (panel, service_id, remains, status, created_at) VALUES ('smmrz', 6674, 5, 'In progress', ?)", (time.time(),))
         self.assertEqual((self.w.sync_queue(), self.queue()), (10, 10))
 
     def test_recalculate_large_data(self):

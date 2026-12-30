@@ -12,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List
 
 from db_utils import DB_WRITE_LOCK, connect_sqlite
+from member_cleanup import MemberCleanup
 
 TZ = timezone(timedelta(hours=5))
 MAIN_LINK = "https://t.me/+yN-ams4BCr84ZDRi"
@@ -71,6 +72,7 @@ class PremiumWatch:
     def __init__(self, db_path: Any, tg: Any, main_link: str = MAIN_LINK) -> None:
         self.db_path, self.tg, self.main = db_path, tg, main_link
         self._init_db()
+        self.cleanup = MemberCleanup(self)
 
     def _connect(self):
         return connect_sqlite(self.db_path)
@@ -220,6 +222,7 @@ class PremiumWatch:
         return next((k for k in self._known_links() if k.startswith(base)), url)
 
     def on_update(self, upd: Dict[str, Any]) -> None:
+        self.cleanup.on_update(upd)
         cm = upd.get("chat_member") or {}
         group = str(getattr(self.tg, "group_id", "") or "")
         if not cm or (group and str((cm.get("chat") or {}).get("id", group)) != group):
@@ -387,7 +390,7 @@ class PremiumWatch:
                     c.execute("UPDATE user_joins SET last_star_check_ts=? WHERE user_id=?", (ts, uid))
                 stats["checked"] += 1
         if flood:
-            print(f"[nazorat] FloodWait {flood[0]:.0f}s", flush=True)
+            self.cleanup.flood(flood[0], "skaner")
             time.sleep(flood[0] + 1)
         return stats
 
@@ -454,11 +457,10 @@ class PremiumWatch:
         """[end-1 soat, end) oralig'i bo'yicha qisqa hisobot (faqat Premium)."""
         t = self.stats()["total"]
         rng = (end - 3600, end)
+        self.cleanup.sync_exits()
         with self._connect() as c:
             def count(where: str) -> int:
                 return c.execute(f"SELECT COUNT(*) FROM user_joins WHERE {where}", rng).fetchone()[0]
-            joined = count("joined_ts >= ? AND joined_ts < ? AND (is_premium = 1 OR star_lost = 1)")
-            left = count("left_ts >= ? AND left_ts < ? AND status = 'left' AND (is_premium = 1 OR star_lost = 1)")
             off = count("star_lost_ts >= ? AND star_lost_ts < ?")
             on = count("star_on_ts >= ? AND star_on_ts < ?")
         return "\n".join([
@@ -466,11 +468,11 @@ class PremiumWatch:
             f"⭐ Faol Real Premium: {t['p72'] + t['p48'] + t['young']:,}",
             f"✅ Pishgan (48h+ / 72h+): {t['p72'] + t['p48']:,} / {t['p72']:,}",
             f"⏳ Pishmoqda (<48h): {t['young']:,}",
-            f"📥 Kirdi (1 soatda): +{joined:,}",
-            f"📤 Chiqib ketdi: -{left:,}",
             f"💫 Yulduzi o'chdi: -{off:,} | 🔥 Yondi: +{on:,}",
+            *self.cleanup.hourly_lines(*rng),
+            "",
             *self.ledger_lines(),
-        ])
+        ])[:4000]
 
     def day_report(self, since: float) -> Dict[str, Any]:
         """since dan beri kirganlar: link bilan / linksiz, Premium / oddiy (kirgan kun kesimida)."""
@@ -578,6 +580,7 @@ class PremiumWatch:
             while True:
                 try:
                     self.collect()
+                    self.cleanup.sync_exits()
                     queued = self.sync_queue()
                     if n % 10 == 0:
                         print(f"[ledger] {json.dumps({**self.ledger(), 'queue': queued})}", flush=True)
@@ -600,5 +603,6 @@ class PremiumWatch:
             except Exception as exc:
                 print(f"[link_scan] xato: {exc!r}", flush=True)
 
+        self.cleanup.start()
         for fn in (scan, alerts, tracked_once):
             threading.Thread(target=fn, daemon=True).start()
