@@ -243,7 +243,7 @@ class CleanupTest(unittest.TestCase):
         for name, want in (("7P21069_8014592", ("sevenpanel", 21069)), ("7Panel_21069", ("sevenpanel", 21069)),
                            ("SmmRz_5904_1511138", ("smmrz", 5904)), ("SnmSpeedPanel_2060", ("snmspeedpanel", 2060)),
                            ("P1X_750_334102", ("1xpanel", 750)), ("6674 SmmRz", ("smmrz", 6674)), ("newsite #42", ("newsite", 42)),
-                           ("Yengi", None), ("6154", None), ("Test TelekartSMM 1099", None)):
+                           ("Yengi", None), ("6154", ("sayt?", 6154)), ("Test TelekartSMM 1099", None)):
             self.assertEqual(parse_name(name), want, name)
 
     def test_renamed_link_is_credited_after_next_join(self):

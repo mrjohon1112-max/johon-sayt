@@ -52,7 +52,8 @@ def parse_name(name: Any) -> Optional[Tuple[str, int]]:
         if m:
             panel = codes[m.group(site)] if codes else m.group(site).lower()
             return ("sevenpanel" if panel == "7panel" else panel), int(m.group(sid))
-    return None
+    bare = re.fullmatch(r"\d{3,7}", str(name or "").strip())  # nomi faqat ID: sayt taxmin qilinmaydi
+    return ("sayt?", int(bare.group())) if bare else None
 
 
 H48, H72 = 48 * 3600, 72 * 3600
