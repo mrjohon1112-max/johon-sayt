@@ -159,11 +159,10 @@ def start_command_listener(bot: FailoverAutopilot16, cleaner: AntiRaidCleaner, t
                             if not tg.chat_id or chat_id == tg.chat_id:
                                 print(f"[cmd_bridge] Komanda qabul qilindi: {text} (chat_id={chat_id})", flush=True)
                                 if text.split()[0].split("@")[0] == "/nazorat":
-                                    reply = watch.report()
-                                    for part in split_message(watch.cleanup.link_report()):
-                                        tg.send(reply, chat_id=chat_id)
-                                        reply = part
+                                    for part in split_message(watch.summary()):
+                                        tg.send(part, chat_id=chat_id)
                                         time.sleep(1)
+                                    reply = None
                                 else:
                                     reply = bot.handle_command(text, dry_run=dry_run)
                                 if reply:

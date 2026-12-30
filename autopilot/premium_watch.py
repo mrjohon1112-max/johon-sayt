@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List
 
 from db_utils import DB_WRITE_LOCK, connect_sqlite
-from member_cleanup import MemberCleanup, api_check, split_message
+from member_cleanup import GONE_ERRORS, MemberCleanup, api_check, split_message
 
 TZ = timezone(timedelta(hours=5))
 MAIN_LINK = "https://t.me/+yN-ams4BCr84ZDRi"
@@ -390,7 +390,8 @@ class PremiumWatch:
                 cm = res.get("result") or {}
                 st, user = str(cm.get("status") or ""), cm.get("user") or {}
                 gone = st in ("left", "kicked") or (st == "restricted" and cm.get("is_member") is False)
-                if res.get("ok") and gone:
+                missing = any(x in str(res.get("description", "")).lower() for x in GONE_ERRORS)
+                if (res.get("ok") and gone) or missing:
                     c.execute("UPDATE user_joins SET status='left', left_ts=?, last_star_check_ts=? WHERE user_id=? AND status!='left'", (ts, ts, uid))
                     stats["left"] += 1
                 elif res.get("ok") and st and not user.get("is_premium"):
@@ -431,6 +432,33 @@ class PremiumWatch:
                     plan.setdefault(r["d"], [0, 0])[i] = r["n"]
         total = {k: sum(x[k] or 0 for x in links) for k in ("p72", "p48", "young", "gone", "star")}
         return {"total": total, "links": links, "plan": dict(sorted(plan.items()))}
+
+    def totals(self) -> Dict[str, int]:
+        """Faol Premium: kuzatuv boshlanishidan oldin va keyin kirganlarga bo'lingan."""
+        prem = "is_premium = 1 AND star_lost = 0"
+        with self._connect() as c:
+            r = c.execute(
+                f"SELECT SUM(status != 'left' AND {prem}) active, SUM(status != 'left' AND {prem} AND joined_ts >= ?) new, "
+                "SUM(joined_ts >= ? AND (is_premium = 1 OR star_lost = 1)) new_all, SUM(status != 'left') members FROM user_joins",
+                (self.started, self.started)).fetchone()
+            removed = c.execute("SELECT COUNT(*) FROM member_exit_log WHERE reason = 'bot_removed'").fetchone()[0]
+        out = {k: r[k] or 0 for k in r.keys()}
+        out.update(old=out["active"] - out["new"], removed=removed)
+        return out
+
+    def summary(self) -> str:
+        """/nazorat: faqat sonlar va SAYT #ID jadvali."""
+        t, x = self.stats()["total"], self.totals()
+        since = f"{datetime.fromtimestamp(self.started, TZ):%d.%m %H:%M}"
+        return "\n".join([
+            f"🛡 NAZORAT — {datetime.now(TZ):%d.%m %H:%M}",
+            f"⭐ Jami faol Real Premium: {x['active']:,}",
+            f"• {since} gacha kirgan: {x['old']:,}",
+            f"• {since} dan keyin kirgan: {x['new']:,}",
+            f"✅ Pishgan 48h+ / 72h+: {t['p72'] + t['p48']:,} / {t['p72']:,} | ⏳<48h: {t['young']:,}",
+            "",
+            *self.cleanup.source_table(),
+        ])
 
     def report(self) -> str:
         s, names = self.stats(), self._known_links()
@@ -601,6 +629,7 @@ class PremiumWatch:
                     queued = self.sync_queue()
                     if n % 10 == 0:
                         print(f"[ledger] {json.dumps({**self.ledger(), 'queue': queued})}", flush=True)
+                        print(f"[totals] {json.dumps({**self.totals(), 'telegram_members': self.tg._call('getChatMemberCount', {'chat_id': getattr(self.tg, 'group_id', '')}).get('result')})}", flush=True)
                     self.hourly_tick(time.time())
                     if n % 30 == 0:
                         print(f"[nazorat] {json.dumps(self.report(), ensure_ascii=False)}", flush=True)
@@ -615,8 +644,7 @@ class PremiumWatch:
         def tracked_once() -> None:
             try:
                 api_check(self.tg, [(o[0], o[1]) for o in MANUAL_ORDERS])
-                text = self.cleanup.link_report()
-                print(f"[link_report] belgilar={len(text)} qismlar={len(split_message(text))} {json.dumps(text[:1500], ensure_ascii=False)}", flush=True)
+                print(f"[summary] {json.dumps(self.summary(), ensure_ascii=False)}", flush=True)
                 self.scan_tracked()
                 time.sleep(120)  # restartdan keyingi update navbati bo'shasin
                 self.log_day_report()

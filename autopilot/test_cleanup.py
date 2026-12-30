@@ -176,7 +176,7 @@ class CleanupTest(unittest.TestCase):
         now = time.time()
         text = self.w.hourly_report(now + 1)
         for part in ("link +1 (⭐1) | username/linksiz +2 (⭐1)", "O'zi chiqdi: Premium 1 | oddiy 1",
-                     "▫️ smmrz #6674: +1 | 💫0 | 📤1 | 🧹0", "📤48s/72s: 1/1 | ♻️qoplandi/qoldi: 1/1", "blokdan yechildi: 0 ta", "FloodWait: yo‘q", "DRY_RUN (hech kim chiqarilmaydi) | navbatda 0"):
+                     "• smmrz #6674: 1 | 1 | 1", "blokdan yechildi: 0 ta", "FloodWait: yo‘q", "DRY_RUN (hech kim chiqarilmaydi) | navbatda 0"):
             self.assertIn(part, text)
 
     def test_blacklist_unbans_only_after_48_hours(self):
@@ -200,13 +200,50 @@ class CleanupTest(unittest.TestCase):
         with self.w._connect() as c:
             self.assertEqual(c.execute("SELECT COUNT(*) FROM banned_users").fetchone()[0], 1)
 
-    def test_link_report_lists_site_id_and_link_without_names(self):
-        self.event(1, "left", "member", link="https://t.me/+zzz")
-        self.event(2, "left", "member", link="https://t.me/+yN-ams4BCr84ZDRi")
-        text = self.c.link_report()
-        for part in ("Asosiy link #15553", "• https://t.me/+zzz: kirgan 1", "boshqa link"):
-            self.assertIn(part, text)
-        self.assertNotIn("u1", text)
+    def test_every_site_id_and_new_link_is_credited_in_real_time(self):
+        now = time.time()
+        with self.w._connect() as c:
+            c.execute("CREATE TABLE IF NOT EXISTS panel_orders (id INTEGER PRIMARY KEY, panel TEXT, service_id INTEGER, order_id TEXT, "
+                      "invite_link TEXT, link_name TEXT, qty INTEGER, remains INTEGER, status TEXT, created_at REAL)")
+            for panel, sid, oid, link in (("smmrz", 5904, "1", "https://t.me/+AAAAAAAAlong1"),
+                                          ("smmttop", 4443, "2", "https://t.me/+BBBBBBBBlong2"),
+                                          ("manual", 0, "MANUAL-SMMMAIN1002", "https://t.me/+CCCCCCCClong3")):
+                c.execute("INSERT INTO panel_orders (panel, service_id, order_id, invite_link) VALUES (?, ?, ?, ?)",
+                          (panel, sid, oid, f"{link}#{oid}"))
+        links = {"smmrz #5904": "https://t.me/+AAAAAAAA...", "smmttop #4443": "https://t.me/+BBBBBBBBlong2",
+                 "smmmain #1002": "https://t.me/+CCCCCCCClong3", "newsite #42": "https://t.me/+DDDDDDDD...",
+                 "LordOfPanels #15553": "https://t.me/+yN-ams4BCr84ZDRi"}
+
+        def join(uid, site, link):
+            upd = {"chat_member": {"chat": {"id": -100}, "from": {"id": uid}, "old_chat_member": {"status": "left"},
+                                   "new_chat_member": {"status": "member", "user": {"id": uid, "is_premium": True}},
+                                   "invite_link": {"invite_link": link, "name": "newsite #42" if site == "newsite #42" else ""}}}
+            self.w.on_update(upd)
+            self.cleaner.handle_update(upd)
+
+        for n, (site, link) in enumerate(links.items()):
+            join(100 + n, site, link)
+        for n in range(len(links)):  # har manbaning a'zosi yulduzini yo'qotadi
+            with self.w._connect() as c:
+                c.execute("UPDATE user_joins SET is_premium = 0, star_lost = 1, star_lost_ts = ? WHERE user_id = ?", (now + 5, 100 + n))
+        table = "\n".join(self.c.source_table())
+        for site in links:
+            self.assertIn(f"• {site}: 1 | 1 | 1", table)  # kerak 2, qoplandi 1
+        for n, (site, link) in enumerate(links.items()):
+            join(200 + n, site, link)
+        table = "\n".join(self.c.source_table())
+        for site in links:
+            self.assertIn(f"• {site}: 1 | 2 | 0", table)
+        for bad in ("boshqa link", "noma'lum", "https://"):
+            self.assertNotIn(bad, table)
+        self.assertIn("SAYT #ID", self.w.summary())
+
+    def test_member_not_found_leaves_the_queue(self):
+        self.real()
+        self.star_lost(1)
+        self.tg.fail = {"getChatMember": "Bad Request: member not found"}
+        self.assertEqual((self.c.step(), self.c.queue_size(), self.status(1)), (0, 0, "left"))
+        self.assertEqual(self.tg.did("banChatMember"), [])
 
     def test_hourly_tick_sends_once(self):
         end = time.time() - time.time() % 3600

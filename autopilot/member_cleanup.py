@@ -14,6 +14,7 @@ aniq tasdiqlangan a'zogina chiqariladi. Xato/timeout/FloodWait bo'lsa chiqarilma
 import json
 import math
 import os
+import re
 import threading
 import time
 import urllib.parse
@@ -26,7 +27,11 @@ from db_utils import DB_WRITE_LOCK
 DEFAULTS = {"BATCH": 10, "PAUSE": 3, "BATCH_PAUSE": 60, "HOURLY_LIMIT": 100, "DAILY_LIMIT": 1000}
 LINKLESS, UNKNOWN, OTHER = ("username/linksiz", 0), ("noma'lum", 0), ("boshqa link", 0)
 MAIN_LINK = "https://t.me/+yN-ams4BCr84ZDRi"
-MAIN_SOURCE = ("Asosiy link", 15553)
+MAIN_SOURCE = ("LordOfPanels", 15553)  # asosiy link; 15553 - LordOfPanels Premium servisi
+GONE_ERRORS = ("member not found", "participant_id_invalid")  # Telegram: bu odam guruhda yo'q
+# yangi sayt/link uchun kod o'zgartirmasdan: Telegram'da link nomini "sayt #ID" qilib qo'yish kifoya
+NAME_RULE = re.compile(r"^\s*([A-Za-z][\w.\-]*)\s*#\s*(\d{1,7})\b")
+MANUAL_RULE = re.compile(r"^MANUAL-([A-Za-z]+?)(\d+)$")
 H48, H72 = 48 * 3600, 72 * 3600
 BAN_HOURS = 48
 
@@ -35,6 +40,9 @@ def source_of(link: Optional[str], oid: str, orders: Dict[str, Tuple[str, int]],
     """(sayt, servis ID), zakaz raqami. link=None -> ma'lumot yo'q, link='' -> linksiz kirgan."""
     if link == "":
         return LINKLESS, ""
+    if link and link.rstrip("….") != link:  # Telegram qisqartirgan link -> to'liq linkiga moslaymiz
+        base = link.rstrip("….")
+        link = next((k for k in [MAIN_LINK, *reversed(list(links))] if k.startswith(base)), link)
     if link == MAIN_LINK:
         return MAIN_SOURCE, ""
     if oid in orders:
@@ -101,13 +109,47 @@ class MemberCleanup:
         return rows
 
     def _order_maps(self) -> Tuple[Dict[str, Tuple[str, int]], Dict[str, Any]]:
-        orders, links = {}, {}
+        """Bazadagi BARCHA link -> (sayt, ID) bog'lanishlari; har chaqiriqda qayta o'qiladi."""
+        orders: Dict[str, Tuple[str, int]] = {}
+        links: Dict[str, Any] = {}
+
+        def add(link: Any, panel: Any, sid: Any, oid: Any = "") -> None:
+            link = str(link or "").split("#", 1)[0]
+            if not link.startswith("http") or not str(panel or "").strip():
+                return
+            src = (str(panel).strip().lower(), int(sid or 0))
+            links.pop(link, None)  # eng so'nggisi oxirida turadi
+            links[link] = (src, str(oid or ""))
+
         with self.w._connect() as c:
-            if c.execute("SELECT 1 FROM sqlite_master WHERE name = 'panel_orders'").fetchone():
+            have = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+            # nomi "sayt #ID" bo'lgan linklar (panel zakazi bo'lsa, u ustun)
+            for r in c.execute("SELECT link, name FROM watch_links ORDER BY first_seen"):
+                m = NAME_RULE.match(str(r["name"] or ""))
+                if m:
+                    add(r["link"], m.group(1), m.group(2))
+            if "private_invite_links" in have:
+                for r in c.execute("SELECT link_key, invite_link FROM private_invite_links ORDER BY created_ts"):
+                    panel, _, sid = str(r["link_key"]).rpartition("_")
+                    if sid.isdigit():
+                        add(r["invite_link"], panel, sid)
+            if "big5_runtime_meta" in have:
+                for r in c.execute("SELECT k, v FROM big5_runtime_meta WHERE k LIKE 'slot_link_%:%'"):
+                    panel, _, sid = str(r["k"])[len("slot_link_"):].partition(":")
+                    if sid.isdigit():
+                        add(r["v"], panel, sid)
+            if "legacy_365d_orders" in have:
+                for r in c.execute("SELECT panel_key, service_id, order_id, invite_link FROM legacy_365d_orders ORDER BY created_at"):
+                    add(r["invite_link"], r["panel_key"], r["service_id"], r["order_id"])
+                    orders[str(r["order_id"])] = (str(r["panel_key"]).lower(), int(r["service_id"] or 0))
+            if "panel_orders" in have:
                 for p in c.execute("SELECT panel, service_id, order_id, invite_link FROM panel_orders ORDER BY id"):
-                    src = (str(p["panel"]), int(p["service_id"] or 0))
-                    orders[str(p["order_id"])] = src
-                    links[str(p["invite_link"]).split("#", 1)[0]] = (src, str(p["order_id"]))
+                    panel, sid = str(p["panel"]), int(p["service_id"] or 0)
+                    m = MANUAL_RULE.match(str(p["order_id"])) if panel == "manual" else None
+                    if m:
+                        panel, sid = m.group(1).lower(), int(m.group(2))
+                    add(p["invite_link"], panel, sid, p["order_id"])
+                    orders[str(p["order_id"])] = (panel, sid)
         return orders, links
 
     def _log_exit(self, rows: List[Dict[str, Any]], reason: str, ts: Optional[float] = None) -> None:
@@ -261,7 +303,11 @@ class MemberCleanup:
         cm = res.get("result") or {}
         st, user = str(cm.get("status") or ""), cm.get("user") or {}
         now = time.time()
-        if not res.get("ok") or not st or int(user.get("id") or 0) != uid:
+        if any(x in str(res.get("description", "")).lower() for x in GONE_ERRORS):
+            # allaqachon guruhda yo'q: navbatdan chiqadi (vaqti noma'lum -> yulduz o'chgan vaqt)
+            with DB_WRITE_LOCK, self.w._connect() as c:
+                c.execute("UPDATE user_joins SET status = 'left', left_ts = star_lost_ts WHERE user_id = ?", (uid,))
+        elif not res.get("ok") or not st or int(user.get("id") or 0) != uid:
             self._skip(uid, 3600, "tekshirib bo'lmadi")
         elif st in ("left", "kicked") or (st == "restricted" and cm.get("is_member") is False):
             with DB_WRITE_LOCK, self.w._connect() as c:
@@ -429,13 +475,6 @@ class MemberCleanup:
             out.setdefault(src, Counter()).update(v)
         return out
 
-    @staticmethod
-    def _totals(v: Counter) -> str:
-        mult = float(os.environ.get("COMP_MULTIPLIER", "") or 2)
-        rest = max(0, math.ceil(v["lost"] * mult) - v["covered"])
-        return (f"kirgan {v['joined']:,} | 💫48s/72s: {v['star48']:,}/{v['star72']:,} | 📤48s/72s: {v['left48']:,}/{v['left72']:,}"
-                f" | ♻️qoplandi/qoldi: {v['covered']:,}/{rest:,} | 🧹navbat: {v['queue']:,}")
-
     def hourly_lines(self, a: float, b: float) -> List[str]:
         with self.w._connect() as c:
             j = c.execute(
@@ -454,24 +493,24 @@ class MemberCleanup:
         admin = ex.get(("admin", 1), 0) + ex.get(("admin", 0), 0)
         if admin:
             out.append(f"👮 Admin chiqargan: {admin:,}")
-        out += ["", "🗂 SAYT #ID (1 soat ➜ jami; 💫o'chdi 📤chiqdi)"]
-        for src, v in sorted(self._by_source(self.breakdown(a, b)).items(), key=lambda kv: -kv[1]["joined"]):
-            out += [f"▫️ {label(src)}: +{v['h_joined']:,} | 💫{v['h_star']:,} | 📤{v['h_left']:,} | 🧹{v['h_clean']:,}",
-                    f"   {self._totals(v)}"]
+        out += ["", *self.source_table()]
         state = "DRY_RUN (hech kim chiqarilmaydi)" if dry_run() else "YOQILGAN (faqat oldin Premium, yulduzi o'chgan)"
         out += ["", f"🤖 FloodWait: {'yo‘q' if not fl[0] else f'{fl[0]} marta (eng uzun {fl[1]:.0f}s)'}",
                 f"🧹 Tozalash: {state}{' — TO‘XTAGAN: ' + self.stopped if self.stopped else ''} | navbatda {self.queue_size():,}"]
         return out
 
-    def link_report(self) -> str:
-        """/nazorat: har bir SAYT #ID va uning har bir linki."""
-        data = self.breakdown(0, 0)
-        out = ["🗂 SAYT → ID → SILKA (48s/72s = kirgandan keyin shu muddat ichida)"]
-        for src, total in sorted(self._by_source(data).items(), key=lambda kv: -kv[1]["joined"]):
-            out += ["", f"▪️ {label(src)} — {self._totals(total)}"]
-            links = sorted(((k[1], v) for k, v in data.items() if k[0] == src and k[1]), key=lambda kv: -kv[1]["joined"])
-            out += [f"• {link}: {self._totals(v)}" for link, v in links]
-        return "\n".join(out)
+    def source_table(self) -> List[str]:
+        """SAYT #ID | yo'qotilgan | qoplandi | qoldi (faqat sonlar)."""
+        mult = float(os.environ.get("COMP_MULTIPLIER", "") or 2)
+        rows = []
+        for src, v in self._by_source(self.breakdown(0, 0)).items():
+            if v["lost"] or v["covered"]:
+                rows.append((src, v["lost"], v["covered"], max(0, math.ceil(v["lost"] * mult) - v["covered"])))
+        rows.sort(key=lambda r: (-r[3], -r[1], -r[2]))
+        out = [f"🗂 SAYT #ID: yo'qotilgan | qoplandi | qoldi (×{mult:g})"]
+        out += [f"• {label(s)}: {l:,} | {c:,} | {r:,}" for s, l, c, r in rows] or ["• yo'q"]
+        out.append(f"Σ Jami: {sum(r[1] for r in rows):,} | {sum(r[2] for r in rows):,} | {sum(r[3] for r in rows):,}")
+        return out
 
 
 def split_message(text: str, size: int = 3800) -> List[str]:
