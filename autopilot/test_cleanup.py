@@ -274,6 +274,32 @@ class CleanupTest(unittest.TestCase):
                                                         "new_chat_member": {"status": "member", "user": {"id": uid, "is_premium": True}}}})
         self.assertIn("• newsite #7: 0 | 2 | 0", "\n".join(self.c.source_table()))
 
+    def test_panel_audit_dedupes_orders_and_counts_losses(self):
+        from unittest import mock
+        import panel_audit
+        with self.w._connect() as c:
+            c.execute("CREATE TABLE IF NOT EXISTS panel_orders (id INTEGER PRIMARY KEY, panel TEXT, service_id INTEGER, order_id TEXT, "
+                      "invite_link TEXT, qty INTEGER, charge REAL, status TEXT, created_at REAL, link_name TEXT)")
+            c.execute("CREATE TABLE IF NOT EXISTS failover_orders (order_id TEXT, farm_name TEXT, service_id INTEGER, quantity INTEGER, cost_usd REAL, sent_ts REAL)")
+            c.execute("INSERT INTO panel_orders VALUES (1, '1xpanel', 750, '11', 'https://t.me/+one#11', 100, 1.0, 'Pending', 5, 'x')")
+            c.execute("INSERT INTO failover_orders VALUES ('11', '2. 1xPanel', 750, 100, 1.0, 5)")
+            c.execute("INSERT INTO failover_orders VALUES ('12', '2. 1xPanel', 751, 50, 0.5, 6)")
+            c.execute("INSERT INTO failover_orders VALUES ('13', 'SmmMain', 1, 999, 9, 6)")
+        self.event(1, "left", "member", link="https://t.me/+one")
+        self.event(2, "left", "member", link="https://t.me/+one")
+        self.event(2, "member", "left")
+
+        def post(url, key, p):
+            if p["action"] == "status":
+                return {"11": {"status": "Partial", "charge": "0.8", "remains": "20", "currency": "USD"}}
+            return {"balance": "3"} if p["action"] == "balance" else []
+
+        farm = [{"id": "f02", "name": "2. 1xPanel", "url": "https://x/api", "key": "k"}]
+        with mock.patch.object(panel_audit, "load_configured_farms", return_value=farm):
+            t = panel_audit.audit(self.w, post)["total"]
+        self.assertEqual((t["orders"], t["qty"], t["api_charge"], t["delivered"], t["noapi_cost"]), (2, 150, 0.8, 80, 0.5))
+        self.assertEqual((t["premium"], t["left"], t["alive"]), (2, 1, 1))
+
     def test_member_not_found_leaves_the_queue(self):
         self.real()
         self.star_lost(1)
