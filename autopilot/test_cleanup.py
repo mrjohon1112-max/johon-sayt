@@ -315,6 +315,29 @@ class CleanupTest(unittest.TestCase):
         self.w.set_tg_premium(" 430 000")
         self.assertIn("≈430,000 → qoldi 220,000", "\n".join(self.w.target_lines(1)))
 
+    def test_gap_audit_lists_unrecognised_links_unknown_members_and_unlinked_orders(self):
+        from unittest import mock
+        import gap_audit
+        with self.w._connect() as c:
+            c.execute("CREATE TABLE IF NOT EXISTS failover_orders (order_id TEXT, farm_id TEXT, farm_name TEXT, service_id INTEGER, quantity INTEGER, is_premium INTEGER, cost_usd REAL, sent_ts REAL, tier TEXT, status TEXT, link_revoked INTEGER)")
+            c.execute("INSERT INTO failover_orders (order_id, farm_name, service_id, quantity) VALUES ('5', '2. 1xPanel [30d]', 750, 100)")
+        self.event(1, "left", "member", link="https://t.me/+zzz")
+        self.star_lost(2)
+
+        def post(url, key, p):
+            if p["action"] == "services":
+                return [{"service": 750, "name": "Premium Members"}]
+            return {"5": {"status": "Completed"}} if p["action"] == "status" else {"error": "x"}
+
+        farm = [{"name": "2. 1xPanel", "url": "https://1xpanel.com/api/v2", "key": "k"}]
+        with mock.patch.object(gap_audit, "load_configured_farms", return_value=farm):
+            r = gap_audit.order_gaps(self.w, post)
+        g = r["groups"][0]
+        self.assertEqual((g["panel"], g["sid"], g["kind"], g["ids"], g["no_api"]), ("1xpanel", 750, "premium", ["5"], 0))
+        s = gap_audit.link_stats(self.w)
+        self.assertEqual((s["links"][0]["source"], s["links"][0]["premium"], s["links"][0]["remaining"]), ("boshqa link", 1, 1))
+        self.assertEqual(sum(x.get("star_lost", 0) for x in s["unknown"]), 1)
+
     def test_member_not_found_leaves_the_queue(self):
         self.real()
         self.star_lost(1)

@@ -14,6 +14,7 @@ from typing import Any, Dict, List
 
 from db_utils import DB_WRITE_LOCK, connect_sqlite
 from member_cleanup import GONE_ERRORS, MemberCleanup, api_check, label as source_label, split_message
+from gap_audit import log_gaps
 
 TZ = timezone(timedelta(hours=5))
 MAIN_LINK = "https://t.me/+yN-ams4BCr84ZDRi"
@@ -736,6 +737,7 @@ class PremiumWatch:
                 print(f"[summary] {json.dumps(self.summary(), ensure_ascii=False)}", flush=True)
                 print(f"[unmapped] {json.dumps(self.cleanup.unmapped(), ensure_ascii=False)}", flush=True)
                 self.send_sample()
+                log_gaps(self)
                 self.scan_tracked()
                 time.sleep(120)  # restartdan keyingi update navbati bo'shasin
                 self.log_day_report()
