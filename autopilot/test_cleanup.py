@@ -360,6 +360,25 @@ class CleanupTest(unittest.TestCase):
         group_purge.run(self.w, sleep=lambda x: None)
         self.assertEqual((len(sent), len(asked)), before)
 
+    def test_loss_alert_fires_once_and_catches_every_kind_of_exit(self):
+        os.environ["LOSS_ALERT_MIN"] = "3"
+        self.addCleanup(os.environ.pop, "LOSS_ALERT_MIN", None)
+        self.event(1, "left", "member", link="https://t.me/+abc")
+        self.event(2, "left", "member", premium=False)
+        self.event(3, "left", "member")
+        self.event(1, "member", "left", link=None)
+        self.event(2, "member", "kicked", premium=False, actor=999)
+        self.assertEqual(self.w.loss_alert(time.time() + 1), "")  # 2 ta: chegaradan past
+        gone = {"chat_member": {"chat": {"id": -100}, "from": {"id": 3}, "old_chat_member": {"status": "restricted", "is_member": True},
+                                "new_chat_member": {"status": "restricted", "is_member": False, "user": {"id": 3, "is_premium": True}}}}
+        self.w.on_update(gone)
+        self.cleaner.handle_update(gone)
+        self.assertEqual(self.status(3), "left")
+        text = self.w.loss_alert(time.time() + 1)
+        for part in ("-3", "Chiqib ketdi: 3 (⭐2 | oddiy 1)", "+3 / -3 = +0", "boshqa link"):
+            self.assertIn(part, text)
+        self.assertEqual(self.w.loss_alert(time.time() + 2), "")
+
     def test_member_not_found_leaves_the_queue(self):
         self.real()
         self.star_lost(1)

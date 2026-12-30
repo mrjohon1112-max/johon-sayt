@@ -279,7 +279,10 @@ class MemberCleanup:
         new = cm.get("new_chat_member") or {}
         user = new.get("user") or {}
         uid = int(user.get("id") or 0)
-        if not uid or str(new.get("status")) not in ("left", "kicked") or old in ("left", "kicked") or self.is_own_removal(upd):
+        st = str(new.get("status"))
+        gone = st in ("left", "kicked") or (st == "restricted" and new.get("is_member") is False)
+        was_out = old in ("left", "kicked") or (old == "restricted" and (cm.get("old_chat_member") or {}).get("is_member") is False)
+        if not uid or not gone or was_out or self.is_own_removal(upd):
             return
         actor = int((cm.get("from") or {}).get("id") or uid)
         rows = self._rows("u.user_id = ?", (uid,))
@@ -287,7 +290,7 @@ class MemberCleanup:
             rows = [{"user_id": uid, "link": None, "src": UNKNOWN, "oid": ""}]
         rows[0]["username"] = user.get("username") or rows[0].get("username")
         rows[0]["is_premium"] = user.get("is_premium") or rows[0].get("is_premium")
-        self._log_exit(rows[:1], "left" if actor == uid else "admin", time.time())
+        self._log_exit(rows[:1], "left" if actor == uid else "admin", float(cm.get("date") or time.time()))
 
     # ---------------- tozalash ----------------
     def flood(self, seconds: float, source: str) -> None:

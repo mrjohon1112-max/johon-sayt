@@ -15,7 +15,6 @@ from typing import Any, Dict, List
 from db_utils import DB_WRITE_LOCK, connect_sqlite
 from member_cleanup import GONE_ERRORS, MemberCleanup, api_check, label as source_label, split_message
 import group_purge
-from gap_audit import log_gaps
 
 TZ = timezone(timedelta(hours=5))
 MAIN_LINK = "https://t.me/+yN-ams4BCr84ZDRi"
@@ -587,6 +586,47 @@ class PremiumWatch:
             out += ["", "🗂 MANBALAR, 1 soat (+kirdi / -chiqdi):", *top]
         return "\n".join(out)
 
+    def loss_alert(self, now: float, sample: bool = False) -> str:
+        """Oxirgi LOSS_ALERT_MINUTES ichida LOSS_ALERT_MIN+ minus bo'lsa darhol xabar; bir hodisa ikki marta sanalmaydi."""
+        minutes = int(os.environ.get("LOSS_ALERT_MINUTES", "") or 15)
+        limit = int(os.environ.get("LOSS_ALERT_MIN", "") or 20)
+        with self._connect() as c:
+            r = c.execute("SELECT v FROM watch_meta WHERE k = 'loss_alert'").fetchone()
+        since = max(now - minutes * 60, 0 if sample or not r else float(r[0]))
+        with self._connect() as c:
+            exits = c.execute("SELECT user_id, is_premium, site, service_id FROM member_exit_log "
+                              "WHERE reason IN ('left', 'admin') AND ts >= ? AND ts < ?", (since, now)).fetchall()
+            joined, joined_prem = c.execute(
+                "SELECT COUNT(*), COALESCE(SUM(is_premium = 1 OR star_lost = 1), 0) FROM user_joins WHERE joined_ts >= ? AND joined_ts < ?",
+                (since, now)).fetchone()
+        left = {x["user_id"]: x for x in exits}
+        where = "u.user_id IN (SELECT user_id FROM user_joins WHERE star_lost = 1 AND star_lost_ts >= %f AND star_lost_ts < %f)"
+        stars = [x for x in self.cleanup._rows(where % (since, now), ()) if x["user_id"] not in left]
+        total = len(left) + len(stars)
+        if not sample and total < limit:
+            return ""
+        prem = sum(int(bool(x["is_premium"])) for x in left.values())
+        src = Counter((x["site"], x["service_id"]) for x in left.values()) + Counter(x["src"] for x in stars)
+        text = "\n".join([
+            f"{'🧪 NAMUNA' if sample else '🚨 MINUS OGOHLANTIRISH'} | {datetime.fromtimestamp(now, TZ):%d.%m %H:%M}",
+            f"Oxirgi {max(1, round((now - since) / 60))} daqiqa: -{total:,}",
+            f"• Chiqib ketdi: {len(left):,} (⭐{prem:,} | oddiy {len(left) - prem:,})",
+            f"• Yulduzi o'chgani aniqlandi: {len(stars):,}",
+            "", "📍 Minus manbalari:",
+            *([f"• {source_label(s)}: -{n:,}" for s, n in src.most_common(5)] or ["• yo'q"]),
+            "",
+            f"↕️ Sof o'zgarish: +{joined:,} / -{len(left):,} = {joined - len(left):+,}",
+            f"⭐ Premium: +{joined_prem:,} / -{prem + len(stars):,} = {joined_prem - prem - len(stars):+,}",
+        ])
+        chat = self._alert_chat()
+        if not chat or not self.tg._call("sendMessage", {"chat_id": chat, "text": text}).get("ok"):
+            return ""
+        if not sample:
+            with DB_WRITE_LOCK, self._connect() as c:
+                c.execute("INSERT OR REPLACE INTO watch_meta VALUES ('loss_alert', ?)", (str(now),))
+        print(f"[loss_alert] sample={sample} {json.dumps(text, ensure_ascii=False)}", flush=True)
+        return text
+
     def _top_sources(self, a: float, b: float, limit: int = 5) -> List[str]:
         """Oxirgi soatda eng faol SAYT #ID lar: Premium kirgan / yo'qotilgan."""
         window = (float(a), float(b))
@@ -721,6 +761,7 @@ class PremiumWatch:
                     if n % 10 == 0:
                         print(f"[ledger] {json.dumps({**self.ledger(), 'queue': queued})}", flush=True)
                         print(f"[totals] {json.dumps({**self.totals(), 'telegram_members': self.tg._call('getChatMemberCount', {'chat_id': getattr(self.tg, 'group_id', '')}).get('result')})}", flush=True)
+                    self.loss_alert(time.time())
                     self.hourly_tick(time.time())
                     if n % 30 == 0:
                         print(f"[nazorat] {json.dumps(self.report(), ensure_ascii=False)}", flush=True)
@@ -738,7 +779,11 @@ class PremiumWatch:
                 print(f"[summary] {json.dumps(self.summary(), ensure_ascii=False)}", flush=True)
                 print(f"[unmapped] {json.dumps(self.cleanup.unmapped(), ensure_ascii=False)}", flush=True)
                 self.send_sample()
-                log_gaps(self)
+                with self._connect() as c:
+                    sent = c.execute("SELECT 1 FROM watch_meta WHERE k = 'loss_sample'").fetchone()
+                if not sent and self.loss_alert(time.time(), sample=True):
+                    with DB_WRITE_LOCK, self._connect() as c:
+                        c.execute("INSERT OR REPLACE INTO watch_meta VALUES ('loss_sample', ?)", (str(time.time()),))
                 self.scan_tracked()
                 time.sleep(120)  # restartdan keyingi update navbati bo'shasin
                 self.log_day_report()
