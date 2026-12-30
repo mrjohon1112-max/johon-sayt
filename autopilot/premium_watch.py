@@ -614,6 +614,36 @@ class PremiumWatch:
             with DB_WRITE_LOCK, self._connect() as c:
                 c.execute("INSERT OR REPLACE INTO watch_meta VALUES ('hourly_sample_v2', ?)", (str(time.time()),))
 
+    def sample_check(self, size: int = 2000, pause: float = 0.07) -> Dict[str, Any]:
+        """Faqat o'qish: bazadagi "faol Premium" lardan tasodifiy namunani Telegram'da tekshiradi."""
+        active = "status != 'left' AND is_premium = 1 AND star_lost = 0"
+        now = time.time()
+        with self._connect() as c:
+            ids = [r[0] for r in c.execute(f"SELECT user_id FROM user_joins WHERE {active} ORDER BY RANDOM() LIMIT ?", (size,))]
+            r = c.execute(f"SELECT COUNT(*) n, COUNT(DISTINCT user_id) uniq, SUM(last_star_check_ts > ?) d1, "
+                          f"SUM(last_star_check_ts > ?) d2, SUM(last_star_check_ts = 0) never FROM user_joins WHERE {active}",
+                          (now - 86400, now - 2 * 86400)).fetchone()
+        out: Counter = Counter()
+        for uid in ids:
+            res = self.tg.get_chat_member(uid)
+            wait = (res.get("parameters") or {}).get("retry_after")
+            if wait:
+                time.sleep(float(wait) + 1)
+                res = self.tg.get_chat_member(uid)
+            cm = res.get("result") or {}
+            st = str(cm.get("status") or "")
+            if st in ("left", "kicked") or (st == "restricted" and cm.get("is_member") is False) \
+                    or any(x in str(res.get("description", "")).lower() for x in GONE_ERRORS):
+                out["guruhda_yoq"] += 1
+            elif not res.get("ok") or not st:
+                out["tekshirilmadi"] += 1
+            else:
+                out["premium" if (cm.get("user") or {}).get("is_premium") else "yulduzsiz"] += 1
+            time.sleep(pause)
+        count = self.tg._call("getChatMemberCount", {"chat_id": getattr(self.tg, "group_id", "")}).get("result")
+        return {"db_active_premium": r["n"], "unique": r["uniq"], "checked_24h": r["d1"] or 0, "checked_48h": r["d2"] or 0,
+                "never_checked": r["never"] or 0, "sample": len(ids), **out, "telegram_members": count}
+
     def probe(self, hours: int = 10) -> None:
         """Bir martalik: oxirgi N soatda har bir panel/servisning soatbay kirishlari va ochiq zakazlari logga."""
         now = time.time()
@@ -690,7 +720,7 @@ class PremiumWatch:
                 print(f"[summary] {json.dumps(self.summary(), ensure_ascii=False)}", flush=True)
                 print(f"[unmapped] {json.dumps(self.cleanup.unmapped(), ensure_ascii=False)}", flush=True)
                 self.send_sample()
-                log_audit(self)
+                print(f"[sample_check] {json.dumps(self.sample_check())}", flush=True)
                 self.scan_tracked()
                 time.sleep(120)  # restartdan keyingi update navbati bo'shasin
                 self.log_day_report()
