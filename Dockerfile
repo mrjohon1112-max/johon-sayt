@@ -16,6 +16,11 @@ WORKDIR /app
 RUN apt-get update \
   && apt-get install -y --no-install-recommends python3 ca-certificates \
   && rm -rf /var/lib/apt/lists/*
+# bir martalik guruh tozalash (userbot) uchun
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends python3-pip \
+  && pip install --no-cache-dir --break-system-packages telethon==1.46.0 \
+  && rm -rf /var/lib/apt/lists/*
 ENV NODE_ENV=production HOST=0.0.0.0 PORT=8080
 COPY --from=build --chown=node:node /app/.output ./.output
 COPY --from=build --chown=node:node /app/autopilot ./autopilot

@@ -384,6 +384,44 @@ class CleanupTest(unittest.TestCase):
         self.c.sync_exits()
         self.assertEqual(self.w.loss_alert(time.time() + 3), "")
 
+    def test_userbot_purge_stays_below_cutoff_waits_floodwait_and_needs_rights(self):
+        import asyncio
+        from types import SimpleNamespace as NS
+        import userbot_purge
+        asked, waits = [], []
+
+        class Flood(Exception):
+            seconds = 7
+
+        class Client:
+            admin, flooded = True, False
+
+            async def get_permissions(self, e, who):
+                return NS(is_admin=self.admin, delete_messages=self.admin)
+
+            async def delete_messages(self, e, ids, revoke):
+                if not self.flooded:
+                    self.flooded = True
+                    raise Flood()
+                asked.extend(ids)
+                return [NS(pts_count=len(ids))]
+
+            async def get_messages(self, e, max_id, limit):
+                return []
+
+        async def sleep(x):
+            waits.append(x)
+
+        state = lambda: {"cutoff": 250, "next": 250, "deleted": 0, "done": ""}
+        s = asyncio.run(userbot_purge.purge(Client(), "g", self.w, state(), sleep))
+        self.assertEqual((s["done"], s["deleted"], s["remaining"], max(asked), min(asked)), ("complete", 250, 0, 250, 1))
+        self.assertIn(8, waits)
+        c = Client()
+        c.admin = False
+        asked.clear()
+        self.assertEqual(asyncio.run(userbot_purge.purge(c, "g", self.w, state(), sleep))["done"], "no_rights")
+        self.assertEqual(asked, [])
+
     def test_member_not_found_leaves_the_queue(self):
         self.real()
         self.star_lost(1)

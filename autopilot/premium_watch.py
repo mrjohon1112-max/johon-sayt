@@ -15,6 +15,7 @@ from typing import Any, Dict, List
 from db_utils import DB_WRITE_LOCK, connect_sqlite
 from member_cleanup import GONE_ERRORS, MemberCleanup, api_check, label as source_label, split_message
 import group_purge
+import userbot_purge
 
 TZ = timezone(timedelta(hours=5))
 MAIN_LINK = "https://t.me/+yN-ams4BCr84ZDRi"
@@ -795,6 +796,7 @@ class PremiumWatch:
         def purge() -> None:
             try:
                 group_purge.run(self)
+                userbot_purge.run(self)
             except Exception as exc:
                 print(f"[purge] xato: {exc!r}", flush=True)
 
