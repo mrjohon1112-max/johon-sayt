@@ -378,6 +378,11 @@ class CleanupTest(unittest.TestCase):
         for part in ("-3", "Chiqib ketdi: 3 (⭐2 | oddiy 1)", "+3 / -3 = +0", "boshqa link"):
             self.assertIn(part, text)
         self.assertEqual(self.w.loss_alert(time.time() + 2), "")
+        with self.w._connect() as c:  # skaner topgan eski chiqishlar "hozirgi minus" emas
+            for uid in range(50, 60):
+                c.execute("INSERT INTO user_joins (user_id, joined_ts, is_premium, status, left_ts) VALUES (?, 1, 0, 'left', ?)", (uid, time.time()))
+        self.c.sync_exits()
+        self.assertEqual(self.w.loss_alert(time.time() + 3), "")
 
     def test_member_not_found_leaves_the_queue(self):
         self.real()

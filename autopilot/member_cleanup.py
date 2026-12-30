@@ -190,7 +190,7 @@ class MemberCleanup:
         """Eventsiz (skaner topgan) yoki eski chiqishlarni ham jurnalga yozadi."""
         rows = self._rows("u.status = 'left' AND u.left_ts > 0 AND NOT EXISTS (SELECT 1 FROM member_exit_log e "
                           "WHERE e.user_id = u.user_id AND e.ts >= u.left_ts - 600)", ())
-        self._log_exit(rows, "left")
+        self._log_exit(rows, "scan")  # chiqqan vaqti noma'lum: darhol ogohlantirishga kirmaydi
 
     def is_own_removal(self, upd: Dict[str, Any]) -> bool:
         cm = upd.get("chat_member") or {}
