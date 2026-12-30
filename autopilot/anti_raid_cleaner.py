@@ -450,7 +450,7 @@ class AntiRaidCleaner:
                         if uid:
                             fname = f"{u.get('first_name', '')} {u.get('last_name', '')}".strip()
                             uname = str(u.get("username", "") or "")
-                            self._record_join(uid, uname, fname, now_ts, is_premium=bool(u.get("is_premium")))
+                            self._record_join(uid, uname, fname, float(msg.get("date") or now_ts), is_premium=bool(u.get("is_premium")))
 
                 if left_member and isinstance(left_member, dict):
                     l_res = self._record_leave(left_member, now_ts, dry_run=dry_run)
@@ -482,7 +482,7 @@ class AntiRaidCleaner:
                 if old_st in ("left", "kicked") and (new_st == "member" or (new_st == "restricted" and cm["new_chat_member"].get("is_member"))):
                     fname = f"{u.get('first_name', '')} {u.get('last_name', '')}".strip()
                     uname = str(u.get("username", "") or "")
-                    self._record_join(uid, uname, fname, now_ts, is_premium=bool(u.get("is_premium")))
+                    self._record_join(uid, uname, fname, float(cm.get("date") or now_ts), is_premium=bool(u.get("is_premium")))
                 elif new_st in ("left", "kicked") and old_st in ("member", "restricted"):
                     l_res = self._record_leave(u, now_ts, dry_run=dry_run)
                     if l_res:

@@ -176,8 +176,8 @@ class CleanupTest(unittest.TestCase):
         self.assertEqual((log[3]["site"], log[3]["invite_link"], log[3]["is_premium"]), ("username/linksiz", None, 0))
         now = time.time()
         text = self.w.hourly_report(now + 1)
-        for part in ("➕ Kirdi: +2 (link: 1 | @username: 1)", "➖ Chiqdi: -1 (o'zi chiqqan: 1 | yulduzi o'chgan: 0)",
-                     "🧹 Tozalandi: 0 ta", "• 48s: -1", "• 72s: -1", "~", "• smmrz #6674: -1 (qoldi 1)"):
+        for part in ("➕ Kirdi Premium: +2 (link: 1 | @username: 1)", "👤 Kirdi oddiy: +1", "/ 650,000", "≈423,569", "➖ Chiqdi: -1 (o'zi chiqqan: 1 | yulduzi o'chgan: 0)",
+                     "🧹 Tozalandi: 0 ta", "24s -1 | 48s -1 | 72s -1", "~", "• smmrz #6674: +1 / -1"):
             self.assertIn(part, text)
         self.assertNotIn("username/linksiz", text)
         quiet = self.w.hourly_report(now + 7200)  # yo'qotishsiz soatda sayt ro'yxati umuman chiqmaydi
@@ -191,7 +191,7 @@ class CleanupTest(unittest.TestCase):
         self.assertEqual(self.c.step(), 1)
         text = self.w.hourly_report(time.time() + 1)
         self.assertIn("➖ Chiqdi: -0", text)
-        self.assertIn("• 48s: -1", text)
+        self.assertIn("48s -1", text)
         self.assertIn("🧹 Tozalandi: 1 ta", text)
         self.w.send_sample()
         self.w.send_sample()
@@ -299,6 +299,21 @@ class CleanupTest(unittest.TestCase):
             t = panel_audit.audit(self.w, post)["total"]
         self.assertEqual((t["orders"], t["qty"], t["api_charge"], t["delivered"], t["noapi_cost"]), (2, 150, 0.8, 80, 0.5))
         self.assertEqual((t["premium"], t["left"], t["alive"]), (2, 1, 1))
+
+    def test_new_join_is_verified_first_with_exact_time_and_tg_value_updates(self):
+        at = int(time.time()) - 30
+        upd = {"chat_member": {"date": at, "chat": {"id": -100}, "from": {"id": 9}, "old_chat_member": {"status": "left"},
+                               "new_chat_member": {"status": "member", "user": {"id": 9, "is_premium": False}}}}
+        self.w.on_update(upd)
+        self.cleaner.handle_update(upd)
+        self.tg.get_chat_member = lambda uid: self.tg._call("getChatMember", {"user_id": uid})
+        self.tg.users = {9: {"is_premium": True}}
+        self.w.check_batch(pause=0)
+        with self.w._connect() as c:
+            row = c.execute("SELECT joined_ts, is_premium FROM user_joins WHERE user_id = 9").fetchone()
+        self.assertEqual((row[0], row[1]), (at, 1))
+        self.w.set_tg_premium(" 430 000")
+        self.assertIn("≈430,000 → qoldi 220,000", "\n".join(self.w.target_lines(1)))
 
     def test_member_not_found_leaves_the_queue(self):
         self.real()

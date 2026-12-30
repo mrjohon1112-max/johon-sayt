@@ -163,6 +163,8 @@ def start_command_listener(bot: FailoverAutopilot16, cleaner: AntiRaidCleaner, t
                                         tg.send(part, chat_id=chat_id)
                                         time.sleep(1)
                                     reply = None
+                                elif text.split()[0].split("@")[0] == "/tg":
+                                    reply = watch.set_tg_premium(text[len(text.split()[0]):])
                                 else:
                                     reply = bot.handle_command(text, dry_run=dry_run)
                                 if reply:

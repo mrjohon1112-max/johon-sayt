@@ -14,11 +14,12 @@ from typing import Any, Dict, List
 
 from db_utils import DB_WRITE_LOCK, connect_sqlite
 from member_cleanup import GONE_ERRORS, MemberCleanup, api_check, label as source_label, split_message
-from panel_audit import log_audit
 
 TZ = timezone(timedelta(hours=5))
 MAIN_LINK = "https://t.me/+yN-ams4BCr84ZDRi"
 H48, H72 = 48 * 3600, 72 * 3600
+# Telegram statistikasidagi rasmiy "Premium-участники" (botga API orqali berilmaydi, /tg <son> bilan yangilanadi)
+TG_PREMIUM_SEED = (423569, datetime(2026, 12, 30, 21, 38, tzinfo=TZ).timestamp())
 # doimiy kuzatuvdagi linklar: alohida blok, barcha a'zolar (oddiy + Premium) va bir martalik to'liq skaner
 TRACKED_LINKS = {"https://t.me/+o8cL2J-aaBJmMDMy": "🎯 o8cL2J LINK", MAIN_LINK: "⭐ ASOSIY LINK (ID 15553)"}
 # SmmRz'da qo'lda berilgan #5904 zakazlar (panel API linklar ro'yxatini bermaydi)
@@ -96,6 +97,7 @@ class PremiumWatch:
                 c.execute("ALTER TABLE watch_alerts ADD COLUMN queued INTEGER NOT NULL DEFAULT 0")
             c.execute("CREATE INDEX IF NOT EXISTS idx_wa_unqueued ON watch_alerts(ts) WHERE queued = 0")
             c.execute("CREATE TABLE IF NOT EXISTS watch_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
+            c.execute("INSERT OR IGNORE INTO watch_meta VALUES ('tg_premium', ?)", ("%d|%f" % TG_PREMIUM_SEED,))
             c.execute("CREATE INDEX IF NOT EXISTS idx_uj_check ON user_joins(last_star_check_ts)")
             c.execute("CREATE INDEX IF NOT EXISTS idx_uj_joined ON user_joins(joined_ts)")
             c.execute("CREATE INDEX IF NOT EXISTS idx_uj_left ON user_joins(left_ts) WHERE status = 'left'")
@@ -253,7 +255,7 @@ class PremiumWatch:
         link = self.resolve(str(inv.get("invite_link") or ""))
         known = self._known_links() if link else {}
         with DB_WRITE_LOCK, self._connect() as c:
-            c.execute("INSERT OR REPLACE INTO member_link VALUES (?, ?, ?)", (uid, link, time.time()))
+            c.execute("INSERT OR REPLACE INTO member_link VALUES (?, ?, ?)", (uid, link, float(cm.get("date") or time.time())))
             new = bool(link) and c.execute("INSERT OR IGNORE INTO watch_links VALUES (?, ?, ?)",
                                            (link, str(inv.get("name") or ""), time.time())).rowcount == 1
             if link and inv.get("name") and link not in TRACKED_LINKS:  # nom o'zgartirilsa ("sayt #ID") yangilanadi
@@ -343,7 +345,7 @@ class PremiumWatch:
         return os.environ.get("ADMIN_ID", "").strip() if chat == group else chat
 
     # ---------------- getChatMember tekshiruvi ----------------
-    def check_batch(self, size: int = 400, pause: float = 0.06) -> Dict[str, int]:
+    def check_batch(self, size: int = 400, pause: float = 0.05) -> Dict[str, int]:
         now = time.time()
         alive = "u.status != 'left' AND u.is_premium = 1 AND u.star_lost = 0"
         with self._connect() as c:
@@ -360,7 +362,15 @@ class PremiumWatch:
                                    "ORDER BY u.last_star_check_ts LIMIT ?", (*args, now - 600, limit)):
                     if len(ids) < limit and r[0] not in ids:
                         ids.append(r[0])
-        ids = tracked + [i for i in ids if i not in set(tracked)]
+        with self._connect() as c:
+            # yangi kirganlar (oddiy ham) birinchi; oddiy a'zolar ham kichik ulushda qayta tekshiriladi
+            fresh = [r[0] for r in c.execute(
+                "SELECT user_id FROM user_joins WHERE joined_ts > ? AND last_star_check_ts < joined_ts AND status != 'left' "
+                "ORDER BY joined_ts LIMIT ?", (now - 3600, size // 4))]
+            plain = [r[0] for r in c.execute(
+                "SELECT user_id FROM user_joins WHERE status != 'left' AND is_premium = 0 AND star_lost = 0 AND last_star_check_ts < ? "
+                "ORDER BY last_star_check_ts LIMIT ?", (now - 3600, size // 10))]
+        ids = list(dict.fromkeys(fresh + tracked + ids + plain))
         with self._connect() as c:
             # yulduzi qaytganlarni ("Yondi") soatda bir marta qayta tekshirish
             ids += [r[0] for r in c.execute(
@@ -406,7 +416,7 @@ class PremiumWatch:
                     stats["star"] += stars
                 else:
                     if res.get("ok") and st and user.get("is_premium"):
-                        c.execute("UPDATE user_joins SET is_premium=1, star_lost=0, star_on_ts=? WHERE user_id=? AND star_lost=1", (ts, uid))
+                        c.execute("UPDATE user_joins SET is_premium=1, star_lost=0, star_on_ts=? WHERE user_id=? AND (star_lost=1 OR is_premium=0)", (ts, uid))
                     c.execute("UPDATE user_joins SET last_star_check_ts=? WHERE user_id=?", (ts, uid))
                 stats["checked"] += 1
         if flood:
@@ -456,7 +466,7 @@ class PremiumWatch:
         since = f"{datetime.fromtimestamp(self.started, TZ):%d.%m %H:%M}"
         return "\n".join([
             f"🛡 NAZORAT — {datetime.now(TZ):%d.%m %H:%M}",
-            f"⭐ Jami faol Real Premium: {x['active']:,}",
+            *self.target_lines(x["active"]),
             f"• {since} gacha kirgan: {x['old']:,}",
             f"• {since} dan keyin kirgan: {x['new']:,}",
             f"✅ Pishgan 48h+ / 72h+: {t['p72'] + t['p48']:,} / {t['p72']:,} | ⏳<48h: {t['young']:,}",
@@ -505,8 +515,26 @@ class PremiumWatch:
               "SELECT user_id, left_ts, 0 FROM user_joins WHERE status = 'left' AND left_ts > 0 AND is_premium = 1 AND star_lost = 0 "
               "AND user_id NOT IN (SELECT user_id FROM member_exit_log WHERE reason = 'bot_removed')")
 
+    def set_tg_premium(self, text: str) -> str:
+        """/tg 430000 — Telegram statistikasidagi Premium sonini yozib qo'yadi."""
+        digits = "".join(ch for ch in text if ch.isdigit())
+        if not digits or not 0 < int(digits) < 100_000_000:
+            return "Format: /tg 423569 (Telegram statistikasidagi Premium soni)"
+        with DB_WRITE_LOCK, self._connect() as c:
+            c.execute("INSERT OR REPLACE INTO watch_meta VALUES ('tg_premium', ?)", (f"{int(digits)}|{time.time()}",))
+        return f"✅ Telegram Premium soni yozildi: {int(digits):,}"
+
+    def target_lines(self, active: int) -> List[str]:
+        target = int(os.environ.get("TARGET_PREMIUM", "") or 650_000)
+        with self._connect() as c:
+            value, ts = c.execute("SELECT v FROM watch_meta WHERE k = 'tg_premium'").fetchone()[0].split("|")
+        return [f"🎯 Real Premium (bot skaneri): {active:,} / {target:,}",
+                f"➡️ {target // 1000}k gacha qoldi: {max(0, target - active):,}",
+                f"📌 Telegram statistikasi: ≈{int(value):,} → qoldi {max(0, target - int(value)):,} "
+                f"({datetime.fromtimestamp(float(ts), TZ):%d.%m %H:%M} holati)"]
+
     def hourly_report(self, end: float) -> str:
-        """[end-1 soat, end) bo'yicha bir ekranli qisqa hisobot (faqat Premium)."""
+        """[end-1 soat, end) bo'yicha bir ekranli qisqa hisobot: maqsad, 72 soatlik ogohlantirish, manbalar."""
         t = self.stats()["total"]
         self.cleanup.sync_exits()
         a = max(end - 3600, self.started)
@@ -515,38 +543,56 @@ class PremiumWatch:
                 r = c.execute(f"SELECT COUNT(*), COALESCE(SUM(star), 0) FROM ({self.LOSSES}) WHERE ts >= ? AND ts < ?",
                               (max(since, self.started), end)).fetchone()
                 return r[0], r[1]
-            (hour, star), (l48, _), (l72, _) = losses(end - 3600), losses(end - H48), losses(end - H72)
+            (hour, star), (l24, _), (l48, _), (l72, _) = [losses(end - s) for s in (3600, 86400, H48, H72)]
             j = c.execute(
-                "SELECT COUNT(*) n, COALESCE(SUM(COALESCE(m.link, '') != ''), 0) linked FROM user_joins u "
-                "LEFT JOIN member_link m ON m.user_id = u.user_id "
-                "WHERE u.joined_ts >= ? AND u.joined_ts < ? AND (u.is_premium = 1 OR u.star_lost = 1)", (end - 3600, end)).fetchone()
-            cleaned = c.execute("SELECT COUNT(*) FROM member_exit_log WHERE reason = 'bot_removed' AND ts >= ? AND ts < ?",
-                                (end - 3600, end)).fetchone()[0]
-        per_day = round(l48 / max(3600, min(H48, end - self.started)) * 86400)
+                "SELECT COALESCE(SUM(p), 0) n, COALESCE(SUM(p AND l), 0) linked, COALESCE(SUM(NOT p), 0) plain FROM "
+                "(SELECT (u.is_premium = 1 OR u.star_lost = 1) p, COALESCE(m.link, '') != '' l FROM user_joins u "
+                "LEFT JOIN member_link m ON m.user_id = u.user_id WHERE u.joined_ts >= ? AND u.joined_ts < ?)",
+                (end - 3600, end)).fetchone()
+            cleaned, removed = c.execute("SELECT COALESCE(SUM(ts >= ? AND ts < ?), 0), COUNT(*) FROM member_exit_log "
+                                         "WHERE reason = 'bot_removed'", (end - 3600, end)).fetchone()
+            starless = c.execute("SELECT COUNT(*) FROM user_joins WHERE star_lost = 1 AND is_premium = 0 AND status != 'left'").fetchone()[0]
+            scanned, members = c.execute("SELECT COALESCE(SUM(last_star_check_ts > ?), 0), COUNT(*) FROM user_joins "
+                                         "WHERE status != 'left'", (end - 86400,)).fetchone()
+        # tezlik: oxirgi 24 soatni undan oldingi 24 soat bilan solishtiramiz (to'liq 48 soat kuzatilgan bo'lsa)
+        if end - self.started < H48:
+            trend = "➡️ solishtirishga ma'lumot yetarli emas"
+        elif l24 > (l48 - l24) * 1.15:
+            trend = f"📈 tezlashyapti (oldingi sutka -{l48 - l24:,})"
+        elif l24 < (l48 - l24) * 0.85:
+            trend = f"📉 sekinlashyapti (oldingi sutka -{l48 - l24:,})"
+        else:
+            trend = f"➡️ barqaror (oldingi sutka -{l48 - l24:,})"
+        forecast = round(l24 / max(3600, min(86400, end - self.started)) * H72)
         d = self.ledger()
         out = [f"📊 SOATLIK HISOBOT | {datetime.fromtimestamp(end, TZ):%d.%m.%Y, %H:%M}",
-               f"⭐ Faol Premium: {t['p72'] + t['p48'] + t['young']:,}",
+               *self.target_lines(t["p72"] + t["p48"] + t["young"]),
                f"✅ Pishgan: 48s: {t['p72'] + t['p48']:,} | 72s: {t['p72']:,}",
                "", "📉 OXIRGI 1 SOAT:",
-               f"➕ Kirdi: +{j['n']:,} (link: {j['linked']:,} | @username: {j['n'] - j['linked']:,})",
+               f"➕ Kirdi Premium: +{j['n']:,} (link: {j['linked']:,} | @username: {j['n'] - j['linked']:,})",
+               f"👤 Kirdi oddiy: +{j['plain']:,}",
                f"➖ Chiqdi: -{hour:,} (o'zi chiqqan: {hour - star:,} | yulduzi o'chgan: {star:,})",
                f"🧹 Tozalandi: {cleaned:,} ta",
-               "", "⏳ 48 SOAT / 72 SOAT JAMI:", f"• 48s: -{l48:,}", f"• 72s: -{l72:,}",
-               "", "🔮 PROGNOZ (Kuniga o'rtacha):", f"• Kunlik chiqish taxmini: ~{per_day:,} ta/kun",
-               "", "♻️ QOPLASH HOLATI:", f"• Qoplandi: {d['covered']:,} | Qoldi: {d['left']:,}"]
-        top = self._top_losses(a, end)
+               "", "⚠️ 72 SOAT OGOHLANTIRISH:",
+               f"• Yulduzi o'chgan, hali guruhda: {starless:,} (jami tozalangan: {removed:,})",
+               f"• Yo'qotish: 24s -{l24:,} | 48s -{l48:,} | 72s -{l72:,}",
+               f"• Tezlik: {trend}",
+               f"• Keyingi 72 soatda kutilayotgan chiqish: ~{forecast:,}",
+               "", f"♻️ Qoplandi: {d['covered']:,} | Qoldi: {d['left']:,}",
+               f"🔎 Skaner (24s): {scanned:,} / {members:,} a'zo"]
+        top = self._top_sources(a, end)
         if top:
-            out += ["", "🔻 1 soatda yo'qotgan saytlar:", *top]
+            out += ["", "🗂 MANBALAR, 1 soat (+kirdi / -chiqdi):", *top]
         return "\n".join(out)
 
-    def _top_losses(self, a: float, b: float, limit: int = 5) -> List[str]:
-        """Oxirgi soatda real yo'qotishi bor SAYT #ID lar (ID si yo'q manbalar chiqmaydi)."""
-        rows = self.cleanup._rows(f"u.user_id IN (SELECT user_id FROM ({self.LOSSES}) WHERE ts >= {float(a)} AND ts < {float(b)})", ())
-        top = Counter(r["src"] for r in rows if r["src"][1]).most_common(limit)
-        if not top:
-            return []
-        totals = self.cleanup.source_rows()
-        return [f"• {source_label(src)}: -{n:,} (qoldi {totals.get(src, (0, 0, 0))[2]:,})" for src, n in top]
+    def _top_sources(self, a: float, b: float, limit: int = 5) -> List[str]:
+        """Oxirgi soatda eng faol SAYT #ID lar: Premium kirgan / yo'qotilgan."""
+        window = (float(a), float(b))
+        joined = self.cleanup._rows("u.joined_ts >= %f AND u.joined_ts < %f AND (u.is_premium = 1 OR u.star_lost = 1)" % window, ())
+        lost = self.cleanup._rows(f"u.user_id IN (SELECT user_id FROM ({self.LOSSES}) WHERE ts >= %f AND ts < %f)" % window, ())
+        plus, minus = (Counter(r["src"] for r in rows if r["src"][1]) for rows in (joined, lost))
+        top = sorted(set(plus) | set(minus), key=lambda s: -(plus[s] + minus[s]))[:limit]
+        return [f"• {source_label(s)}: +{plus[s]:,} / -{minus[s]:,}" for s in top]
 
     def day_report(self, since: float) -> Dict[str, Any]:
         """since dan beri kirganlar: link bilan / linksiz, Premium / oddiy (kirgan kun kesimida)."""
@@ -603,46 +649,16 @@ class PremiumWatch:
         return True
 
     def send_sample(self) -> None:
-        """Yangi qisqa shablon namunasi: bir marta adminga yuboriladi."""
+        """Yangi shablon namunasi: bir marta adminga yuboriladi."""
         with self._connect() as c:
-            if c.execute("SELECT 1 FROM watch_meta WHERE k = 'hourly_sample_v2'").fetchone():
+            if c.execute("SELECT 1 FROM watch_meta WHERE k = 'hourly_sample_v3'").fetchone():
                 return
         chat, text = self._alert_chat(), self.hourly_report(time.time())
-        ok = bool(chat) and self.tg._call("sendMessage", {"chat_id": chat, "text": "🧪 NAMUNA (yangi qisqa shablon)\n\n" + text}).get("ok")
+        ok = bool(chat) and self.tg._call("sendMessage", {"chat_id": chat, "text": "🧪 NAMUNA (650k nazorat)\n\n" + text}).get("ok")
         print(f"[hourly_sample] ok={bool(ok)} {json.dumps(text, ensure_ascii=False)}", flush=True)
         if ok:
             with DB_WRITE_LOCK, self._connect() as c:
-                c.execute("INSERT OR REPLACE INTO watch_meta VALUES ('hourly_sample_v2', ?)", (str(time.time()),))
-
-    def sample_check(self, size: int = 2000, pause: float = 0.07) -> Dict[str, Any]:
-        """Faqat o'qish: bazadagi "faol Premium" lardan tasodifiy namunani Telegram'da tekshiradi."""
-        active = "status != 'left' AND is_premium = 1 AND star_lost = 0"
-        now = time.time()
-        with self._connect() as c:
-            ids = [r[0] for r in c.execute(f"SELECT user_id FROM user_joins WHERE {active} ORDER BY RANDOM() LIMIT ?", (size,))]
-            r = c.execute(f"SELECT COUNT(*) n, COUNT(DISTINCT user_id) uniq, SUM(last_star_check_ts > ?) d1, "
-                          f"SUM(last_star_check_ts > ?) d2, SUM(last_star_check_ts = 0) never FROM user_joins WHERE {active}",
-                          (now - 86400, now - 2 * 86400)).fetchone()
-        out: Counter = Counter()
-        for uid in ids:
-            res = self.tg.get_chat_member(uid)
-            wait = (res.get("parameters") or {}).get("retry_after")
-            if wait:
-                time.sleep(float(wait) + 1)
-                res = self.tg.get_chat_member(uid)
-            cm = res.get("result") or {}
-            st = str(cm.get("status") or "")
-            if st in ("left", "kicked") or (st == "restricted" and cm.get("is_member") is False) \
-                    or any(x in str(res.get("description", "")).lower() for x in GONE_ERRORS):
-                out["guruhda_yoq"] += 1
-            elif not res.get("ok") or not st:
-                out["tekshirilmadi"] += 1
-            else:
-                out["premium" if (cm.get("user") or {}).get("is_premium") else "yulduzsiz"] += 1
-            time.sleep(pause)
-        count = self.tg._call("getChatMemberCount", {"chat_id": getattr(self.tg, "group_id", "")}).get("result")
-        return {"db_active_premium": r["n"], "unique": r["uniq"], "checked_24h": r["d1"] or 0, "checked_48h": r["d2"] or 0,
-                "never_checked": r["never"] or 0, "sample": len(ids), **out, "telegram_members": count}
+                c.execute("INSERT OR REPLACE INTO watch_meta VALUES ('hourly_sample_v3', ?)", (str(time.time()),))
 
     def probe(self, hours: int = 10) -> None:
         """Bir martalik: oxirgi N soatda har bir panel/servisning soatbay kirishlari va ochiq zakazlari logga."""
@@ -720,7 +736,6 @@ class PremiumWatch:
                 print(f"[summary] {json.dumps(self.summary(), ensure_ascii=False)}", flush=True)
                 print(f"[unmapped] {json.dumps(self.cleanup.unmapped(), ensure_ascii=False)}", flush=True)
                 self.send_sample()
-                print(f"[sample_check] {json.dumps(self.sample_check())}", flush=True)
                 self.scan_tracked()
                 time.sleep(120)  # restartdan keyingi update navbati bo'shasin
                 self.log_day_report()
