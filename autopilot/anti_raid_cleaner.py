@@ -249,7 +249,7 @@ class AntiRaidCleaner:
 
             # Botning o'zi tozalagan a'zo: "o'zi chiqdi" deb ikkinchi marta hisoblanmaydi
             if conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'member_exit_log'").fetchone() and conn.execute(
-                "SELECT 1 FROM member_exit_log WHERE user_id = ? AND reason = 'bot_removed' AND ts > ?", (uid, now_ts - 600)
+                "SELECT 1 FROM member_exit_log WHERE user_id = ? AND reason IN ('bot_removed', 'raid_removed') AND ts > ?", (uid, now_ts - 600)
             ).fetchone():
                 return None
 

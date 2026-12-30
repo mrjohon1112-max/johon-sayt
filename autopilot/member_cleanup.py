@@ -199,7 +199,7 @@ class MemberCleanup:
         if str(new.get("status")) not in ("left", "kicked") or not uid:
             return False
         with self.w._connect() as c:
-            return bool(c.execute("SELECT 1 FROM member_exit_log WHERE user_id = ? AND reason = 'bot_removed' AND ts > ?",
+            return bool(c.execute("SELECT 1 FROM member_exit_log WHERE user_id = ? AND reason IN ('bot_removed', 'raid_removed') AND ts > ?",
                                   (uid, time.time() - 600)).fetchone())
 
     def _track_ban(self, upd: Dict[str, Any]) -> None:

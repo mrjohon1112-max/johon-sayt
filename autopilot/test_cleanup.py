@@ -422,6 +422,40 @@ class CleanupTest(unittest.TestCase):
         self.assertEqual(asyncio.run(userbot_purge.purge(c, "g", self.w, state(), sleep))["done"], "no_rights")
         self.assertEqual(asked, [])
 
+    def test_radar_removes_only_new_plain_accounts_during_a_burst(self):
+        with self.w._connect() as c:
+            c.execute("UPDATE watch_meta SET v = ? WHERE k = 'radar_started'", (str(time.time() - 100),))
+            c.execute("INSERT INTO user_joins (user_id, joined_ts, is_premium, status) VALUES (900, ?, 0, 'member')", (time.time() - 200,))
+        for uid in range(1, 15):
+            self.event(uid, "left", "member", premium=False)
+        for uid in (500, 501):
+            self.event(uid, "left", "member")
+        self.assertEqual(self.w.radar.tick(time.time()), 0)  # 14 ta: chegaradan past
+        self.assertEqual(self.tg.did("banChatMember"), [])
+        self.event(15, "left", "member", premium=False)
+        self.event(16, "left", "member", premium=False)
+        self.tg.users = {16: {"is_premium": True}, 500: {"is_premium": True}, 501: {"is_premium": True}}
+        self.assertEqual(self.w.radar.tick(time.time()), 15)
+        self.assertEqual(sorted(self.tg.did("banChatMember")), list(range(1, 16)))
+        self.assertEqual((self.status(900), self.status(500), self.status(16)), ("member", "member", "member"))
+        self.event(1, "member", "kicked", premium=False, actor=999)  # botning o'z eventi
+        self.assertEqual({r["reason"] for r in self.log().values()}, {"raid_removed"})
+        self.w.radar.set(False)
+        for uid in range(100, 130):
+            self.event(uid, "left", "member", premium=False)
+        self.assertEqual(self.w.radar.tick(time.time()), 0)
+
+    def test_analytics_and_manual_tg_and_rank_history(self):
+        import analytics
+        self.event(1, "left", "member", link="https://t.me/+abc")
+        self.event(2, "left", "member", link="https://t.me/+abc")
+        self.event(2, "member", "left")
+        text = analytics.report(self.w)
+        self.assertIn("▪️ JAMI: kirdi 2 | chiqdi 1 | 💫0 | qoldi 1", text)
+        self.assertIn("-3,569", self.w.set_tg_premium("420000"))
+        self.assertIn("birinchi yozuv", self.w.set_rank("spinbetter 3"))
+        self.assertIn("oldin 3-o'rin", self.w.set_rank("spinbetter 1"))
+
     def test_member_not_found_leaves_the_queue(self):
         self.real()
         self.star_lost(1)

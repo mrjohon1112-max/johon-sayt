@@ -16,6 +16,8 @@ from db_utils import DB_WRITE_LOCK, connect_sqlite
 from member_cleanup import GONE_ERRORS, MemberCleanup, api_check, label as source_label, split_message
 import group_purge
 import userbot_purge
+import analytics
+from radar import Radar
 
 TZ = timezone(timedelta(hours=5))
 MAIN_LINK = "https://t.me/+yN-ams4BCr84ZDRi"
@@ -82,6 +84,7 @@ class PremiumWatch:
         self.db_path, self.tg, self.main = db_path, tg, main_link
         self._init_db()
         self.cleanup = MemberCleanup(self)
+        self.radar = Radar(self)
 
     def _connect(self):
         return connect_sqlite(self.db_path)
@@ -522,9 +525,34 @@ class PremiumWatch:
         digits = "".join(ch for ch in text if ch.isdigit())
         if not digits or not 0 < int(digits) < 100_000_000:
             return "Format: /tg 423569 (Telegram statistikasidagi Premium soni)"
+        now, value = time.time(), int(digits)
         with DB_WRITE_LOCK, self._connect() as c:
-            c.execute("INSERT OR REPLACE INTO watch_meta VALUES ('tg_premium', ?)", (f"{int(digits)}|{time.time()}",))
-        return f"✅ Telegram Premium soni yozildi: {int(digits):,}"
+            old, ts = c.execute("SELECT v FROM watch_meta WHERE k = 'tg_premium'").fetchone()[0].split("|")
+            self._history(c, "tg", float(ts), int(old))
+            self._history(c, "tg", now, value)
+            c.execute("INSERT OR REPLACE INTO watch_meta VALUES ('tg_premium', ?)", (f"{value}|{now}",))
+        return (f"✅ Telegram Premium soni yozildi: {value:,}\n↕️ O'zgarish: {value - int(old):+,} "
+                f"(oldingi {int(old):,}, {datetime.fromtimestamp(float(ts), TZ):%d.%m %H:%M})")
+
+    @staticmethod
+    def _history(c: Any, key: str, ts: float, value: int) -> None:
+        c.execute("CREATE TABLE IF NOT EXISTS rank_history (key TEXT, ts REAL, value INTEGER, PRIMARY KEY (key, ts))")
+        c.execute("INSERT OR IGNORE INTO rank_history VALUES (?, ?, ?)", (key, ts, value))
+
+    def set_rank(self, text: str) -> str:
+        """/orin spinbetter 3 — Global Search'dagi o'rin (0 = topilmadi). Botning o'zi qidiruvni ko'ra olmaydi."""
+        parts = text.split()
+        if len(parts) != 2 or not parts[1].isdigit():
+            return "Format: /orin spinbetter 3 (guruhga a'zo bo'lmagan akkauntdan qidirib; topilmasa 0)"
+        word, pos, now = parts[0].lower()[:40], int(parts[1]), time.time()
+        with DB_WRITE_LOCK, self._connect() as c:
+            self._history(c, f"rank:{word}", now, pos)
+            prev = c.execute("SELECT value, ts FROM rank_history WHERE key = ? AND ts < ? ORDER BY ts DESC LIMIT 1",
+                             (f"rank:{word}", now)).fetchone()
+        name = lambda p: f"{p}-o'rin" if p else "topilmadi"
+        if not prev:
+            return f"✅ «{word}»: {name(pos)} (birinchi yozuv)"
+        return f"✅ «{word}»: {name(pos)} (oldin {name(prev[0])}, {datetime.fromtimestamp(prev[1], TZ):%d.%m %H:%M})"
 
     def target_lines(self, active: int) -> List[str]:
         target = int(os.environ.get("TARGET_PREMIUM", "") or 650_000)
@@ -553,6 +581,8 @@ class PremiumWatch:
                 (end - 3600, end)).fetchone()
             cleaned, removed = c.execute("SELECT COALESCE(SUM(ts >= ? AND ts < ?), 0), COUNT(*) FROM member_exit_log "
                                          "WHERE reason = 'bot_removed'", (end - 3600, end)).fetchone()
+            raided = c.execute("SELECT COUNT(*) FROM member_exit_log WHERE reason = 'raid_removed' AND ts >= ? AND ts < ?",
+                               (end - 3600, end)).fetchone()[0]
             starless = c.execute("SELECT COUNT(*) FROM user_joins WHERE star_lost = 1 AND is_premium = 0 AND status != 'left'").fetchone()[0]
             scanned, members = c.execute("SELECT COALESCE(SUM(last_star_check_ts > ?), 0), COUNT(*) FROM user_joins "
                                          "WHERE status != 'left'", (end - 86400,)).fetchone()
@@ -581,7 +611,8 @@ class PremiumWatch:
                f"• Tezlik: {trend}",
                f"• Keyingi 72 soatda kutilayotgan chiqish: ~{forecast:,}",
                "", f"♻️ Qoplandi: {d['covered']:,} | Qoldi: {d['left']:,}",
-               f"🔎 Skaner (24s): {scanned:,} / {members:,} a'zo"]
+               f"🔎 Skaner (24s): {scanned:,} / {members:,} a'zo",
+               f"🛡 Radar: {'yoqilgan' if self.radar.on else 'O‘CHIQ'} | 1 soatda chiqarilgan oddiy: {raided:,}"]
         top = self._top_sources(a, end)
         if top:
             out += ["", "🗂 MANBALAR, 1 soat (+kirdi / -chiqdi):", *top]
@@ -703,6 +734,22 @@ class PremiumWatch:
             with DB_WRITE_LOCK, self._connect() as c:
                 c.execute("INSERT OR REPLACE INTO watch_meta VALUES ('hourly_sample_v3', ?)", (str(time.time()),))
 
+    def phase2_once(self) -> None:
+        """2-bosqich tasdig'i: radar holati va tahlil bir marta adminga yuboriladi."""
+        with self._connect() as c:
+            if c.execute("SELECT 1 FROM watch_meta WHERE k = 'phase2_sent'").fetchone():
+                return
+        chat = self._alert_chat()
+        status, table = self.radar.status(), analytics.report(self)
+        ok = bool(chat)
+        for part in [status, *split_message(table)] if chat else []:
+            ok = bool(self.tg._call("sendMessage", {"chat_id": chat, "text": part}).get("ok")) and ok
+        print(f"[phase2] ok={ok} {json.dumps(status, ensure_ascii=False)}", flush=True)
+        print(f"[tahlil] {json.dumps(table[:6000], ensure_ascii=False)}", flush=True)
+        if ok:
+            with DB_WRITE_LOCK, self._connect() as c:
+                c.execute("INSERT OR REPLACE INTO watch_meta VALUES ('phase2_sent', ?)", (str(time.time()),))
+
     def probe(self, hours: int = 10) -> None:
         """Bir martalik: oxirgi N soatda har bir panel/servisning soatbay kirishlari va ochiq zakazlari logga."""
         now = time.time()
@@ -780,6 +827,7 @@ class PremiumWatch:
                 print(f"[summary] {json.dumps(self.summary(), ensure_ascii=False)}", flush=True)
                 print(f"[unmapped] {json.dumps(self.cleanup.unmapped(), ensure_ascii=False)}", flush=True)
                 self.send_sample()
+                self.phase2_once()
                 with self._connect() as c:
                     sent = c.execute("SELECT 1 FROM watch_meta WHERE k = 'loss_sample'").fetchone()
                 if not sent and self.loss_alert(time.time(), sample=True):
@@ -792,6 +840,7 @@ class PremiumWatch:
                 print(f"[link_scan] xato: {exc!r}", flush=True)
 
         self.cleanup.start()
+        self.radar.start()
 
         def purge() -> None:
             try:

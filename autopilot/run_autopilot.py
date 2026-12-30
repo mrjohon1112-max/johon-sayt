@@ -12,6 +12,7 @@ from farm_scanner import default_farms_json_path, scan_all_16_farms, scan_all_re
 from invite_link_manager import PrivateInviteLinkManager, panel_short_code
 from smmdevil_744_drip import start_smmdevil_744_drip
 from member_cleanup import split_message
+import analytics
 from premium_watch import PremiumWatch, install_order_block, monitor_only, order_allow
 from failover_autopilot import (
     FailoverAutopilot16,
@@ -165,6 +166,16 @@ def start_command_listener(bot: FailoverAutopilot16, cleaner: AntiRaidCleaner, t
                                     reply = None
                                 elif text.split()[0].split("@")[0] == "/tg":
                                     reply = watch.set_tg_premium(text[len(text.split()[0]):])
+                                elif text.split()[0].split("@")[0] == "/orin":
+                                    reply = watch.set_rank(text[len(text.split()[0]):])
+                                elif text.split()[0].split("@")[0] == "/radar":
+                                    arg = text.split()[1:]
+                                    reply = watch.radar.set(arg[0] == "on") if arg and arg[0] in ("on", "off") else watch.radar.status()
+                                elif text.split()[0].split("@")[0] == "/tahlil":
+                                    for part in split_message(analytics.report(watch)):
+                                        tg.send(part, chat_id=chat_id)
+                                        time.sleep(1)
+                                    reply = None
                                 else:
                                     reply = bot.handle_command(text, dry_run=dry_run)
                                 if reply:
