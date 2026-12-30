@@ -1,4 +1,4 @@
-"""Premium a'zolar nazorati (FAQAT KUZATUV): 48h/72h, chiqish, yulduz o'chishi, linklar kesimida hisobot."""
+"""Premium a'zolar nazorati: 48h/72h, chiqish, yulduz o'chishi, qoplash hisobi, linklar kesimida hisobot."""
 import json
 import math
 import os
@@ -250,25 +250,70 @@ class PremiumWatch:
                       # qayta o'chsa ikkinchi marta qoplanmaydi
                       "AND user_id NOT IN (SELECT user_id FROM watch_alerts WHERE kind = 'star')")
 
-    def queue_compensation(self) -> int:
-        """Yangi chiqish/yulduz o'chishini COMP_MULTIPLIER bilan qoplash navbatiga qo'shadi (MONITOR_ONLY da emas)."""
-        if monitor_only():
-            return 0
+    # ---------------- qoplash hisobi ----------------
+    def ledger(self) -> Dict[str, int]:
+        """Qoplash hisobi har safar user_joins dan qayta hisoblanadi (kuzatuv boshlangan vaqtdan).
+
+        yo'qotilgan = chiqqan yoki yulduzi o'chgan Premium (har biri bir marta)
+        qoplandi    = shu davrda kirgan Premium: link orqali ham, linksiz (@username) ham
+        qoldi       = max(0, ceil(yo'qotilgan x COMP_MULTIPLIER) - qoplandi)
+        """
+        t = self.started
         mult = float(os.environ.get("COMP_MULTIPLIER", "") or 2)
+        with self._connect() as c:
+            lost = c.execute(
+                "SELECT COUNT(*) FROM user_joins WHERE (status = 'left' AND left_ts >= ? AND (is_premium = 1 OR star_lost = 1)) "
+                "OR (star_lost = 1 AND star_lost_ts >= ?)", (t, t)).fetchone()[0]
+            r = c.execute(
+                "SELECT COUNT(*) n, COALESCE(SUM(COALESCE(m.link, '') != ''), 0) linked "
+                "FROM user_joins u LEFT JOIN member_link m ON m.user_id = u.user_id "
+                "WHERE u.joined_ts >= ? AND (u.is_premium = 1 OR u.star_lost = 1) "
+                # chiqib qayta kirgan eski a'zo "yangi" emas: faqat uning yo'qotishi bekor bo'ladi
+                "AND NOT EXISTS (SELECT 1 FROM watch_alerts a WHERE a.user_id = u.user_id AND a.kind = 'left' "
+                "AND a.ts >= ? AND a.joined_ts < ?)", (t, t, t)).fetchone()
+        need = math.ceil(lost * mult)
+        return {"lost": lost, "need": need, "covered": r["n"], "covered_link": r["linked"], "covered_open": r["n"] - r["linked"],
+                "left": max(0, need - r["n"]), "extra": max(0, r["n"] - need)}
+
+    def ledger_lines(self) -> List[str]:
+        d = self.ledger()
+        mult = os.environ.get("COMP_MULTIPLIER") or 2
+        return [f"♻️ Qoplash ({datetime.fromtimestamp(self.started, TZ):%d.%m %H:%M} dan):",
+                f"💔 Yo'qotilgan: {d['lost']:,} → kerak (×{mult}): {d['need']:,}",
+                f"✅ Qoplandi: {d['covered']:,} (link: {d['covered_link']:,} | linksiz: {d['covered_open']:,})",
+                f"⏳ Qoldi: {d['left']:,} | ➕ Ortiqcha: {d['extra']:,}"]
+
+    def sync_queue(self) -> int:
+        """Zakaz navbatini "qoldi" ga tenglaydi (yo'ldagi ochiq zakaz ayiriladi). O'zi hech narsa buyurtma qilmaydi."""
         now = time.time()
+        need = self.ledger()["left"]
+        slots = {x.strip() for x in os.environ.get("ACTIVE_SLOTS", "").split(",") if x.strip()}
         with DB_WRITE_LOCK, self._connect() as c:
-            if not c.execute("SELECT 1 FROM sqlite_master WHERE name='compensation_queue'").fetchone():
+            have = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+            if "compensation_queue" not in have:
                 return 0
-            # 25+ kunliklarni eski yulduz skaneri o'zi navbatga qo'yadi
-            n = c.execute("SELECT COUNT(DISTINCT user_id) FROM watch_alerts WHERE queued = 0 AND (joined_ts <= 0 OR ts - joined_ts < ?)", (25 * 86400,)).fetchone()[0]
-            c.execute("UPDATE watch_alerts SET queued = 1 WHERE queued = 0")
-            qty = math.ceil(n * mult)
-            if qty:
-                c.execute("INSERT INTO compensation_queue (date_str, tier_group, qty_needed, qty_filled, source_window, created_ts) VALUES (?, 'prem', ?, 0, ?, ?)",
-                          (f"{datetime.now(TZ):%Y-%m-%d}", qty, f"nazorat {n} x {mult}", now))
-        if qty:
-            print(f"[nazorat_comp] yo'qotilgan={n} navbatga=+{qty}", flush=True)
-        return qty
+            if "panel_orders" in have:
+                for r in c.execute("SELECT panel, service_id, remains FROM panel_orders WHERE created_at > ? "
+                                   "AND LOWER(status) IN ('pending','processing','in progress')", (now - 86400,)):
+                    if not slots or f"{r['panel']}:{r['service_id']}" in slots:
+                        need -= max(0, int(r["remains"] or 0))
+            need = max(0, need)
+            old = c.execute("SELECT COALESCE(SUM(qty_needed - qty_filled), 0) FROM compensation_queue "
+                            "WHERE tier_group = 'prem' AND qty_needed > qty_filled").fetchone()[0]
+            deficit = 0
+            if "big5_runtime_meta" in have:
+                d = c.execute("SELECT v FROM big5_runtime_meta WHERE k = 'comp_deficit_2x'").fetchone()
+                deficit = int(d[0] or 0) if d else 0
+            if old + deficit == need:
+                return need
+            c.execute("UPDATE compensation_queue SET qty_needed = qty_filled WHERE tier_group = 'prem' "
+                      "AND qty_needed > qty_filled AND source_window != 'ledger'")
+            if not c.execute("UPDATE compensation_queue SET qty_needed = ?, qty_filled = 0 WHERE source_window = 'ledger'", (need,)).rowcount:
+                c.execute("INSERT INTO compensation_queue (date_str, tier_group, qty_needed, qty_filled, source_window, created_ts) "
+                          "VALUES (?, 'prem', ?, 0, 'ledger', ?)", (f"{datetime.now(TZ):%Y-%m-%d}", need, now))
+            if deficit:
+                c.execute("UPDATE big5_runtime_meta SET v = '0' WHERE k = 'comp_deficit_2x'")
+        return need
 
     def _alert_chat(self) -> str:
         chat, group = str(getattr(self.tg, "chat_id", "")), str(getattr(self.tg, "group_id", ""))
@@ -378,6 +423,7 @@ class PremiumWatch:
                f"✅ Pishgan 48h+: {t['p72'] + t['p48']:,} (shundan 72h+: {t['p72']:,}; 48–72h: {t['p48']:,})",
                f"⏳ Pishmoqda <48h: {t['young']:,}",
                f"❌ Chiqqan: {t['gone']:,} | 💫 Yulduzi o'chgan: {t['star']:,}",
+               "", *self.ledger_lines(),
                "", "📅 Ochilish jadvali (hozirgi a'zolar, chiqmasa):"]
         out += [f"• {d[8:]}.{d[5:7]}: 48h → +{v[0]:,} | 72h → +{v[1]:,}" for d, v in s["plan"].items()] or ["• kutilayotgani yo'q"]
         for link, label in TRACKED_LINKS.items():
@@ -415,13 +461,6 @@ class PremiumWatch:
             left = count("left_ts >= ? AND left_ts < ? AND status = 'left' AND (is_premium = 1 OR star_lost = 1)")
             off = count("star_lost_ts >= ? AND star_lost_ts < ?")
             on = count("star_on_ts >= ? AND star_on_ts < ?")
-            queue = 0
-            if c.execute("SELECT 1 FROM sqlite_master WHERE name='compensation_queue'").fetchone():
-                queue = c.execute("SELECT COALESCE(SUM(qty_needed - qty_filled), 0) FROM compensation_queue "
-                                  "WHERE tier_group = 'prem' AND qty_needed > qty_filled").fetchone()[0]
-            if c.execute("SELECT 1 FROM sqlite_master WHERE name='big5_runtime_meta'").fetchone():
-                d = c.execute("SELECT v FROM big5_runtime_meta WHERE k = 'comp_deficit_2x'").fetchone()
-                queue += int(d[0] or 0) if d else 0
         return "\n".join([
             f"📊 SOATLIK HISOBOT | {datetime.fromtimestamp(end, TZ):%d.%m.%Y, %H:%M}",
             f"⭐ Faol Real Premium: {t['p72'] + t['p48'] + t['young']:,}",
@@ -430,7 +469,7 @@ class PremiumWatch:
             f"📥 Kirdi (1 soatda): +{joined:,}",
             f"📤 Chiqib ketdi: -{left:,}",
             f"💫 Yulduzi o'chdi: -{off:,} | 🔥 Yondi: +{on:,}",
-            f"♻️ Qoplash navbati: {queue:,} ta",
+            *self.ledger_lines(),
         ])
 
     def day_report(self, since: float) -> Dict[str, Any]:
@@ -539,7 +578,9 @@ class PremiumWatch:
             while True:
                 try:
                     self.collect()
-                    self.queue_compensation()
+                    queued = self.sync_queue()
+                    if n % 10 == 0:
+                        print(f"[ledger] {json.dumps({**self.ledger(), 'queue': queued})}", flush=True)
                     self.hourly_tick(time.time())
                     if n % 30 == 0:
                         print(f"[nazorat] {json.dumps(self.report(), ensure_ascii=False)}", flush=True)
