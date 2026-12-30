@@ -456,6 +456,22 @@ class CleanupTest(unittest.TestCase):
         self.assertIn("birinchi yozuv", self.w.set_rank("spinbetter 3"))
         self.assertIn("oldin 3-o'rin", self.w.set_rank("spinbetter 1"))
 
+    def test_nothing_is_ever_posted_to_group_or_channel(self):
+        from unittest import mock
+        from failover_autopilot import TgBotReporter
+        tg = TgBotReporter(token="t", chat_id="555", group_id="-100123")
+        with mock.patch("urllib.request.urlopen", side_effect=AssertionError("tarmoqqa chiqdi")):
+            for method in ("sendMessage", "sendPoll", "sendPhoto", "copyMessage", "forwardMessage", "pinChatMessage"):
+                for chat in ("-100123", "-100999", "@kanal", ""):
+                    self.assertEqual(tg._call(method, {"chat_id": chat})["description"], "GROUP_SEND_DISABLED")
+        sent = []
+        with mock.patch("urllib.request.urlopen", side_effect=lambda req, timeout: sent.append(req.full_url) or (_ for _ in ()).throw(OSError())):
+            tg.alert("x")
+            tg.send("y", chat_id="555")
+            tg._call("banChatMember", {"chat_id": "-100123", "user_id": 1})
+            tg._call("editChatInviteLink", {"chat_id": "-100123"})
+        self.assertEqual(len(sent), 4)
+
     def test_member_not_found_leaves_the_queue(self):
         self.real()
         self.star_lost(1)

@@ -12,8 +12,11 @@ export async function providerRequest(
 ): Promise<any> {
   throw new ProviderRefusal("SMM provayder ulanishi bu monitoring paketida o‘chirilgan.");
 }
+// Guruh/kanalga hech narsa joylanmaydi: xabar faqat shaxsiy chatga (musbat ID) ketadi.
+const isPrivateChat = (id: string | undefined) => /^[1-9]\d*$/.test(id?.trim() ?? "");
 /** Channel post via the bot; returns the new message_id. */
 export async function telegramPost(chatId: string, text: string) {
+  if (!isPrivateChat(chatId)) throw new Error("Guruh/kanalga post yuborish o‘chirilgan.");
   const token = process.env["TELEGRAM_BOT_TOKEN"] ?? process.env["BOT_TOKEN"];
   if (!token) throw new Error("Telegram bot tokeni sozlanmagan.");
   const response = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
@@ -30,7 +33,8 @@ export async function telegramCall(
   params: Record<string, string>,
 ) {
   const token = process.env["TELEGRAM_BOT_TOKEN"] ?? process.env["BOT_TOKEN"];
-  const chat = process.env["TELEGRAM_CHAT_ID"] ?? process.env["ADMIN_ID"];
+  const ids = [process.env["TELEGRAM_CHAT_ID"], process.env["ADMIN_ID"]];
+  const chat = method === "sendMessage" ? ids.find(isPrivateChat) : (ids[0] ?? ids[1]);
   if (!token || !chat) throw new Error("Telegram bot tokeni va chat ID sozlanmagan.");
   const response = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
     method: "POST",

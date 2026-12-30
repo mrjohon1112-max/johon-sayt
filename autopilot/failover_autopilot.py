@@ -105,6 +105,13 @@ class SmmFailoverClient:
         return self.post({"action": "balance"})
 
 
+def posts_to_group(method: str, chat_id: Any) -> bool:
+    """Guruh/kanalga hech narsa joylanmaydi: xabar faqat shaxsiy chatga (musbat ID) ketadi."""
+    posting = method.startswith(("send", "copy", "forward", "pin", "editMessage"))
+    target = str(chat_id or "").strip()
+    return posting and not (target.isdigit() and int(target) > 0)
+
+
 class TgBotReporter:
     def __init__(self, token: Optional[str] = None, chat_id: Optional[str] = None, group_id: Optional[str] = None) -> None:
         self.token = (token or os.environ.get("TELEGRAM_BOT_TOKEN", "") or os.environ.get("BOT_TOKEN", "")).strip()
@@ -112,6 +119,9 @@ class TgBotReporter:
         self.group_id = (group_id or os.environ.get("TARGET_GROUP_ID", "")).strip()
 
     def _call(self, method: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        if posts_to_group(method, payload.get("chat_id")):
+            print(f"[group_send_blocked] {method}", flush=True)
+            return {"ok": False, "description": "GROUP_SEND_DISABLED"}
         if not self.token:
             return {"ok": False}
         url = f"https://api.telegram.org/bot{self.token}/{method}"
