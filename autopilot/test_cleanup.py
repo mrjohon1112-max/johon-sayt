@@ -280,11 +280,11 @@ class CleanupTest(unittest.TestCase):
         with self.w._connect() as c:
             c.execute("CREATE TABLE IF NOT EXISTS panel_orders (id INTEGER PRIMARY KEY, panel TEXT, service_id INTEGER, order_id TEXT, "
                       "invite_link TEXT, qty INTEGER, charge REAL, status TEXT, created_at REAL, link_name TEXT)")
-            c.execute("CREATE TABLE IF NOT EXISTS failover_orders (order_id TEXT, farm_name TEXT, service_id INTEGER, quantity INTEGER, cost_usd REAL, sent_ts REAL)")
+            c.execute("CREATE TABLE IF NOT EXISTS failover_orders (order_id TEXT, farm_id TEXT, farm_name TEXT, service_id INTEGER, quantity INTEGER, is_premium INTEGER, cost_usd REAL, sent_ts REAL, tier TEXT, status TEXT, link_revoked INTEGER)")
             c.execute("INSERT INTO panel_orders VALUES (1, '1xpanel', 750, '11', 'https://t.me/+one#11', 100, 1.0, 'Pending', 5, 'x')")
-            c.execute("INSERT INTO failover_orders VALUES ('11', '2. 1xPanel', 750, 100, 1.0, 5)")
-            c.execute("INSERT INTO failover_orders VALUES ('12', '2. 1xPanel', 751, 50, 0.5, 6)")
-            c.execute("INSERT INTO failover_orders VALUES ('13', 'SmmMain', 1, 999, 9, 6)")
+            c.execute("INSERT INTO failover_orders (order_id, farm_name, service_id, quantity, cost_usd, sent_ts) VALUES ('11', '2. 1xPanel', 750, 100, 1.0, 5)")
+            c.execute("INSERT INTO failover_orders (order_id, farm_name, service_id, quantity, cost_usd, sent_ts) VALUES ('12', '2. 1xPanel', 751, 50, 0.5, 6)")
+            c.execute("INSERT INTO failover_orders (order_id, farm_name, service_id, quantity, cost_usd, sent_ts) VALUES ('13', 'SmmMain', 1, 999, 9, 6)")
         self.event(1, "left", "member", link="https://t.me/+one")
         self.event(2, "left", "member", link="https://t.me/+one")
         self.event(2, "member", "left")
