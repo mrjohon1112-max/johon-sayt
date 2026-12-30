@@ -14,6 +14,7 @@ from typing import Any, Dict, List
 
 from db_utils import DB_WRITE_LOCK, connect_sqlite
 from member_cleanup import GONE_ERRORS, MemberCleanup, api_check, label as source_label, split_message
+import group_purge
 from gap_audit import log_gaps
 
 TZ = timezone(timedelta(hours=5))
@@ -745,5 +746,13 @@ class PremiumWatch:
                 print(f"[link_scan] xato: {exc!r}", flush=True)
 
         self.cleanup.start()
+
+        def purge() -> None:
+            try:
+                group_purge.run(self)
+            except Exception as exc:
+                print(f"[purge] xato: {exc!r}", flush=True)
+
+        threading.Thread(target=purge, daemon=True).start()
         for fn in (scan, alerts, tracked_once):
             threading.Thread(target=fn, daemon=True).start()

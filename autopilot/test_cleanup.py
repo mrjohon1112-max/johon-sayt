@@ -338,6 +338,28 @@ class CleanupTest(unittest.TestCase):
         self.assertEqual((s["links"][0]["source"], s["links"][0]["premium"], s["links"][0]["remaining"]), ("boshqa link", 1, 1))
         self.assertEqual(sum(x.get("star_lost", 0) for x in s["unknown"]), 1)
 
+    def test_group_purge_runs_once_below_cutoff_and_stops_at_old_messages(self):
+        import group_purge
+        sent, asked = [], []
+
+        def call(method, p):
+            if method == "sendMessage":
+                sent.append(p)
+                return {"ok": True, "result": {"message_id": 5001}}
+            mid = p["message_id"]
+            asked.append(mid)
+            if mid > 4900:
+                return {"ok": True}
+            return {"ok": False, "description": "Bad Request: message can't be deleted"}
+
+        self.tg._call = call
+        s = group_purge.run(self.w, sleep=lambda x: None)
+        self.assertEqual((s["done"], s["cutoff"], s["deleted"]), ("old_blocked", 5000, 100))
+        self.assertEqual(max(asked), 5001)  # faqat o'zining belgisi; undan yangi xabarga tegmaydi
+        before = (len(sent), len(asked))
+        group_purge.run(self.w, sleep=lambda x: None)
+        self.assertEqual((len(sent), len(asked)), before)
+
     def test_member_not_found_leaves_the_queue(self):
         self.real()
         self.star_lost(1)
