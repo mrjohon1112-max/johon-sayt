@@ -254,6 +254,8 @@ class PremiumWatch:
             c.execute("INSERT OR REPLACE INTO member_link VALUES (?, ?, ?)", (uid, link, time.time()))
             new = bool(link) and c.execute("INSERT OR IGNORE INTO watch_links VALUES (?, ?, ?)",
                                            (link, str(inv.get("name") or ""), time.time())).rowcount == 1
+            if link and inv.get("name") and link not in TRACKED_LINKS:  # nom o'zgartirilsa ("sayt #ID") yangilanadi
+                c.execute("UPDATE watch_links SET name = ? WHERE link = ?", (str(inv["name"]), link))
         if new and link not in known and self._alert_chat():
             self.tg._call("sendMessage", {"chat_id": self._alert_chat(), "disable_web_page_preview": True,
                                           "text": f"🆕 YANGI INVITE LINK aniqlandi: {inv.get('name') or 'nomsiz'}\n{link}\nKuzatuvga avtomatik qo'shildi (48h/72h, chiqish, yulduz)."})
@@ -645,6 +647,7 @@ class PremiumWatch:
             try:
                 api_check(self.tg, [(o[0], o[1]) for o in MANUAL_ORDERS])
                 print(f"[summary] {json.dumps(self.summary(), ensure_ascii=False)}", flush=True)
+                print(f"[unmapped] {json.dumps(self.cleanup.unmapped(), ensure_ascii=False)}", flush=True)
                 self.scan_tracked()
                 time.sleep(120)  # restartdan keyingi update navbati bo'shasin
                 self.log_day_report()

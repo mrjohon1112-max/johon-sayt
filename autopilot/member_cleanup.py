@@ -32,6 +32,29 @@ GONE_ERRORS = ("member not found", "participant_id_invalid")  # Telegram: bu oda
 # yangi sayt/link uchun kod o'zgartirmasdan: Telegram'da link nomini "sayt #ID" qilib qo'yish kifoya
 NAME_RULE = re.compile(r"^\s*([A-Za-z][\w.\-]*)\s*#\s*(\d{1,7})\b")
 MANUAL_RULE = re.compile(r"^MANUAL-([A-Za-z]+?)(\d+)$")
+# bot/panel qo'ygan link nomlaridagi qisqa kodlar
+BIG5_CODES = {"SP": "spiderpanel", "WS": "whalesmm", "ST": "smmttop", "SM": "smmmain", "7P": "sevenpanel"}
+P_CODES = {"1X": "1xpanel", "SS": "smmserver", "GF": "growfollows", "SC": "smmcloud", "CS": "caspersmm",
+           "LP": "lordofpanels", "SD": "smmdevil", "IG": "igprovider", "PK": "smmpanelking"}
+NAME_FORMATS = (  # (regex, sayt guruhi, ID guruhi, kodlar lug'ati)
+    (NAME_RULE, 1, 2, None),                                                              # sayt #ID
+    (re.compile(r"^(SP|WS|ST|SM|7P)(\d+)_"), 1, 2, BIG5_CODES),                            # 7P21069_8014592
+    (re.compile(r"^P(1X|SS|GF|SC|CS|LP|SD|IG|PK)_(\d+)_"), 1, 2, P_CODES),                 # P1X_750_334102
+    (re.compile(r"^([A-Za-z0-9]*[A-Za-z]{3}[A-Za-z0-9]*)_(\d+)(?:_|$)"), 1, 2, None),      # SmmRz_5904_1511138
+    (re.compile(r"^(\d{2,7})\s+([A-Za-z][\w.]{3,})$"), 2, 1, None),                          # 6674 SmmRz
+)
+
+
+def parse_name(name: Any) -> Optional[Tuple[str, int]]:
+    """Link nomidan (sayt, servis ID); tanib bo'lmasa None."""
+    for rx, site, sid, codes in NAME_FORMATS:
+        m = rx.match(str(name or "").strip())
+        if m:
+            panel = codes[m.group(site)] if codes else m.group(site).lower()
+            return ("sevenpanel" if panel == "7panel" else panel), int(m.group(sid))
+    return None
+
+
 H48, H72 = 48 * 3600, 72 * 3600
 BAN_HOURS = 48
 
@@ -123,11 +146,11 @@ class MemberCleanup:
 
         with self.w._connect() as c:
             have = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-            # nomi "sayt #ID" bo'lgan linklar (panel zakazi bo'lsa, u ustun)
+            # nomidan tanilgan linklar (panel zakazi bo'lsa, u ustun)
             for r in c.execute("SELECT link, name FROM watch_links ORDER BY first_seen"):
-                m = NAME_RULE.match(str(r["name"] or ""))
-                if m:
-                    add(r["link"], m.group(1), m.group(2))
+                src = parse_name(r["name"])
+                if src:
+                    add(r["link"], *src)
             if "private_invite_links" in have:
                 for r in c.execute("SELECT link_key, invite_link FROM private_invite_links ORDER BY created_ts"):
                     panel, _, sid = str(r["link_key"]).rpartition("_")
@@ -143,11 +166,14 @@ class MemberCleanup:
                     add(r["invite_link"], r["panel_key"], r["service_id"], r["order_id"])
                     orders[str(r["order_id"])] = (str(r["panel_key"]).lower(), int(r["service_id"] or 0))
             if "panel_orders" in have:
-                for p in c.execute("SELECT panel, service_id, order_id, invite_link FROM panel_orders ORDER BY id"):
+                named = "link_name" in {r[1] for r in c.execute("PRAGMA table_info(panel_orders)")}
+                for p in c.execute(f"SELECT panel, service_id, order_id, invite_link{', link_name' if named else ''} FROM panel_orders ORDER BY id"):
                     panel, sid = str(p["panel"]), int(p["service_id"] or 0)
                     m = MANUAL_RULE.match(str(p["order_id"])) if panel == "manual" else None
                     if m:
                         panel, sid = m.group(1).lower(), int(m.group(2))
+                    elif panel == "manual" and named and parse_name(p["link_name"]):
+                        panel, sid = parse_name(p["link_name"])
                     add(p["invite_link"], panel, sid, p["order_id"])
                     orders[str(p["order_id"])] = (panel, sid)
         return orders, links
@@ -467,6 +493,14 @@ class MemberCleanup:
         for r in cleaned:
             out.setdefault(((r["site"], r["service_id"]), r["link"] or ""), Counter())["h_clean"] += r["n"]
         return out
+
+    def unmapped(self, limit: int = 40) -> List[Dict[str, Any]]:
+        """Sayt/ID si aniqlanmagan linklar: nomi va sonlari (diagnostika)."""
+        with self.w._connect() as c:
+            names = dict(c.execute("SELECT link, name FROM watch_links").fetchall())
+        rows = [{"link": link[:32], "name": names.get(link, ""), "covered": v["covered"], "lost": v["lost"]}
+                for (src, link), v in self.breakdown(0, 0).items() if src == OTHER and (v["covered"] or v["lost"])]
+        return sorted(rows, key=lambda r: -(r["covered"] + r["lost"]))[:limit]
 
     @staticmethod
     def _by_source(data: Dict[Any, Counter]) -> Dict[Tuple[str, int], Counter]:

@@ -238,6 +238,23 @@ class CleanupTest(unittest.TestCase):
             self.assertNotIn(bad, table)
         self.assertIn("SAYT #ID", self.w.summary())
 
+    def test_all_existing_link_name_formats_are_recognised(self):
+        from member_cleanup import parse_name
+        for name, want in (("7P21069_8014592", ("sevenpanel", 21069)), ("7Panel_21069", ("sevenpanel", 21069)),
+                           ("SmmRz_5904_1511138", ("smmrz", 5904)), ("SnmSpeedPanel_2060", ("snmspeedpanel", 2060)),
+                           ("P1X_750_334102", ("1xpanel", 750)), ("6674 SmmRz", ("smmrz", 6674)), ("newsite #42", ("newsite", 42)),
+                           ("Yengi", None), ("6154", None), ("Test TelekartSMM 1099", None)):
+            self.assertEqual(parse_name(name), want, name)
+
+    def test_renamed_link_is_credited_after_next_join(self):
+        for uid, name in ((1, "Yengi"), (2, "newsite #7")):
+            self.w.on_update({"chat_member": {"chat": {"id": -100}, "from": {"id": uid}, "old_chat_member": {"status": "left"},
+                                              "new_chat_member": {"status": "member", "user": {"id": uid, "is_premium": True}},
+                                              "invite_link": {"invite_link": "https://t.me/+EEEEEEEElong", "name": name}}})
+            self.cleaner.handle_update({"chat_member": {"chat": {"id": -100}, "from": {"id": uid}, "old_chat_member": {"status": "left"},
+                                                        "new_chat_member": {"status": "member", "user": {"id": uid, "is_premium": True}}}})
+        self.assertIn("• newsite #7: 0 | 2 | 0", "\n".join(self.c.source_table()))
+
     def test_member_not_found_leaves_the_queue(self):
         self.real()
         self.star_lost(1)
