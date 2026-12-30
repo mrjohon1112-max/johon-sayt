@@ -12,13 +12,17 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List
 
 from db_utils import DB_WRITE_LOCK, connect_sqlite
-from member_cleanup import MemberCleanup
+from member_cleanup import MemberCleanup, api_check, split_message
 
 TZ = timezone(timedelta(hours=5))
 MAIN_LINK = "https://t.me/+yN-ams4BCr84ZDRi"
 H48, H72 = 48 * 3600, 72 * 3600
 # doimiy kuzatuvdagi linklar: alohida blok, barcha a'zolar (oddiy + Premium) va bir martalik to'liq skaner
-TRACKED_LINKS = {"https://t.me/+o8cL2J-aaBJmMDMy": "🎯 o8cL2J LINK"}
+TRACKED_LINKS = {"https://t.me/+o8cL2J-aaBJmMDMy": "🎯 o8cL2J LINK", MAIN_LINK: "⭐ ASOSIY LINK (ID 15553)"}
+# SmmRz'da qo'lda berilgan #5904 zakazlar (panel API linklar ro'yxatini bermaydi)
+MANUAL_ORDERS = (("1511381", 5904, "https://t.me/+1g5scWmO_JRjOGE6", 5300),
+                 ("1511366", 5904, "https://t.me/+8BbLrBDcdsYyNWJi", 2750),
+                 ("1511138", 5904, "https://t.me/+sD_EwZuh_fE1NzMy", 9650))
 
 
 def monitor_only() -> bool:
@@ -111,6 +115,7 @@ class PremiumWatch:
             # mavjud linklar "yangi" deb xabar qilinmaydi
             c.execute("INSERT OR IGNORE INTO watch_links SELECT link, '', MIN(ts) FROM member_link WHERE link != '' GROUP BY link")
         self._import_tracked()
+        self._import_orders()
 
     def _import_tracked(self) -> None:
         """Eski yozuvlardagi (to'liq yoki "…" bilan qisqargan) kirishlarni TRACKED_LINKS ostiga yig'adi."""
@@ -127,6 +132,16 @@ class PremiumWatch:
                         "ON CONFLICT(user_id) DO UPDATE SET link = excluded.link, ts = excluded.ts WHERE excluded.ts >= member_link.ts",
                         (link, link))
                 c.execute("INSERT OR IGNORE INTO watch_links VALUES (?, ?, ?)", (link, TRACKED_LINKS[link], time.time()))
+
+    def _import_orders(self) -> None:
+        with DB_WRITE_LOCK, self._connect() as c:
+            if not c.execute("SELECT 1 FROM sqlite_master WHERE name='panel_orders'").fetchone():
+                return
+            for oid, sid, link, qty in MANUAL_ORDERS:
+                c.execute("INSERT OR IGNORE INTO panel_orders (panel, service_id, order_id, invite_link, link_name, qty, status, remains, created_at) "
+                          "VALUES ('smmrz', ?, ?, ?, ?, ?, 'Pending', ?, ?)",
+                          (sid, oid, f"{link}#{oid}", f"SmmRz_{sid}_{oid}", qty, qty, time.time()))
+                c.execute("UPDATE member_link SET link = ? WHERE link != ? AND link != '' AND instr(?, rtrim(link, '….')) = 1", (link, link, link))
 
     def scan_link(self, link: str, pause: float = 0.2) -> Dict[str, int]:
         """Shu linkdan kirgani ma'lum BARCHA a'zolarni bir marta getChatMember bilan tekshiradi."""
@@ -472,7 +487,7 @@ class PremiumWatch:
             *self.cleanup.hourly_lines(*rng),
             "",
             *self.ledger_lines(),
-        ])[:4000]
+        ])
 
     def day_report(self, since: float) -> Dict[str, Any]:
         """since dan beri kirganlar: link bilan / linksiz, Premium / oddiy (kirgan kun kesimida)."""
@@ -519,8 +534,10 @@ class PremiumWatch:
         chat = self._alert_chat()
         if (r and float(r[0]) >= end) or not chat:
             return False
-        if not self.tg._call("sendMessage", {"chat_id": chat, "text": self.hourly_report(end)}).get("ok"):
-            return False
+        for i, part in enumerate(split_message(self.hourly_report(end))):
+            if not self.tg._call("sendMessage", {"chat_id": chat, "text": part}).get("ok") and not i:
+                return False
+            self.cleanup.sleep(1)
         with DB_WRITE_LOCK, self._connect() as c:
             c.execute("INSERT OR REPLACE INTO watch_meta VALUES ('hourly', ?)", (str(end),))
         print("[hourly] yuborildi", flush=True)
@@ -597,6 +614,9 @@ class PremiumWatch:
         print(f"[nazorat] boshlandi | monitor_only={monitor_only()} | alert_chat_type={(info.get('result') or {}).get('type')} ok={info.get('ok')}", flush=True)
         def tracked_once() -> None:
             try:
+                api_check(self.tg, [(o[0], o[1]) for o in MANUAL_ORDERS])
+                text = self.cleanup.link_report()
+                print(f"[link_report] belgilar={len(text)} qismlar={len(split_message(text))} {json.dumps(text[:1500], ensure_ascii=False)}", flush=True)
                 self.scan_tracked()
                 time.sleep(120)  # restartdan keyingi update navbati bo'shasin
                 self.log_day_report()

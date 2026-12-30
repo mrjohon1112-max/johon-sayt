@@ -11,10 +11,13 @@ aniq tasdiqlangan a'zogina chiqariladi. Xato/timeout/FloodWait bo'lsa chiqarilma
   CLEANUP_HOURLY_LIMIT  soatiga ko'pi bilan (100)
   CLEANUP_DAILY_LIMIT   24 soatda ko'pi bilan (1000)
 """
+import json
 import math
 import os
 import threading
 import time
+import urllib.parse
+import urllib.request
 from collections import Counter
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -22,6 +25,23 @@ from db_utils import DB_WRITE_LOCK
 
 DEFAULTS = {"BATCH": 10, "PAUSE": 3, "BATCH_PAUSE": 60, "HOURLY_LIMIT": 100, "DAILY_LIMIT": 1000}
 LINKLESS, UNKNOWN, OTHER = ("username/linksiz", 0), ("noma'lum", 0), ("boshqa link", 0)
+MAIN_LINK = "https://t.me/+yN-ams4BCr84ZDRi"
+MAIN_SOURCE = ("Asosiy link", 15553)
+H48, H72 = 48 * 3600, 72 * 3600
+BAN_HOURS = 48
+
+
+def source_of(link: Optional[str], oid: str, orders: Dict[str, Tuple[str, int]], links: Dict[str, Any]) -> Tuple[Tuple[str, int], str]:
+    """(sayt, servis ID), zakaz raqami. link=None -> ma'lumot yo'q, link='' -> linksiz kirgan."""
+    if link == "":
+        return LINKLESS, ""
+    if link == MAIN_LINK:
+        return MAIN_SOURCE, ""
+    if oid in orders:
+        return orders[oid], oid
+    if link:
+        return links.get(link, (OTHER, ""))
+    return UNKNOWN, ""
 
 
 def dry_run() -> bool:
@@ -59,6 +79,9 @@ class MemberCleanup:
             c.execute("CREATE TABLE IF NOT EXISTS cleanup_skip (user_id INTEGER PRIMARY KEY, until REAL NOT NULL, why TEXT NOT NULL)")
             c.execute("CREATE TABLE IF NOT EXISTS cleanup_unban (user_id INTEGER PRIMARY KEY)")
             c.execute("CREATE TABLE IF NOT EXISTS watch_floods (ts REAL, seconds REAL, source TEXT)")
+            c.execute("CREATE TABLE IF NOT EXISTS banned_users (user_id INTEGER PRIMARY KEY, blocked_at REAL NOT NULL, "
+                      "unbanned_at REAL NOT NULL DEFAULT 0, retry_at REAL NOT NULL DEFAULT 0)")
+            c.execute("CREATE TABLE IF NOT EXISTS ban_checked (user_id INTEGER PRIMARY KEY)")
 
     # ---------------- manba (sayt / servis ID) ----------------
     def _rows(self, where: str, args: tuple) -> List[Dict[str, Any]]:
@@ -71,24 +94,21 @@ class MemberCleanup:
             rows = [dict(r) for r in c.execute(
                 f"SELECT u.user_id, u.username, u.full_name, u.left_ts, u.is_premium, u.star_lost, m.link link, {'o.order_id' if olm else 'NULL'} oid FROM user_joins u "
                 f"LEFT JOIN member_link m ON m.user_id = u.user_id{join} WHERE {where}", (args + args) if olm else args)]
-            orders, links = {}, {}
-            if "panel_orders" in have:
+        orders, links = self._order_maps()
+        for r in rows:
+            src, oid = source_of(r["link"], str(r["oid"] or ""), orders, links)
+            r.update(src=src, oid=oid)
+        return rows
+
+    def _order_maps(self) -> Tuple[Dict[str, Tuple[str, int]], Dict[str, Any]]:
+        orders, links = {}, {}
+        with self.w._connect() as c:
+            if c.execute("SELECT 1 FROM sqlite_master WHERE name = 'panel_orders'").fetchone():
                 for p in c.execute("SELECT panel, service_id, order_id, invite_link FROM panel_orders ORDER BY id"):
                     src = (str(p["panel"]), int(p["service_id"] or 0))
                     orders[str(p["order_id"])] = src
                     links[str(p["invite_link"]).split("#", 1)[0]] = (src, str(p["order_id"]))
-        for r in rows:
-            link, oid = r["link"], str(r["oid"] or "")
-            if link == "":
-                src, oid = LINKLESS, ""
-            elif oid in orders:
-                src = orders[oid]
-            elif link:
-                src, oid = links.get(link, (OTHER, ""))
-            else:
-                src, oid = UNKNOWN, ""
-            r.update(src=src, oid=oid)
-        return rows
+        return orders, links
 
     def _log_exit(self, rows: List[Dict[str, Any]], reason: str, ts: Optional[float] = None) -> None:
         with DB_WRITE_LOCK, self.w._connect() as c:
@@ -113,8 +133,75 @@ class MemberCleanup:
             return bool(c.execute("SELECT 1 FROM member_exit_log WHERE user_id = ? AND reason = 'bot_removed' AND ts > ?",
                                   (uid, time.time() - 600)).fetchone())
 
+    def _track_ban(self, upd: Dict[str, Any]) -> None:
+        cm = upd.get("chat_member") or {}
+        group = str(getattr(self.tg, "group_id", "") or "")
+        if not cm or (group and str((cm.get("chat") or {}).get("id", group)) != group):
+            return
+        new = cm.get("new_chat_member") or {}
+        uid = int((new.get("user") or {}).get("id") or 0)
+        if not uid:
+            return
+        if str(new.get("status")) == "kicked" and not self.is_own_removal(upd):
+            self._add_ban(uid, time.time())
+        elif str((cm.get("old_chat_member") or {}).get("status")) == "kicked":  # qo'lda yechilgan
+            with DB_WRITE_LOCK, self.w._connect() as c:
+                c.execute("DELETE FROM banned_users WHERE user_id = ? AND unbanned_at = 0", (uid,))
+
+    def _add_ban(self, uid: int, ts: float) -> None:
+        with DB_WRITE_LOCK, self.w._connect() as c:
+            c.execute("INSERT INTO banned_users (user_id, blocked_at) VALUES (?, ?) ON CONFLICT(user_id) DO UPDATE "
+                      "SET blocked_at = excluded.blocked_at, unbanned_at = 0, retry_at = 0 WHERE banned_users.unbanned_at > 0", (uid, ts))
+
+    def discover_bans(self, limit: int = 100, pause: float = 0.3) -> int:
+        """Eski bloklar: bazadagi chiqqan (va eski startup-unban ko'rmagan) a'zolardan 'kicked' larini topadi.
+        Haqiqiy blok vaqti noma'lum, shuning uchun 48 soat topilgan paytdan sanaladi."""
+        with self.w._connect() as c:
+            old = c.execute("SELECT 1 FROM sqlite_master WHERE name = 'unban_recovery_done'").fetchone()
+            where = "u.status = 'left'" + (" OR u.user_id NOT IN (SELECT user_id FROM unban_recovery_done)" if old else "")
+            ids = [r[0] for r in c.execute(f"SELECT u.user_id FROM user_joins u WHERE ({where}) "
+                                          "AND u.user_id NOT IN (SELECT user_id FROM ban_checked) LIMIT ?", (limit,))]
+        for uid in ids:
+            res = self._call("getChatMember", {"chat_id": self.tg.group_id, "user_id": uid})
+            if int(res.get("error_code") or 0) == 429:
+                break
+            if (res.get("result") or {}).get("status") == "kicked":
+                self._add_ban(uid, time.time())
+            with DB_WRITE_LOCK, self.w._connect() as c:
+                c.execute("INSERT OR IGNORE INTO ban_checked VALUES (?)", (uid,))
+            self.sleep(pause)
+        return len(ids)
+
+    def unban_step(self) -> int:
+        """48 soatdan oshgan bloklarni kichik partiyada yechadi."""
+        now = time.time()
+        with self.w._connect() as c:
+            ids = [r[0] for r in c.execute("SELECT user_id FROM banned_users WHERE unbanned_at = 0 AND blocked_at <= ? "
+                                          "AND retry_at <= ? ORDER BY blocked_at LIMIT ?",
+                                          (now - BAN_HOURS * 3600, now, int(cfg("BATCH"))))]
+        done = 0
+        for uid in ids:
+            self.sleep(cfg("PAUSE"))
+            res = self._call("getChatMember", {"chat_id": self.tg.group_id, "user_id": uid})
+            st = str((res.get("result") or {}).get("status") or "")
+            ok = bool(res.get("ok") and st)
+            if ok and st == "kicked":
+                ok = bool(self._call("unbanChatMember", {"chat_id": self.tg.group_id, "user_id": uid, "only_if_banned": "true"}).get("ok"))
+                done += ok
+                sql, args = "UPDATE banned_users SET unbanned_at = ? WHERE user_id = ?", (time.time(), uid)
+            else:  # allaqachon blokda emas
+                sql, args = "DELETE FROM banned_users WHERE user_id = ?", (uid,)
+            if not ok:
+                sql, args = "UPDATE banned_users SET retry_at = ? WHERE user_id = ?", (time.time() + 3600, uid)
+            with DB_WRITE_LOCK, self.w._connect() as c:
+                c.execute(sql, args)
+        if done:
+            print(f"[blacklist] blokdan yechildi={done}", flush=True)
+        return done
+
     def on_update(self, upd: Dict[str, Any]) -> None:
         """O'zi chiqqan / admin chiqargan a'zoni darhol jurnalga yozadi."""
+        self._track_ban(upd)
         cm = upd.get("chat_member") or {}
         group = str(getattr(self.tg, "group_id", "") or "")
         if not cm or (group and str((cm.get("chat") or {}).get("id", group)) != group):
@@ -274,10 +361,81 @@ class MemberCleanup:
                 except Exception as exc:
                     print(f"[cleanup] xato: {exc!r}", flush=True)
                 self.sleep(max(5.0, cfg("BATCH_PAUSE")))
+        def bans() -> None:
+            checked = 0
+            while True:
+                try:
+                    n = self.discover_bans()
+                    self.unban_step()
+                    if n:
+                        checked += n
+                        if checked % 1000 < n or n < 100:
+                            with self.w._connect() as c:
+                                found = c.execute("SELECT COUNT(*) FROM banned_users").fetchone()[0]
+                            print(f"[blacklist] tekshirildi={checked} topilgan_blok={found}", flush=True)
+                except Exception as exc:
+                    print(f"[blacklist] xato: {exc!r}", flush=True)
+                self.sleep(5 if checked else 30)
+        threading.Thread(target=bans, daemon=True).start()
         print(f"[cleanup] dry_run={dry_run()} navbatda={self.queue_size()} " + " ".join(f"{k}={cfg(k):g}" for k in DEFAULTS), flush=True)
         threading.Thread(target=loop, daemon=True).start()
 
-    # ---------------- soatlik hisobot qatorlari ----------------
+    # ---------------- manba / link kesimi ----------------
+    FIELDS = ("joined", "h_joined", "star48", "star72", "left48", "left72", "h_star", "h_left", "lost", "covered", "queue", "h_clean")
+
+    def breakdown(self, a: float, b: float) -> Dict[Tuple[Tuple[str, int], str], Counter]:
+        """{(manba, link): sonlar}. [a, b) - 'h_' ustunlari oralig'i. Premium = oldin yoki hozir yulduzli."""
+        t, now = self.w.started, time.time()
+        prem = "(u.is_premium = 1 OR u.star_lost = 1)"
+        removed = "u.user_id IN (SELECT user_id FROM member_exit_log WHERE reason = 'bot_removed')"
+        gone = f"(u.status = 'left' AND {prem} AND NOT {removed})"
+        star = "(u.star_lost = 1 AND u.joined_ts > 0 AND u.star_lost_ts - u.joined_ts <= {})"
+        left = gone[:-1] + " AND u.joined_ts > 0 AND u.left_ts - u.joined_ts <= {})"
+        cand = (f"(u.star_lost = 1 AND u.is_premium = 0 AND u.status != 'left' AND u.star_lost_ts > 0 AND u.star_lost_ts <= {now - CONFIRM_AFTER} "
+                f"AND u.user_id NOT IN (SELECT user_id FROM cleanup_skip WHERE until > {now}))")
+        cov = (f"(u.joined_ts >= {t} AND {prem} AND u.user_id NOT IN (SELECT user_id FROM watch_alerts "
+               f"WHERE kind = 'left' AND ts >= {t} AND joined_ts < {t}))")
+        lost = f"((u.status = 'left' AND u.left_ts >= {t} AND {prem}) OR (u.star_lost = 1 AND u.star_lost_ts >= {t}))"
+        cols = {"joined": "1", "h_joined": f"(u.joined_ts >= {a} AND u.joined_ts < {b})",
+                "star48": star.format(H48), "star72": star.format(H72), "left48": left.format(H48), "left72": left.format(H72),
+                "h_star": f"(u.star_lost = 1 AND u.star_lost_ts >= {a} AND u.star_lost_ts < {b})",
+                "h_left": f"({gone} AND u.left_ts >= {a} AND u.left_ts < {b})", "lost": lost, "covered": cov, "queue": cand}
+        with self.w._connect() as c:
+            have = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+            olm = "order_link_members" in have
+            sql = (f"SELECT m.link link, {'o.order_id' if olm else 'NULL'} oid, "
+                   + ", ".join(f"SUM({v}) {k}" for k, v in cols.items())
+                   + " FROM user_joins u LEFT JOIN member_link m ON m.user_id = u.user_id "
+                   + ("LEFT JOIN (SELECT user_id, order_id, MAX(joined_at) FROM order_link_members GROUP BY user_id) o "
+                      "ON o.user_id = u.user_id " if olm else "")
+                   + "GROUP BY 1, 2")
+            grouped = [dict(r) for r in c.execute(sql)]
+            cleaned = [dict(r) for r in c.execute(
+                "SELECT invite_link link, order_id oid, site, service_id, COUNT(*) n FROM member_exit_log "
+                "WHERE reason = 'bot_removed' AND ts >= ? AND ts < ? GROUP BY 1, 2, 3, 4", (a, b))]
+        orders, links = self._order_maps()
+        out: Dict[Tuple[Tuple[str, int], str], Counter] = {}
+        for r in grouped:
+            src, _ = source_of(r["link"], str(r["oid"] or ""), orders, links)
+            out.setdefault((src, r["link"] or ""), Counter()).update({k: r[k] or 0 for k in cols})
+        for r in cleaned:
+            out.setdefault(((r["site"], r["service_id"]), r["link"] or ""), Counter())["h_clean"] += r["n"]
+        return out
+
+    @staticmethod
+    def _by_source(data: Dict[Any, Counter]) -> Dict[Tuple[str, int], Counter]:
+        out: Dict[Tuple[str, int], Counter] = {}
+        for (src, _), v in data.items():
+            out.setdefault(src, Counter()).update(v)
+        return out
+
+    @staticmethod
+    def _totals(v: Counter) -> str:
+        mult = float(os.environ.get("COMP_MULTIPLIER", "") or 2)
+        rest = max(0, math.ceil(v["lost"] * mult) - v["covered"])
+        return (f"kirgan {v['joined']:,} | 💫48s/72s: {v['star48']:,}/{v['star72']:,} | 📤48s/72s: {v['left48']:,}/{v['left72']:,}"
+                f" | ♻️qoplandi/qoldi: {v['covered']:,}/{rest:,} | 🧹navbat: {v['queue']:,}")
+
     def hourly_lines(self, a: float, b: float) -> List[str]:
         with self.w._connect() as c:
             j = c.execute(
@@ -286,32 +444,69 @@ class MemberCleanup:
                 "LEFT JOIN member_link m ON m.user_id = u.user_id WHERE u.joined_ts >= ? AND u.joined_ts < ?)", (a, b)).fetchone()
             ex = {(r[0], r[1]): r[2] for r in c.execute(
                 "SELECT reason, is_premium, COUNT(*) FROM member_exit_log WHERE ts >= ? AND ts < ? GROUP BY 1, 2", (a, b))}
-            gone = Counter({(r[0], r[1]): r[2] for r in c.execute(
-                "SELECT site, service_id, COUNT(*) FROM member_exit_log WHERE ts >= ? AND ts < ? AND is_premium = 1 "
-                "AND reason != 'bot_removed' GROUP BY 1, 2", (a, b))})
             fl = c.execute("SELECT COUNT(*), COALESCE(MAX(seconds), 0) FROM watch_floods WHERE ts >= ? AND ts < ?", (a, b)).fetchone()
-        off = Counter(r["src"] for r in self._rows("u.star_lost = 1 AND u.star_lost_ts >= ? AND u.star_lost_ts < ?", (a, b)))
+            unbanned = c.execute("SELECT COUNT(*) FROM banned_users WHERE unbanned_at >= ? AND unbanned_at < ?", (a, b)).fetchone()[0]
+            waiting = c.execute("SELECT COUNT(*) FROM banned_users WHERE unbanned_at = 0").fetchone()[0]
         out = [f"📥 Qo'shildi (1 soatda): link +{j['l']:,} (⭐{j['lp']:,}) | username/linksiz +{j['o']:,} (⭐{j['op']:,})",
                f"🧹 Qat'iy filtr bilan tozalandi: {ex.get(('bot_removed', 1), 0) + ex.get(('bot_removed', 0), 0):,}",
-               f"🚶 O'zi chiqdi: Premium {ex.get(('left', 1), 0):,} | oddiy {ex.get(('left', 0), 0):,}"]
+               f"🚶 O'zi chiqdi: Premium {ex.get(('left', 1), 0):,} | oddiy {ex.get(('left', 0), 0):,}",
+               f"🔓 Qora ro'yxatdan blokdan yechildi: {unbanned:,} ta (kutmoqda: {waiting:,})"]
         admin = ex.get(("admin", 1), 0) + ex.get(("admin", 0), 0)
         if admin:
             out.append(f"👮 Admin chiqargan: {admin:,}")
-        top = sorted(set(off) | set(gone), key=lambda s: -(off[s] + gone[s]))[:5]
-        out += ["", "🔻 Muammoli manbalar (1 soat): 💫o'chdi | 📤Premium chiqdi"]
-        out += [f"• {label(s)}: {off[s]:,} | {gone[s]:,}" for s in top] or ["• yo'q"]
-
-        t = self.w.started
-        mult = float(os.environ.get("COMP_MULTIPLIER", "") or 2)
-        lost = Counter(r["src"] for r in self._rows(
-            "((u.status = 'left' AND u.left_ts >= ? AND (u.is_premium = 1 OR u.star_lost = 1)) OR (u.star_lost = 1 AND u.star_lost_ts >= ?))", (t, t)))
-        cov = Counter(r["src"] for r in self._rows(
-            "u.joined_ts >= ? AND (u.is_premium = 1 OR u.star_lost = 1) AND NOT EXISTS (SELECT 1 FROM watch_alerts a "
-            "WHERE a.user_id = u.user_id AND a.kind = 'left' AND a.ts >= ? AND a.joined_ts < ?)", (t, t, t)))
-        out += ["", "♻️ Manba bo'yicha: yo'qotilgan | qoplandi | qoldi"]
-        out += [f"• {label(s)}: {n:,} | {cov[s]:,} | {max(0, math.ceil(n * mult) - cov[s]):,}" for s, n in lost.most_common(5)] or ["• yo'q"]
-
+        out += ["", "🗂 SAYT #ID (1 soat ➜ jami; 💫o'chdi 📤chiqdi)"]
+        for src, v in sorted(self._by_source(self.breakdown(a, b)).items(), key=lambda kv: -kv[1]["joined"]):
+            out += [f"▫️ {label(src)}: +{v['h_joined']:,} | 💫{v['h_star']:,} | 📤{v['h_left']:,} | 🧹{v['h_clean']:,}",
+                    f"   {self._totals(v)}"]
         state = "DRY_RUN (hech kim chiqarilmaydi)" if dry_run() else "YOQILGAN (faqat oldin Premium, yulduzi o'chgan)"
         out += ["", f"🤖 FloodWait: {'yo‘q' if not fl[0] else f'{fl[0]} marta (eng uzun {fl[1]:.0f}s)'}",
                 f"🧹 Tozalash: {state}{' — TO‘XTAGAN: ' + self.stopped if self.stopped else ''} | navbatda {self.queue_size():,}"]
         return out
+
+    def link_report(self) -> str:
+        """/nazorat: har bir SAYT #ID va uning har bir linki."""
+        data = self.breakdown(0, 0)
+        out = ["🗂 SAYT → ID → SILKA (48s/72s = kirgandan keyin shu muddat ichida)"]
+        for src, total in sorted(self._by_source(data).items(), key=lambda kv: -kv[1]["joined"]):
+            out += ["", f"▪️ {label(src)} — {self._totals(total)}"]
+            links = sorted(((k[1], v) for k, v in data.items() if k[0] == src and k[1]), key=lambda kv: -kv[1]["joined"])
+            out += [f"• {link}: {self._totals(v)}" for link, v in links]
+        return "\n".join(out)
+
+
+def split_message(text: str, size: int = 3800) -> List[str]:
+    """Telegram limiti uchun qator chegarasida bo'ladi."""
+    parts, cur = [], ""
+    for line in text.split("\n"):
+        if cur and len(cur) + len(line) + 1 > size:
+            parts.append(cur)
+            cur = ""
+        cur = f"{cur}\n{line}" if cur else line[:size]
+    return parts + [cur]
+
+
+def api_check(tg: Any, orders: List[Tuple[str, int]]) -> None:
+    """Faqat o'qish: ikkala panel ulanganini va bot huquqini logga yozadi (kalitlar chiqarilmaydi)."""
+    def post(url: str, key: str, payload: Dict[str, Any]) -> Any:
+        data = urllib.parse.urlencode({**payload, "key": key}).encode()
+        req = urllib.request.Request(url, data=data, headers={"User-Agent": "Mozilla/5.0"})
+        try:
+            with urllib.request.urlopen(req, timeout=40) as r:
+                return json.loads(r.read().decode("utf-8", "replace"))
+        except Exception as exc:
+            return {"error": type(exc).__name__}
+    panels = (("smmrz", os.environ.get("SMMRZ_API_URL", "https://smmrz.com/api/v2"), os.environ.get("SMMRZ_API_KEY", ""), 5904),
+              ("lordofpanels", os.environ.get("FARM_API_URL_7", "") or "https://thelordofthepanels.com/api/v2",
+               os.environ.get("FARM_API_KEY_7", ""), 15553))
+    for name, url, key, sid in panels:
+        bal, services = post(url, key, {"action": "balance"}), post(url, key, {"action": "services"})
+        svc = next((x for x in services if str(x.get("service")) == str(sid)), None) if isinstance(services, list) else None
+        res = {"panel": name, "balance": str(bal.get("balance", bal.get("error")))[:60] if isinstance(bal, dict) else "?",
+               "service": sid, "service_name": str(svc.get("name"))[:90] if svc else None}
+        if name == "smmrz":
+            res["statuses"] = {o: post(url, key, {"action": "status", "order": o}) for o, _ in orders}
+            res["orders_list_api"] = str(post(url, key, {"action": "orders"}))[:200]
+        print(f"[api_check] {json.dumps(res)}", flush=True)
+    me = (tg._call("getMe", {}).get("result") or {}).get("id")
+    cm = tg._call("getChatMember", {"chat_id": tg.group_id, "user_id": me}).get("result") or {}
+    print(f"[api_check] bot_status={cm.get('status')} can_restrict_members={cm.get('can_restrict_members')}", flush=True)

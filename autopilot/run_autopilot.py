@@ -11,6 +11,7 @@ from deep_audit import run_and_send_deep_audit
 from farm_scanner import default_farms_json_path, scan_all_16_farms, scan_all_real_premium_under_2usd
 from invite_link_manager import PrivateInviteLinkManager, panel_short_code
 from smmdevil_744_drip import start_smmdevil_744_drip
+from member_cleanup import split_message
 from premium_watch import PremiumWatch, install_order_block, monitor_only, order_allow
 from failover_autopilot import (
     FailoverAutopilot16,
@@ -159,6 +160,10 @@ def start_command_listener(bot: FailoverAutopilot16, cleaner: AntiRaidCleaner, t
                                 print(f"[cmd_bridge] Komanda qabul qilindi: {text} (chat_id={chat_id})", flush=True)
                                 if text.split()[0].split("@")[0] == "/nazorat":
                                     reply = watch.report()
+                                    for part in split_message(watch.cleanup.link_report()):
+                                        tg.send(reply, chat_id=chat_id)
+                                        reply = part
+                                        time.sleep(1)
                                 else:
                                     reply = bot.handle_command(text, dry_run=dry_run)
                                 if reply:
@@ -271,11 +276,7 @@ def main() -> None:
     if cancel_panel:
         threading.Thread(target=cancel_open_orders, args=(bot, cancel_panel), daemon=True).start()
 
-    if mode == "live":
-        threading.Thread(
-            target=lambda: cleaner.unban_all_recorded_members(dry_run=False),
-            daemon=True,
-        ).start()
+    # bloklanganlar 48 soatdan keyin member_cleanup orqali yechiladi (startupdagi darhol-unban o'chirilgan)
 
     if mode in ("dry_run", "audit"):
         print(f"[autopilot] MDH GEO-FILTR + $1.45/1K + ANTI-RAID CLEANER AUDITI -> {farms_json} (0 USD)", flush=True)

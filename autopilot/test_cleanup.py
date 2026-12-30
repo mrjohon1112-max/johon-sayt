@@ -176,8 +176,37 @@ class CleanupTest(unittest.TestCase):
         now = time.time()
         text = self.w.hourly_report(now + 1)
         for part in ("link +1 (⭐1) | username/linksiz +2 (⭐1)", "O'zi chiqdi: Premium 1 | oddiy 1",
-                     "smmrz #6674: 0 | 1", "smmrz #6674: 1 | 1 | 1", "FloodWait: yo‘q", "DRY_RUN (hech kim chiqarilmaydi) | navbatda 0"):
+                     "▫️ smmrz #6674: +1 | 💫0 | 📤1 | 🧹0", "📤48s/72s: 1/1 | ♻️qoplandi/qoldi: 1/1", "blokdan yechildi: 0 ta", "FloodWait: yo‘q", "DRY_RUN (hech kim chiqarilmaydi) | navbatda 0"):
             self.assertIn(part, text)
+
+    def test_blacklist_unbans_only_after_48_hours(self):
+        self.event(5, "member", "kicked", actor=999)  # admin bloklagan
+        self.event(6, "member", "kicked", actor=999)
+        self.assertEqual(self.c.unban_step(), 0)
+        with self.w._connect() as c:
+            c.execute("UPDATE banned_users SET blocked_at = blocked_at - 49 * 3600 WHERE user_id = 5")
+        self.tg.users = {5: {"status": "kicked"}}
+        self.tg.flood = {"unbanChatMember": 9}
+        self.assertEqual(self.c.unban_step(), 1)
+        self.assertIn(10, self.waits)
+        self.assertEqual(set(self.tg.did("unbanChatMember")), {5})
+        self.assertIn("blokdan yechildi: 1 ta (kutmoqda: 1)", "\n".join(self.c.hourly_lines(time.time() - 60, time.time() + 60)))
+
+    def test_old_bans_are_discovered_and_wait_48_hours(self):
+        with self.w._connect() as c:
+            c.execute("INSERT INTO user_joins (user_id, joined_ts, status, left_ts) VALUES (7, 1, 'left', 2)")
+        self.tg.users = {7: {"status": "kicked"}}
+        self.assertEqual((self.c.discover_bans(pause=0), self.c.discover_bans(pause=0), self.c.unban_step()), (1, 0, 0))
+        with self.w._connect() as c:
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM banned_users").fetchone()[0], 1)
+
+    def test_link_report_lists_site_id_and_link_without_names(self):
+        self.event(1, "left", "member", link="https://t.me/+zzz")
+        self.event(2, "left", "member", link="https://t.me/+yN-ams4BCr84ZDRi")
+        text = self.c.link_report()
+        for part in ("Asosiy link #15553", "• https://t.me/+zzz: kirgan 1", "boshqa link"):
+            self.assertIn(part, text)
+        self.assertNotIn("u1", text)
 
     def test_hourly_tick_sends_once(self):
         end = time.time() - time.time() % 3600
