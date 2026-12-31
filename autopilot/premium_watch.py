@@ -15,6 +15,7 @@ from typing import Any, Dict, List
 from db_utils import DB_WRITE_LOCK, connect_sqlite
 from member_cleanup import GONE_ERRORS, MemberCleanup, api_check, label as source_label, split_message
 import group_purge
+import minus_report
 import userbot_purge
 import analytics
 from radar import Radar
@@ -841,6 +842,14 @@ class PremiumWatch:
 
         self.cleanup.start()
         self.radar.start()
+
+        def minus() -> None:
+            try:
+                minus_report.run_once(self)
+            except Exception as exc:
+                print(f"[minus_report] xato: {exc!r}", flush=True)
+
+        threading.Thread(target=minus, daemon=True).start()
 
         def purge() -> None:
             try:
