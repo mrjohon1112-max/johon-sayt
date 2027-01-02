@@ -57,7 +57,7 @@ def parse_name(name: Any) -> Optional[Tuple[str, int]]:
 
 
 H48, H72 = 48 * 3600, 72 * 3600
-
+REMOVAL_SECONDS = 120
 
 
 def source_of(link: Optional[str], oid: str, orders: Dict[str, Tuple[str, int]], links: Dict[str, Any]) -> Tuple[Tuple[str, int], str]:
@@ -82,7 +82,7 @@ def dry_run() -> bool:
 
 
 # oldin Premium (star_lost faqat is_premium=1 bo'lganlarga qo'yiladi), 1 soat oldin ham yulduzsiz deb topilgan
-CANDIDATE = "star_lost = 1 AND is_premium = 0 AND status != 'left' AND star_lost_ts > 0 AND star_lost_ts <= ?"
+CANDIDATE = "star_lost = 1 AND is_premium = 0 AND status != 'left' AND star_lost_ts >= joined_ts AND star_lost_ts > 0 AND star_lost_ts <= ?"
 CONFIRM_AFTER = 3600
 PREVIEW_SIZE = 20
 
@@ -335,8 +335,7 @@ class MemberCleanup:
             if self.verify(uid):
                 now = time.time()
                 self._log_exit([r], "bot_removed", now)  # chiqarishdan OLDIN saqlanadi
-                # Telegram removes a current member and leaves them free to rejoin.
-                ban = self._call("unbanChatMember", {"chat_id": self.tg.group_id, "user_id": uid, "only_if_banned": "false"})
+                ban = self._call("banChatMember", {"chat_id": self.tg.group_id, "user_id": uid, "revoke_messages": "false", "until_date": int(time.time()) + REMOVAL_SECONDS})
                 if not ban.get("ok"):
                     with DB_WRITE_LOCK, self.w._connect() as c:
                         c.execute("DELETE FROM member_exit_log WHERE user_id = ? AND ts = ? AND reason = 'bot_removed'", (uid, now))
@@ -354,55 +353,7 @@ class MemberCleanup:
             print(f"[cleanup] chiqarildi={removed} navbatda={self.queue_size()}", flush=True)
         return removed
 
-    def clear_old_blocks(self) -> None:
-        # One snapshot per group. Never kick anyone while processing historical IDs.
-        group = str(self.tg.group_id or '')
-        if not group or dry_run():
-            return
-        key = 'clear_existing_blocks_v1:' + group
-        while True:
-            try:
-                with DB_WRITE_LOCK, self.w._connect() as c:
-                    c.execute('CREATE TABLE IF NOT EXISTS unblock_once (gid TEXT, uid INTEGER, retry REAL DEFAULT 0, PRIMARY KEY(gid,uid))')
-                    state = c.execute('SELECT v FROM watch_meta WHERE k=?',(key,)).fetchone()
-                    if state and state[0]=='done':
-                        return
-                    if not state:
-                        tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-                        c.execute("INSERT OR IGNORE INTO unblock_once(gid,uid) SELECT ?,user_id FROM member_exit_log WHERE reason IN ('bot_removed','raid_removed','admin') AND user_id>0",(group,))
-                        for table,cond in [('banned_users','unbanned_at=0'),('cleanup_unban','1')]:
-                            if table in tables:
-                                c.execute(f'INSERT OR IGNORE INTO unblock_once(gid,uid) SELECT ?,user_id FROM {table} WHERE user_id>0 AND {cond}',(group,))
-                        c.execute('INSERT INTO watch_meta VALUES (?,?)',(key,'running'))
-                    left = c.execute('SELECT count(*) FROM unblock_once WHERE gid=?',(group,)).fetchone()[0]
-                    if not left:
-                        c.execute("UPDATE watch_meta SET v='done' WHERE k=?",(key,))
-                        print('[blacklist] known pending=0',flush=True)
-                        return
-                    ids = [r[0] for r in c.execute('SELECT uid FROM unblock_once WHERE gid=? AND retry<=? ORDER BY rowid LIMIT 40',(group,time.time()))]
-                if not ids:
-                    time.sleep(60)
-                    continue
-                ok=0
-                for uid in ids:
-                    res=self._call('unbanChatMember',{'chat_id':group,'user_id':uid,'only_if_banned':'true'})
-                    with DB_WRITE_LOCK, self.w._connect() as c:
-                        if res.get('ok'):
-                            c.execute('DELETE FROM unblock_once WHERE gid=? AND uid=?',(group,uid))
-                            ok+=1
-                        else:
-                            c.execute('UPDATE unblock_once SET retry=? WHERE gid=? AND uid=?',(time.time()+1800,group,uid))
-                    if 'rights' in str(res.get('description','')).lower():
-                        time.sleep(60)
-                        break
-                    time.sleep(0.3)
-                print(f'[blacklist] processed={ok} known pending={left-ok}',flush=True)
-            except Exception as exc:
-                print('[blacklist] error',repr(exc),flush=True)
-                time.sleep(60)
-
     def start(self) -> None:
-        threading.Thread(target=self.clear_old_blocks, daemon=True).start()
         def loop() -> None:
             while True:
                 try:
@@ -410,7 +361,7 @@ class MemberCleanup:
                 except Exception as exc:
                     print(f"[cleanup] xato: {exc!r}", flush=True)
                 self.sleep(max(5.0, cfg("BATCH_PAUSE")))
-        print(f"[cleanup] expiry-only no-ban dry_run={dry_run()} navbatda={self.queue_size()} " + " ".join(f"{k}={cfg(k):g}" for k in DEFAULTS), flush=True)
+        print(f"[cleanup] expiry-only timed-120s dry_run={dry_run()} navbatda={self.queue_size()} " + " ".join(f"{k}={cfg(k):g}" for k in DEFAULTS), flush=True)
         threading.Thread(target=loop, daemon=True).start()
 
     # ---------------- manba / link kesimi ----------------
