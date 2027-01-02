@@ -37,8 +37,6 @@ class AntiRaidCleaner:
     - Faqat "joined / left" tizim xabarlarini va foydalanuvchi xabar yozganda taqiqlangan reklama
       silkasini (deleteMessage) o'chiradi.
     - Kuniga 3-4 marta jonli so'rovnoma (sendPoll) yuboradi.
-    - Ishga tushganda avval bazaga yozilgan barcha user_id larni unbanChatMember(only_if_banned=True)
-      orqali blokdan chiqarib tekshiradi.
     """
 
     def __init__(
@@ -86,12 +84,6 @@ class AntiRaidCleaner:
                     detail TEXT NOT NULL,
                     counter_push_qty INTEGER NOT NULL DEFAULT 0,
                     created_ts REAL NOT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS unban_recovery_done (
-                    user_id INTEGER PRIMARY KEY,
-                    unbanned_ts REAL NOT NULL,
-                    ok INTEGER NOT NULL DEFAULT 1
                 );
 
                 CREATE TABLE IF NOT EXISTS member_leaves (
@@ -331,92 +323,6 @@ class AntiRaidCleaner:
         if dry_run:
             return {"ok": True, "simulated": True, "action": "deleteMessage", "message_id": message_id}
         return self.tg._call("deleteMessage", {"chat_id": chat_id, "message_id": int(message_id)})
-
-    def unban_all_recorded_members(self, dry_run: bool = False) -> Dict[str, Any]:
-        """
-        Avval bot tomonidan guruhda qayd etilgan (user_joins) barcha non-admin foydalanuvchilarni
-        unbanChatMember(only_if_banned=True) bilan blokdan chiqaradi.
-        only_if_banned=True faqat ban qilinganlarga ta'sir qiladi, hozirgi a'zolarni chiqarmaydi!
-        """
-        chat_id = str(getattr(self.tg, "group_id", "") or "").strip()
-        if not chat_id:
-            return {"ok": False, "reason": "no_group_id", "checked": 0, "unbanned_ok": 0, "errors": 0}
-
-        # Agar eski RAID_MODE lockdown qolib ketgan bo'lsa, guruh ruxsatlarini darhol ochamiz
-        try:
-            with self._lock, self._connect() as conn:
-                st = conn.execute("SELECT lockdown_active FROM autopilot_state WHERE id = 1").fetchone()
-                if st and int(st["lockdown_active"]):
-                    self.shield.release_lockdown(self.tg, dry_run=dry_run)
-                    conn.execute("UPDATE autopilot_state SET lockdown_active = 0 WHERE id = 1")
-        except Exception:
-            pass
-
-        admin_ids = self._get_admin_ids(chat_id) if not dry_run else set()
-
-        with self._lock, self._connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT uj.user_id
-                FROM user_joins uj
-                LEFT JOIN unban_recovery_done ur ON ur.user_id = uj.user_id
-                WHERE ur.user_id IS NULL
-                ORDER BY uj.joined_ts DESC
-                """
-            ).fetchall()
-
-        user_ids = [int(r["user_id"]) for r in rows if int(r["user_id"]) not in admin_ids]
-        unbanned_ok = 0
-        errors = 0
-        now_ts = time.time()
-
-        print(f"[unban_recovery] Boshlanmoqda: chat={chat_id}, tekshiriladigan user_id={len(user_ids)} ta (adminlar={len(admin_ids)} ta o'tkazib yuborildi)", flush=True)
-
-        for uid in user_ids:
-            if dry_run:
-                unbanned_ok += 1
-                continue
-            res = self.tg._call(
-                "unbanChatMember",
-                {"chat_id": chat_id, "user_id": uid, "only_if_banned": "true"},
-            )
-            if not res.get("ok") and int(res.get("error_code", 0) or 0) == 429:
-                retry_after = float(((res.get("parameters") or {}).get("retry_after")) or 3)
-                time.sleep(min(retry_after + 0.5, 15.0))
-                res = self.tg._call(
-                    "unbanChatMember",
-                    {"chat_id": chat_id, "user_id": uid, "only_if_banned": "true"},
-                )
-
-            ok_flag = 1 if res.get("ok") else 0
-            if ok_flag:
-                unbanned_ok += 1
-            else:
-                errors += 1
-
-            with self._lock, self._connect() as conn:
-                conn.execute(
-                    "INSERT OR REPLACE INTO unban_recovery_done (user_id, unbanned_ts, ok) VALUES (?, ?, ?)",
-                    (uid, now_ts, ok_flag),
-                )
-            time.sleep(0.05)
-
-        summary = (
-            f"🔓 XAVFSIZLIK TUZATISHI + UNBAN YAKUNLANDI\n"
-            f"• banChatMember va RAID_MODE bloklovi 100% O'CHIRILDI (bot endi hech kimni ban/kick qilmaydi).\n"
-            f"• Faqat reklama silkalari va joined/left tizim xabarlari deleteMessage bilan o'chiriladi.\n"
-            f"• Bazadan tekshirilgan user_id: {len(user_ids)} ta | unbanChatMember(only_if_banned=True) muvaffaqiyatli: {unbanned_ok} ta | xato: {errors} ta."
-        )
-        print(f"[unban_recovery] {summary}", flush=True)
-        if not dry_run:
-            self.tg.send(summary)
-
-        return {
-            "ok": True,
-            "checked": len(user_ids),
-            "unbanned_ok": unbanned_ok,
-            "errors": errors,
-        }
 
     def handle_update(self, upd: Dict[str, Any], planned_per_min: int = 0, dry_run: bool = False) -> Dict[str, Any]:
         """
