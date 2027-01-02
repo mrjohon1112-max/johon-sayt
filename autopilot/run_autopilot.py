@@ -46,7 +46,10 @@ def interval_report(watch, end=None):
         c.execute('BEGIN')
         def counts(sql, args=()):
             return tuple(int(x or 0) for x in c.execute(sql, args).fetchone())
-        total, prem = counts('SELECT COUNT(*), SUM(is_premium=1 OR star_lost=1) FROM user_joins WHERE joined_ts>=? AND joined_ts<?', (start,end))
+        total, prem = counts('''SELECT COUNT(*), SUM(premium) FROM (
+            SELECT premium FROM interval_joins WHERE ts>=? AND ts<? UNION ALL
+            SELECT is_premium=1 OR star_lost=1 FROM user_joins u WHERE joined_ts>=? AND joined_ts<?
+            AND NOT EXISTS (SELECT 1 FROM interval_joins j WHERE j.user_id=u.user_id AND j.ts=u.joined_ts))''',(start,end,start,end))
         active, mature, members, ever, ever_p = counts("""SELECT SUM(status!='left' AND is_premium=1 AND star_lost=0),
             SUM(status!='left' AND is_premium=1 AND star_lost=0 AND joined_ts<=?), SUM(status!='left'), COUNT(*),
             SUM(is_premium=1 OR star_lost=1) FROM user_joins""", (time.time()-172800,))
@@ -54,6 +57,7 @@ def interval_report(watch, end=None):
             FROM member_exit_log e LEFT JOIN user_joins u ON u.user_id=e.user_id
             WHERE e.ts>=? AND e.ts<? ORDER BY e.ts""",(start,end)).fetchall()
         queued = counts("SELECT SUM(qty_needed-qty_filled) FROM compensation_queue WHERE tier_group='prem' AND qty_needed>qty_filled")[0]
+        all_exits, all_p = counts('SELECT COUNT(*),SUM(is_premium) FROM member_exit_log')
         cleaned, voluntary = counts("SELECT SUM(reason='bot_removed'),SUM(reason='left') FROM member_exit_log")
     stars = {r['user_id']:r['src'] for r in watch.cleanup._rows('u.star_lost=1 AND u.star_lost_ts>=? AND u.star_lost_ts<?',(start,end))}
     exits = {}
@@ -76,7 +80,7 @@ def interval_report(watch, end=None):
     fmt=lambda t: datetime.fromtimestamp(t,TZ).strftime('%d.%m %H:%M')
     result=(f'YOPILDI (12 soatlik minus to‘liq qoplandi, +{delta:,} ta foyda)' if delta>=0 else f'QOLDI (qoplashga yana {-delta:,} ta Premium yetishmayapti)')
     top=' · '.join(f'{s} −{n:,}' for s,n in sources.most_common(3)) or 'yo‘q'
-    print('[interval12] '+json.dumps(dict(end=end,joins=total,premium=prem,exits=len(exits),stars=len(stars),cleaned=len(removed),minus_p=lost_p,active=active,mature=mature,members=members,ever=ever,ever_p=ever_p,cleaned_all=cleaned,voluntary=voluntary,queue=queued,ledger=led,top=top),ensure_ascii=False),flush=True)
+    print('[interval12] '+json.dumps(dict(end=end,joins=total,premium=prem,exits=len(exits),stars=len(stars),cleaned=len(removed),minus_p=lost_p,active=active,mature=mature,members=members,ever=ever,ever_p=ever_p,all_exits=all_exits,all_p=all_p,cleaned_all=cleaned,voluntary=voluntary,queue=queued,ledger=led,top=top),ensure_ascii=False),flush=True)
     return '\n'.join(['📊 12 SOATLIK ORALIQ HISOB-KITOB',f'{fmt(start)} – {fmt(end)} (Toshkent)',
         f'Kirganlar {total:,} | ⭐ {prem:,} · Oddiy {total-prem:,}',
         f'Minus {len(exits)+len(stars):,} | Tark etganlar {len(exits):,} · Yulduzi o‘chgan {len(stars):,}',
@@ -99,6 +103,9 @@ def interval_worker(watch):
             if not logged:
                 interval_report(watch,now)
                 logged=True
+            if not last and now-slot<600:
+                with DB_WRITE_LOCK, watch._connect() as c:
+                    c.execute("INSERT OR IGNORE INTO watch_meta VALUES ('interval12_sent',?)",(str(slot-43200),))
             if (not last and now-slot<600) or (last and int(last[0])<slot):
                 chat=str(watch._alert_chat() or '')
                 if chat.isdigit() and int(chat)>0 and watch.tg._call('sendMessage',{'chat_id':chat,'text':interval_report(watch,slot)}).get('ok'):
