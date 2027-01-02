@@ -565,59 +565,70 @@ class PremiumWatch:
                 f"({datetime.fromtimestamp(float(ts), TZ):%d.%m %H:%M} holati)"]
 
     def hourly_report(self, end: float) -> str:
-        """[end-1 soat, end) bo'yicha bir ekranli qisqa hisobot: maqsad, 72 soatlik ogohlantirish, manbalar."""
-        t = self.stats()["total"]
+        start = end - 3600
         self.cleanup.sync_exits()
-        a = max(end - 3600, self.started)
+        goal = max(1, int(os.environ.get('TARGET_PREMIUM') or 650000))
         with self._connect() as c:
-            def losses(since: float):
-                r = c.execute(f"SELECT COUNT(*), COALESCE(SUM(star), 0) FROM ({self.LOSSES}) WHERE ts >= ? AND ts < ?",
-                              (max(since, self.started), end)).fetchone()
-                return r[0], r[1]
-            (hour, star), (l24, _), (l48, _), (l72, _) = [losses(end - s) for s in (3600, 86400, H48, H72)]
-            j = c.execute(
-                "SELECT COALESCE(SUM(p), 0) n, COALESCE(SUM(p AND l), 0) linked, COALESCE(SUM(NOT p), 0) plain FROM "
-                "(SELECT (u.is_premium = 1 OR u.star_lost = 1) p, COALESCE(m.link, '') != '' l FROM user_joins u "
-                "LEFT JOIN member_link m ON m.user_id = u.user_id WHERE u.joined_ts >= ? AND u.joined_ts < ?)",
-                (end - 3600, end)).fetchone()
-            cleaned, removed = c.execute("SELECT COALESCE(SUM(ts >= ? AND ts < ?), 0), COUNT(*) FROM member_exit_log "
-                                         "WHERE reason = 'bot_removed'", (end - 3600, end)).fetchone()
-            raided = c.execute("SELECT COUNT(*) FROM member_exit_log WHERE reason = 'raid_removed' AND ts >= ? AND ts < ?",
-                               (end - 3600, end)).fetchone()[0]
-            starless = c.execute("SELECT COUNT(*) FROM user_joins WHERE star_lost = 1 AND is_premium = 0 AND status != 'left'").fetchone()[0]
-            scanned, members = c.execute("SELECT COALESCE(SUM(last_star_check_ts > ?), 0), COUNT(*) FROM user_joins "
-                                         "WHERE status != 'left'", (end - 86400,)).fetchone()
-        # tezlik: oxirgi 24 soatni undan oldingi 24 soat bilan solishtiramiz (to'liq 48 soat kuzatilgan bo'lsa)
-        if end - self.started < H48:
-            trend = "➡️ solishtirishga ma'lumot yetarli emas"
-        elif l24 > (l48 - l24) * 1.15:
-            trend = f"📈 tezlashyapti (oldingi sutka -{l48 - l24:,})"
-        elif l24 < (l48 - l24) * 0.85:
-            trend = f"📉 sekinlashyapti (oldingi sutka -{l48 - l24:,})"
-        else:
-            trend = f"➡️ barqaror (oldingi sutka -{l48 - l24:,})"
-        forecast = round(l24 / max(3600, min(86400, end - self.started)) * H72)
-        d = self.ledger()
-        out = [f"📊 SOATLIK HISOBOT | {datetime.fromtimestamp(end, TZ):%d.%m.%Y, %H:%M}",
-               *self.target_lines(t["p72"] + t["p48"] + t["young"]),
-               f"✅ Pishgan: 48s: {t['p72'] + t['p48']:,} | 72s: {t['p72']:,}",
-               "", "📉 OXIRGI 1 SOAT:",
-               f"➕ Kirdi Premium: +{j['n']:,} (link: {j['linked']:,} | @username: {j['n'] - j['linked']:,})",
-               f"👤 Kirdi oddiy: +{j['plain']:,}",
-               f"➖ Chiqdi: -{hour:,} (o'zi chiqqan: {hour - star:,} | yulduzi o'chgan: {star:,})",
-               f"🧹 Tozalandi: {cleaned:,} ta",
-               "", "⚠️ 72 SOAT OGOHLANTIRISH:",
-               f"• Yulduzi o'chgan, hali guruhda: {starless:,} (jami tozalangan: {removed:,})",
-               f"• Yo'qotish: 24s -{l24:,} | 48s -{l48:,} | 72s -{l72:,}",
-               f"• Tezlik: {trend}",
-               f"• Keyingi 72 soatda kutilayotgan chiqish: ~{forecast:,}",
-               "", f"♻️ Qoplandi: {d['covered']:,} | Qoldi: {d['left']:,}",
-               f"🔎 Skaner (24s): {scanned:,} / {members:,} a'zo",
-               f"🛡 Radar: {'yoqilgan' if self.radar.on else 'O‘CHIQ'} | 1 soatda chiqarilgan oddiy: {raided:,}"]
-        top = self._top_sources(a, end)
-        if top:
-            out += ["", "🗂 MANBALAR, 1 soat (+kirdi / -chiqdi):", *top]
-        return "\n".join(out)
+            c.execute('BEGIN')
+            def sums(sql, args=()):
+                return tuple(int(v or 0) for v in c.execute(sql,args).fetchone())
+            members, active, mature, pending = sums('''SELECT COUNT(*), SUM(is_premium=1 AND star_lost=0),
+                SUM(is_premium=1 AND star_lost=0 AND joined_ts<=?), SUM(star_lost=1 AND is_premium=0)
+                FROM user_joins WHERE status!='left' ''',(time.time()-H48,))
+            total, plus, linked, unknown = sums('''WITH incoming AS (
+                SELECT user_id,ts,premium FROM interval_joins WHERE ts>=? AND ts<? UNION ALL
+                SELECT user_id,joined_ts,is_premium=1 OR star_lost=1 FROM user_joins u WHERE joined_ts>=? AND joined_ts<?
+                AND NOT EXISTS (SELECT 1 FROM interval_joins j WHERE j.user_id=u.user_id AND j.ts=u.joined_ts))
+                SELECT COUNT(*),SUM(i.premium),SUM(m.link!=''),SUM(m.user_id IS NULL) FROM incoming i
+                LEFT JOIN member_link m ON m.user_id=i.user_id AND ABS(m.ts-i.ts)<5''',(start,end,start,end))
+            cleaned, removed = sums("SELECT SUM(ts>=? AND ts<?),COUNT(*) FROM member_exit_log WHERE reason='bot_removed'",(start,end))
+            queue, = sums("SELECT SUM(qty_needed-qty_filled) FROM compensation_queue WHERE tier_group='prem' AND qty_needed>qty_filled")
+            history = c.execute('''SELECT e.user_id,e.ts,e.is_premium,e.site,e.service_id,e.reason,u.star_lost_ts,u.joined_ts,u.star_lost
+                FROM member_exit_log e LEFT JOIN user_joins u ON u.user_id=e.user_id
+                WHERE e.ts>=? AND e.ts<? AND e.reason!='bot_removed' ORDER BY e.ts''',(end-H72,end)).fetchall()
+            events = {uid:(ts,'star',None) for uid,ts in c.execute('SELECT user_id,star_lost_ts FROM user_joins WHERE star_lost=1 AND star_lost_ts>=? AND star_lost_ts<?',(end-H72,end))}
+        for uid,ts,p,site,sid,reason,lost,joined,flag in history:
+            if flag and lost and (joined or 0)<=lost<=ts:
+                continue
+            if uid not in events or (events[uid][1]!='star' and reason!='scan'):
+                events[uid]=(ts,'premium' if p else 'plain',(site,sid))
+        stars = {r['user_id']:r['src'] for r in self.cleanup._rows('u.star_lost=1 AND u.star_lost_ts>=? AND u.star_lost_ts<?',(start,end))}
+        counts, sources = Counter(), Counter()
+        for uid,(ts,kind,src) in events.items():
+            if ts<start:
+                continue
+            counts[kind]+=1
+            src=src or stars.get(uid)
+            name=source_label(src) if src and src[0] and src[0] not in ('username/linksiz','boshqa link') else 'Noma’lum'
+            sources[name]+=1
+        minus=counts['premium']+counts['star']
+        delta=plus-minus
+        all_loss=minus+counts['plain']
+        d=self.ledger()
+        def stamp(t):
+            return datetime.fromtimestamp(t,TZ)
+        out=['📊 SOATLIK HISOBOT',f'📅 {stamp(start):%d.%m.%Y | %H:%M} – {stamp(end):%H:%M}', '',
+             f"{'🟢' if delta>=0 else '🔴'} NATIJA  {delta:+,} PREMIUM",
+             (f'✅ YOPILDI · Sof o‘sish {delta:,} ta' if delta>=0 else f'❌ QOLDI · Yana {-delta:,} ta Premium kerak'),
+             '', '👥 GURUH HOLATI · skaner', f'Jami a’zolar — {members:,}', f'⭐ Real Premium — {active:,}',
+             f'✅ Pishgan (48h+) — {mature:,}', f'⏳ Pishayotgan (<48h) — {active-mature:,}', f'👤 Oddiy — {members-active:,}',
+             '',f'🎯 Maqsad — {goal:,}', f'Bajarildi — {active*100/goal:.2f}%', f'Qoldi — {max(0,goal-active):,} ta',
+             '',f'📥 KIRGANLAR — {total:,} TA',f'⭐ Premium — {plus:,}',f'👤 Oddiy — {total-plus:,}',
+             f'🔗 Link orqali — {linked:,}', f'🌐 Username / linksiz — {total-linked-unknown:,}']
+        if unknown:
+            out.append(f'Manbasi noma’lum — {unknown:,}')
+        out += ['',f'📤 MINUS — {all_loss:,} TA',f"⭐ Premium chiqib ketdi — {counts['premium']:,}",
+                f"💔 Yulduzi o‘chdi — {counts['star']:,}",f"👤 Oddiy chiqib ketdi — {counts['plain']:,}",
+                f'🔴 Sof Premium minus — {minus:,} ta','', '⚖️ PREMIUM BALANSI',f'{plus:,} − {minus:,} = {delta:+,} ta',
+                '', '🧹 TOZALASH', f'1 soatda tozalandi — {cleaned:,}',f'Jami tozalandi — {removed:,}',f'Yulduzi o‘chgan, guruhda — {pending:,}',
+                '', '🔄 UMUMIY AVTO-QOPLASH',f"Qoplash hisobiga kirgan — {d['covered']:,}", f'Navbatda — {queue:,}',
+                (f"🟠 QOLDI — {d['left']:,}" if d['left'] else '🟢 YOPILGAN'),'', '📉 MINUS DINAMIKASI',f'1 soat — {all_loss:,}']
+        for hours in (24,48,72):
+            n=sum(ts>=end-hours*3600 for ts,_,_ in events.values())
+            out.append(f'{hours} soat — {n:,}')
+        out += ['', '🏆 TOP 3 MINUS MANBASI']
+        out += [f'{medal} {name} — {n:,}' for medal,(name,n) in zip(('🥇','🥈','🥉'),sources.most_common(3))] or ['Minus yo‘q']
+        return '\n'.join(out)
 
     def loss_alert(self, now: float, sample: bool = False) -> str:
         """Oxirgi LOSS_ALERT_MINUTES ichida LOSS_ALERT_MIN+ minus bo'lsa darhol xabar; bir hodisa ikki marta sanalmaydi."""
@@ -726,14 +737,14 @@ class PremiumWatch:
     def send_sample(self) -> None:
         """Yangi shablon namunasi: bir marta adminga yuboriladi."""
         with self._connect() as c:
-            if c.execute("SELECT 1 FROM watch_meta WHERE k = 'hourly_sample_v3'").fetchone():
+            if c.execute("SELECT 1 FROM watch_meta WHERE k = 'hourly_sample_v4'").fetchone():
                 return
         chat, text = self._alert_chat(), self.hourly_report(time.time())
-        ok = bool(chat) and self.tg._call("sendMessage", {"chat_id": chat, "text": "🧪 NAMUNA (650k nazorat)\n\n" + text}).get("ok")
+        ok = bool(chat) and self.tg._call("sendMessage", {"chat_id": chat, "text": "🧪 YANGI SOATLIK HISOBOT · NAMUNA\n\n" + text}).get("ok")
         print(f"[hourly_sample] ok={bool(ok)} {json.dumps(text, ensure_ascii=False)}", flush=True)
         if ok:
             with DB_WRITE_LOCK, self._connect() as c:
-                c.execute("INSERT OR REPLACE INTO watch_meta VALUES ('hourly_sample_v3', ?)", (str(time.time()),))
+                c.execute("INSERT OR REPLACE INTO watch_meta VALUES ('hourly_sample_v4', ?)", (str(time.time()),))
 
     def phase2_once(self) -> None:
         """2-bosqich tasdig'i: radar holati va tahlil bir marta adminga yuboriladi."""
