@@ -78,6 +78,12 @@ class AntiRaidCleaner:
                     joined_ts REAL NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS interval_joins (
+                    user_id INTEGER NOT NULL, ts REAL NOT NULL, premium INTEGER NOT NULL,
+                    PRIMARY KEY(user_id,ts)
+                );
+                CREATE INDEX IF NOT EXISTS interval_joins_ts ON interval_joins(ts);
+
                 CREATE TABLE IF NOT EXISTS raid_events (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     event_type TEXT NOT NULL,
@@ -198,6 +204,14 @@ class AntiRaidCleaner:
     ) -> None:
         prem_i = 1 if is_premium else 0
         with self._lock, self._connect() as conn:
+            prev = conn.execute('SELECT joined_ts,status FROM user_joins WHERE user_id=?',(user_id,)).fetchone()
+            if prev and prev[0] > now_ts:
+                return
+            if prev and prev[1] != 'left' and abs(prev[0]-now_ts)<5:
+                now_ts=prev[0]
+            conn.execute('INSERT INTO interval_joins VALUES (?,?,?) ON CONFLICT(user_id,ts) DO UPDATE SET premium=MAX(premium,excluded.premium)',(user_id,now_ts,prem_i))
+            if prev and now_ts>prev[0] and conn.execute("SELECT 1 FROM pragma_table_info('user_joins') WHERE name='star_lost'").fetchone():
+                conn.execute('UPDATE user_joins SET star_lost=0,star_lost_ts=0,last_star_check_ts=0,star_on_ts=0,is_premium=? WHERE user_id=?',(prem_i,user_id))
             fid, fname, oid = self._find_recent_order_attribution(conn, prem_i, now_ts)
             conn.execute(
                 """
