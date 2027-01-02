@@ -104,41 +104,8 @@ class Radar:
         self.send(f"✅ Hujum tugadi. Chiqarilgan oddiy: {self.removed:,}. Shu vaqtda kirgan Premium (qoldirildi): {prem:,}.")
 
     def _remove(self) -> int:
-        with self.w._connect() as c:
-            ids = [r[0] for r in c.execute(
-                f"SELECT user_id FROM user_joins WHERE joined_ts >= ? AND {PLAIN} AND status != 'left' ORDER BY joined_ts",
-                (self.raid_since,))]
-        done = 0
-        call = self.w.cleanup._call
-        for uid in [i for i in ids if i not in self.skip][:BATCH]:
-            if not self.on:
-                break
-            res = call("getChatMember", {"chat_id": self.tg.group_id, "user_id": uid})
-            cm = res.get("result") or {}
-            st, user = str(cm.get("status") or ""), cm.get("user") or {}
-            if not res.get("ok") or not st:
-                continue  # aniq emas -> chiqarilmaydi, keyingi aylanishda qayta tekshiriladi
-            if user.get("is_premium"):
-                with DB_WRITE_LOCK, self.w._connect() as c:
-                    c.execute("UPDATE user_joins SET is_premium = 1 WHERE user_id = ?", (uid,))
-                continue
-            if st not in ("member", "restricted") or user.get("is_bot"):
-                self.skip.add(uid)
-                continue
-            row = self.w.cleanup._rows("u.user_id = %d" % uid, ())
-            now = time.time()
-            self.w.cleanup._log_exit(row, "raid_removed", now)  # chiqarishdan OLDIN
-            if not call("banChatMember", {"chat_id": self.tg.group_id, "user_id": uid, "revoke_messages": "false"}).get("ok"):
-                with DB_WRITE_LOCK, self.w._connect() as c:
-                    c.execute("DELETE FROM member_exit_log WHERE user_id = ? AND ts = ?", (uid, now))
-                self.skip.add(uid)
-                continue
-            self.w.cleanup._add_ban(uid, now)  # 48 soatdan keyin avtomatik yechiladi
-            with DB_WRITE_LOCK, self.w._connect() as c:
-                c.execute("UPDATE user_joins SET status = 'left', left_ts = ? WHERE user_id = ?", (now, uid))
-            done += 1
-        self.removed += done
-        return done
+        # Expired subscribers are handled exclusively by MemberCleanup.
+        return 0
 
     def start(self) -> None:
         def loop() -> None:
