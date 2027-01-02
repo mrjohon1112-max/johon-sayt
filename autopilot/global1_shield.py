@@ -6,7 +6,7 @@ Global 1 Anti-Raid / Oddiy (yulduzsiz) akkauntlar himoyasi.
 - Yulduzli (Premium) va BIG_5 a'zolarga tegmaydi.
 - Avto-xabarlarga tegmaydi.
 - Join Request rejimi: is_premium -> approve, oddiy -> decline + raid hisoblagich.
-- Ochiq guruh (chat_member) rejimi: yangi kirgan oddiy -> ban -> 0.5s -> unban + raid hisoblagich.
+- Oddiy a’zolar faqat kuzatiladi.
 - Anti-Raid ogohlantirish: 60 soniyada 50+ oddiy kirsa adminga darhol xabar yuboradi.
 """
 from __future__ import annotations
@@ -189,21 +189,7 @@ class Global1Shield:
                 # Yulduzli (Premium) -> tegmaymiz (BIG_5 bemalol o'tadi)
                 if bool(user.get("is_premium")):
                     return "allowed_premium"
-                # Oddiy (yulduzsiz) -> jimgina chiqarib yuboramiz (ban -> 0.5s -> unban)
-                if not dry_run:
-                    def _soft_kick(chat_id: Any, user_id: Any) -> None:
-                        try:
-                            self.tg._call("banChatMember", {"chat_id": chat_id, "user_id": user_id})
-                            time.sleep(0.5)
-                            self.tg._call(
-                                "unbanChatMember",
-                                {"chat_id": chat_id, "user_id": user_id, "only_if_banned": True},
-                            )
-                        except Exception:
-                            pass
-
-                    threading.Thread(target=_soft_kick, args=(cid, uid), daemon=True).start()
                 self._track_raid()
-                return "kicked_non_premium"
+                return "observed_non_premium"
 
         return None
