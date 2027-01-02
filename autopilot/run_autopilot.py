@@ -32,6 +32,86 @@ def default_db_path() -> str:
     return "data/autopilot.db"
 
 
+from collections import Counter
+from datetime import datetime
+from premium_watch import TZ
+from db_utils import DB_WRITE_LOCK
+from member_cleanup import label
+
+
+def interval_report(watch, end=None):
+    end = end or time.time()
+    start = end - 43200
+    with watch._connect() as c:
+        c.execute('BEGIN')
+        def counts(sql, args=()):
+            return tuple(int(x or 0) for x in c.execute(sql, args).fetchone())
+        total, prem = counts('SELECT COUNT(*), SUM(is_premium=1 OR star_lost=1) FROM user_joins WHERE joined_ts>=? AND joined_ts<?', (start,end))
+        active, mature, members, ever, ever_p = counts("""SELECT SUM(status!='left' AND is_premium=1 AND star_lost=0),
+            SUM(status!='left' AND is_premium=1 AND star_lost=0 AND joined_ts<=?), SUM(status!='left'), COUNT(*),
+            SUM(is_premium=1 OR star_lost=1) FROM user_joins""", (time.time()-172800,))
+        gone = c.execute("""SELECT e.user_id,e.reason,e.site,e.service_id,e.is_premium,e.ts,u.star_lost_ts,u.joined_ts
+            FROM member_exit_log e LEFT JOIN user_joins u ON u.user_id=e.user_id
+            WHERE e.ts>=? AND e.ts<? ORDER BY e.ts""",(start,end)).fetchall()
+        queued = counts("SELECT SUM(qty_needed-qty_filled) FROM compensation_queue WHERE tier_group='prem' AND qty_needed>qty_filled")[0]
+        cleaned, voluntary = counts("SELECT SUM(reason='bot_removed'),SUM(reason='left') FROM member_exit_log")
+    stars = {r['user_id']:r['src'] for r in watch.cleanup._rows('u.star_lost=1 AND u.star_lost_ts>=? AND u.star_lost_ts<?',(start,end))}
+    exits = {}
+    removed = set()
+    for uid,reason,site,sid,p,ts,lost,joined in gone:
+        if reason=='bot_removed':
+            removed.add(uid)
+        if lost and (joined or 0)<=lost<=ts and lost<start:
+            continue  # previous period already counted this star loss
+        if reason=='bot_removed':
+            stars.setdefault(uid,(site,sid))
+        elif uid not in exits or reason!='scan':
+            exits[uid]=(bool(p),(site,sid),reason)
+    for uid in stars:
+        exits.pop(uid,None)
+    sources=Counter(label(src) if src[0] and src[0] not in ('username/linksiz','boshqa link') else "noma’lum" for src in list(stars.values())+[x[1] for x in exits.values()])
+    lost_p=len(stars)+sum(x[0] for x in exits.values())
+    delta=prem-lost_p
+    led=watch.ledger()
+    fmt=lambda t: datetime.fromtimestamp(t,TZ).strftime('%d.%m %H:%M')
+    result=(f'YOPILDI (12 soatlik minus to‘liq qoplandi, +{delta:,} ta foyda)' if delta>=0 else f'QOLDI (qoplashga yana {-delta:,} ta Premium yetishmayapti)')
+    top=' · '.join(f'{s} −{n:,}' for s,n in sources.most_common(3)) or 'yo‘q'
+    print('[interval12] '+json.dumps(dict(end=end,joins=total,premium=prem,exits=len(exits),stars=len(stars),cleaned=len(removed),minus_p=lost_p,active=active,mature=mature,members=members,ever=ever,ever_p=ever_p,cleaned_all=cleaned,voluntary=voluntary,queue=queued,ledger=led,top=top),ensure_ascii=False),flush=True)
+    return '\n'.join(['📊 12 SOATLIK ORALIQ HISOB-KITOB',f'{fmt(start)} – {fmt(end)} (Toshkent)',
+        f'Kirganlar {total:,} | ⭐ {prem:,} · Oddiy {total-prem:,}',
+        f'Minus {len(exits)+len(stars):,} | Tark etganlar {len(exits):,} · Yulduzi o‘chgan {len(stars):,}',
+        f'Tozalangan {len(removed):,} (alohida minus qilinmaydi)',f'Top 3 manba · {top}',
+        f'Balans ⭐ {prem:,} − {lost_p:,} = {delta:+,}',result,'',
+        f'Bazadagi faol Premium {active:,} · 48h+ {mature:,} · <48h {active-mature:,}',
+        f"Kuzatuv bo‘yicha qoplash {led['covered']:,} / {led['need']:,} · Navbat {queued:,}",
+        'Qoplash barcha Premium kirishlarini hisoblaydi.'])
+
+
+def interval_worker(watch):
+    logged=False
+    while True:
+        try:
+            now=time.time()
+            # 08:00 and 20:00 UTC+5 correspond to 03:00 and 15:00 UTC.
+            slot=int((now-10800)//43200)*43200+10800
+            with watch._connect() as c:
+                last=c.execute("SELECT v FROM watch_meta WHERE k='interval12_sent'").fetchone()
+            if not logged:
+                interval_report(watch,now)
+                logged=True
+            if (not last and now-slot<600) or (last and int(last[0])<slot):
+                chat=str(watch._alert_chat() or '')
+                if chat.isdigit() and int(chat)>0 and watch.tg._call('sendMessage',{'chat_id':chat,'text':interval_report(watch,slot)}).get('ok'):
+                    with DB_WRITE_LOCK, watch._connect() as c:
+                        c.execute("INSERT OR REPLACE INTO watch_meta VALUES ('interval12_sent',?)",(str(slot),))
+            elif not last:
+                with DB_WRITE_LOCK, watch._connect() as c:
+                    c.execute("INSERT OR IGNORE INTO watch_meta VALUES ('interval12_sent',?)",(str(slot),))
+        except Exception as exc:
+            print('[interval12] error',repr(exc),flush=True)
+        time.sleep(30)
+
+
 def start_command_listener(bot: FailoverAutopilot16, cleaner: AntiRaidCleaner, tg: TgBotReporter, watch: PremiumWatch, dry_run: bool) -> None:
     """
     Telegram bot komandalari (/holat, /48h, /rank1, /hujum, /comp, /start_auto, /pause):
@@ -58,6 +138,8 @@ def start_command_listener(bot: FailoverAutopilot16, cleaner: AntiRaidCleaner, t
                 chat_id = str(payload.get("chat_id", "")).strip()
                 if tg.chat_id and chat_id and chat_id != tg.chat_id:
                     reply = None
+                elif text.split("@")[0] == "/12soat":
+                    reply = interval_report(watch) if chat_id.isdigit() and chat_id == str(watch._alert_chat()) else None
                 else:
                     reply = bot.handle_command(text, dry_run=dry_run)
                 if reply and chat_id:
@@ -98,6 +180,7 @@ def start_command_listener(bot: FailoverAutopilot16, cleaner: AntiRaidCleaner, t
 
     # Bot menyusiga komandalarni ro'yxatdan o'tkazish
     cmds = [
+        {"command": "12soat", "description": "Oxirgi 12 soatlik Premium balans va minus manbalari"},
         {"command": "holat", "description": "900K real Premium, BIG_5 balanslar va Auto-Qoplash"},
         {"command": "eski", "description": "Eski panellar DROP >5%, 365D Tracker va views/click"},
         {"command": "365d", "description": "365D Tracker va eski panellar batafsil hisoboti"},
@@ -159,7 +242,9 @@ def start_command_listener(bot: FailoverAutopilot16, cleaner: AntiRaidCleaner, t
                         if text.startswith("/") and chat_id:
                             if not tg.chat_id or chat_id == tg.chat_id:
                                 print(f"[cmd_bridge] Komanda qabul qilindi: {text} (chat_id={chat_id})", flush=True)
-                                if text.split()[0].split("@")[0] == "/nazorat":
+                                if text.split()[0].split("@")[0] == "/12soat":
+                                    reply = interval_report(watch) if chat_id.isdigit() and chat_id == str(watch._alert_chat()) else None
+                                elif text.split()[0].split("@")[0] == "/nazorat":
                                     for part in split_message(watch.summary()):
                                         tg.send(part, chat_id=chat_id)
                                         time.sleep(1)
@@ -283,12 +368,13 @@ def main() -> None:
     watch = PremiumWatch(db_path, tg)
     start_command_listener(bot, cleaner, tg, watch, dry_run=(mode != "live"))
     watch.start()
+    threading.Thread(target=interval_worker, args=(watch,), daemon=True).start()
 
     cancel_panel = os.environ.get("CANCEL_OPEN_PANEL", "").strip().lower()
     if cancel_panel:
         threading.Thread(target=cancel_open_orders, args=(bot, cancel_panel), daemon=True).start()
 
-    # bloklanganlar 48 soatdan keyin member_cleanup orqali yechiladi (startupdagi darhol-unban o'chirilgan)
+
 
     if mode in ("dry_run", "audit"):
         print(f"[autopilot] MDH GEO-FILTR + $1.45/1K + ANTI-RAID CLEANER AUDITI -> {farms_json} (0 USD)", flush=True)
