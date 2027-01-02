@@ -8,7 +8,7 @@ aniq tasdiqlangan a'zogina chiqariladi. Xato/timeout/FloodWait bo'lsa chiqarilma
   CLEANUP_BATCH         bir partiyada nechta (10)
   CLEANUP_PAUSE         har amal orasidagi pauza, soniya (3)
   CLEANUP_BATCH_PAUSE   partiyalar orasidagi pauza, soniya (60)
-  CLEANUP_HOURLY_LIMIT  soatiga ko'pi bilan (100)
+  CLEANUP_HOURLY_LIMIT  soatiga ko'pi bilan (300)
   CLEANUP_DAILY_LIMIT   24 soatda ko'pi bilan (1000)
 """
 import json
@@ -24,7 +24,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from db_utils import DB_WRITE_LOCK
 
-DEFAULTS = {"BATCH": 20, "PAUSE": 1, "BATCH_PAUSE": 30, "HOURLY_LIMIT": 1000, "DAILY_LIMIT": 18000}
+DEFAULTS = {"BATCH": 20, "PAUSE": 1, "BATCH_PAUSE": 30, "HOURLY_LIMIT": 300, "DAILY_LIMIT": 18000}
 LINKLESS, UNKNOWN, OTHER = ("username/linksiz", 0), ("noma'lum", 0), ("boshqa link", 0)
 MAIN_LINK = "https://t.me/+yN-ams4BCr84ZDRi"
 MAIN_SOURCE = ("LordOfPanels", 15553)  # asosiy link; 15553 - LordOfPanels Premium servisi
@@ -89,7 +89,8 @@ PREVIEW_SIZE = 20
 
 def cfg(name: str) -> float:
     try:
-        return max(0.0, float(os.environ.get(f"CLEANUP_{name}", "") or DEFAULTS[name]))
+        value = max(0.0, float(os.environ.get(f"CLEANUP_{name}", "") or DEFAULTS[name]))
+        return min(value, 300) if name == "HOURLY_LIMIT" else value
     except ValueError:
         print(f"[cleanup] CLEANUP_{name} noto'g'ri, default {DEFAULTS[name]} olindi", flush=True)
         return float(DEFAULTS[name])
