@@ -109,11 +109,7 @@ class MemberCleanup:
                       "invite_link TEXT, site TEXT, service_id INTEGER, order_id TEXT, is_premium INTEGER, PRIMARY KEY (user_id, ts, reason))")
             c.execute("CREATE INDEX IF NOT EXISTS idx_exit_ts ON member_exit_log(ts)")
             c.execute("CREATE TABLE IF NOT EXISTS cleanup_skip (user_id INTEGER PRIMARY KEY, until REAL NOT NULL, why TEXT NOT NULL)")
-            c.execute("CREATE TABLE IF NOT EXISTS cleanup_unban (user_id INTEGER PRIMARY KEY)")
             c.execute("CREATE TABLE IF NOT EXISTS watch_floods (ts REAL, seconds REAL, source TEXT)")
-            c.execute("CREATE TABLE IF NOT EXISTS banned_users (user_id INTEGER PRIMARY KEY, blocked_at REAL NOT NULL, "
-                      "unbanned_at REAL NOT NULL DEFAULT 0, retry_at REAL NOT NULL DEFAULT 0)")
-            c.execute("CREATE TABLE IF NOT EXISTS ban_checked (user_id INTEGER PRIMARY KEY)")
 
     # ---------------- manba (sayt / servis ID) ----------------
     def _rows(self, where: str, args: tuple) -> List[Dict[str, Any]]:
@@ -202,75 +198,8 @@ class MemberCleanup:
             return bool(c.execute("SELECT 1 FROM member_exit_log WHERE user_id = ? AND reason IN ('bot_removed', 'raid_removed') AND ts > ?",
                                   (uid, time.time() - 600)).fetchone())
 
-    def _track_ban(self, upd: Dict[str, Any]) -> None:
-        cm = upd.get("chat_member") or {}
-        group = str(getattr(self.tg, "group_id", "") or "")
-        if not cm or (group and str((cm.get("chat") or {}).get("id", group)) != group):
-            return
-        new = cm.get("new_chat_member") or {}
-        uid = int((new.get("user") or {}).get("id") or 0)
-        if not uid:
-            return
-        if str(new.get("status")) == "kicked" and not self.is_own_removal(upd):
-            self._add_ban(uid, time.time())
-        elif str((cm.get("old_chat_member") or {}).get("status")) == "kicked":  # qo'lda yechilgan
-            with DB_WRITE_LOCK, self.w._connect() as c:
-                c.execute("DELETE FROM banned_users WHERE user_id = ? AND unbanned_at = 0", (uid,))
-
-    def _add_ban(self, uid: int, ts: float) -> None:
-        with DB_WRITE_LOCK, self.w._connect() as c:
-            c.execute("INSERT INTO banned_users (user_id, blocked_at) VALUES (?, ?) ON CONFLICT(user_id) DO UPDATE "
-                      "SET blocked_at = excluded.blocked_at, unbanned_at = 0, retry_at = 0 WHERE banned_users.unbanned_at > 0", (uid, ts))
-
-    def discover_bans(self, limit: int = 100, pause: float = 0.3) -> int:
-        """Eski bloklar: bazadagi chiqqan (va eski startup-unban ko'rmagan) a'zolardan 'kicked' larini topadi.
-        Haqiqiy blok vaqti noma'lum, shuning uchun 48 soat topilgan paytdan sanaladi."""
-        with self.w._connect() as c:
-            old = c.execute("SELECT 1 FROM sqlite_master WHERE name = 'unban_recovery_done'").fetchone()
-            where = "u.status = 'left'" + (" OR u.user_id NOT IN (SELECT user_id FROM unban_recovery_done)" if old else "")
-            ids = [r[0] for r in c.execute(f"SELECT u.user_id FROM user_joins u WHERE ({where}) "
-                                          "AND u.user_id NOT IN (SELECT user_id FROM ban_checked) LIMIT ?", (limit,))]
-        for uid in ids:
-            res = self._call("getChatMember", {"chat_id": self.tg.group_id, "user_id": uid})
-            if int(res.get("error_code") or 0) == 429:
-                break
-            if (res.get("result") or {}).get("status") == "kicked":
-                self._add_ban(uid, time.time())
-            with DB_WRITE_LOCK, self.w._connect() as c:
-                c.execute("INSERT OR IGNORE INTO ban_checked VALUES (?)", (uid,))
-            self.sleep(pause)
-        return len(ids)
-
-    def unban_step(self) -> int:
-        """48 soatdan oshgan bloklarni kichik partiyada yechadi."""
-        now = time.time()
-        with self.w._connect() as c:
-            ids = [r[0] for r in c.execute("SELECT user_id FROM banned_users WHERE unbanned_at = 0 AND blocked_at <= ? "
-                                          "AND retry_at <= ? ORDER BY blocked_at LIMIT ?",
-                                          (now - BAN_HOURS * 3600, now, int(cfg("BATCH"))))]
-        done = 0
-        for uid in ids:
-            self.sleep(cfg("PAUSE"))
-            res = self._call("getChatMember", {"chat_id": self.tg.group_id, "user_id": uid})
-            st = str((res.get("result") or {}).get("status") or "")
-            ok = bool(res.get("ok") and st)
-            if ok and st == "kicked":
-                ok = bool(self._call("unbanChatMember", {"chat_id": self.tg.group_id, "user_id": uid, "only_if_banned": "true"}).get("ok"))
-                done += ok
-                sql, args = "UPDATE banned_users SET unbanned_at = ? WHERE user_id = ?", (time.time(), uid)
-            else:  # allaqachon blokda emas
-                sql, args = "DELETE FROM banned_users WHERE user_id = ?", (uid,)
-            if not ok:
-                sql, args = "UPDATE banned_users SET retry_at = ? WHERE user_id = ?", (time.time() + 3600, uid)
-            with DB_WRITE_LOCK, self.w._connect() as c:
-                c.execute(sql, args)
-        if done:
-            print(f"[blacklist] blokdan yechildi={done}", flush=True)
-        return done
-
     def on_update(self, upd: Dict[str, Any]) -> None:
         """O'zi chiqqan / admin chiqargan a'zoni darhol jurnalga yozadi."""
-        self._track_ban(upd)
         cm = upd.get("chat_member") or {}
         group = str(getattr(self.tg, "group_id", "") or "")
         if not cm or (group and str((cm.get("chat") or {}).get("id", group)) != group):
@@ -380,20 +309,8 @@ class MemberCleanup:
         with DB_WRITE_LOCK, self.w._connect() as c:
             c.execute("INSERT OR REPLACE INTO cleanup_skip VALUES (?, ?, ?)", (uid, time.time() + sec, why))
 
-    def _unban(self, uid: int) -> bool:
-        """Chiqarilgan odam keyin qayta kira olishi uchun; muvaffaqiyatsiz bo'lsa navbatda qoladi."""
-        res = self._call("unbanChatMember", {"chat_id": self.tg.group_id, "user_id": uid, "only_if_banned": "true"})
-        with DB_WRITE_LOCK, self.w._connect() as c:
-            c.execute("DELETE FROM cleanup_unban WHERE user_id = ?" if res.get("ok") else "INSERT OR IGNORE INTO cleanup_unban VALUES (?)", (uid,))
-        return bool(res.get("ok"))
-
     def step(self) -> int:
         """Bitta kichik partiya. Qaytaradi: chiqarilganlar soni."""
-        with self.w._connect() as c:
-            pending = [r[0] for r in c.execute("SELECT user_id FROM cleanup_unban LIMIT 20")]
-        for uid in pending:  # tozalash o'chirilsa ham chala qolgan unban tugatiladi
-            self._unban(uid)
-            self.sleep(cfg("PAUSE"))
         if self.stopped or not self.tg.group_id:
             return 0
         if dry_run():
@@ -409,7 +326,7 @@ class MemberCleanup:
             if self.verify(uid):
                 now = time.time()
                 self._log_exit([r], "bot_removed", now)  # chiqarishdan OLDIN saqlanadi
-                ban = self._call("banChatMember", {"chat_id": self.tg.group_id, "user_id": uid, "revoke_messages": "false"})
+                ban = self._call("banChatMember", {"chat_id": self.tg.group_id, "user_id": uid, "revoke_messages": "false", "until_date": int(now + BAN_HOURS * 3600)})
                 if not ban.get("ok"):
                     with DB_WRITE_LOCK, self.w._connect() as c:
                         c.execute("DELETE FROM member_exit_log WHERE user_id = ? AND ts = ? AND reason = 'bot_removed'", (uid, now))
@@ -421,9 +338,7 @@ class MemberCleanup:
                         break
                     continue
                 with DB_WRITE_LOCK, self.w._connect() as c:
-                    c.execute("INSERT OR IGNORE INTO cleanup_unban VALUES (?)", (uid,))
                     c.execute("UPDATE user_joins SET status = 'left', left_ts = ? WHERE user_id = ?", (now, uid))
-                self._unban(uid)
                 removed += 1
         if removed:
             print(f"[cleanup] chiqarildi={removed} navbatda={self.queue_size()}", flush=True)
@@ -437,23 +352,7 @@ class MemberCleanup:
                 except Exception as exc:
                     print(f"[cleanup] xato: {exc!r}", flush=True)
                 self.sleep(max(5.0, cfg("BATCH_PAUSE")))
-        def bans() -> None:
-            checked = 0
-            while True:
-                try:
-                    n = self.discover_bans()
-                    self.unban_step()
-                    if n:
-                        checked += n
-                        if checked % 1000 < n or n < 100:
-                            with self.w._connect() as c:
-                                found = c.execute("SELECT COUNT(*) FROM banned_users").fetchone()[0]
-                            print(f"[blacklist] tekshirildi={checked} topilgan_blok={found}", flush=True)
-                except Exception as exc:
-                    print(f"[blacklist] xato: {exc!r}", flush=True)
-                self.sleep(5 if checked else 30)
-        threading.Thread(target=bans, daemon=True).start()
-        print(f"[cleanup] dry_run={dry_run()} navbatda={self.queue_size()} " + " ".join(f"{k}={cfg(k):g}" for k in DEFAULTS), flush=True)
+        print(f"[cleanup] expiry-only dry_run={dry_run()} navbatda={self.queue_size()} " + " ".join(f"{k}={cfg(k):g}" for k in DEFAULTS), flush=True)
         threading.Thread(target=loop, daemon=True).start()
 
     # ---------------- manba / link kesimi ----------------
