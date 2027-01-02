@@ -24,7 +24,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from db_utils import DB_WRITE_LOCK
 
-DEFAULTS = {"BATCH": 10, "PAUSE": 3, "BATCH_PAUSE": 60, "HOURLY_LIMIT": 100, "DAILY_LIMIT": 1000}
+DEFAULTS = {"BATCH": 20, "PAUSE": 1, "BATCH_PAUSE": 30, "HOURLY_LIMIT": 1000, "DAILY_LIMIT": 18000}
 LINKLESS, UNKNOWN, OTHER = ("username/linksiz", 0), ("noma'lum", 0), ("boshqa link", 0)
 MAIN_LINK = "https://t.me/+yN-ams4BCr84ZDRi"
 MAIN_SOURCE = ("LordOfPanels", 15553)  # asosiy link; 15553 - LordOfPanels Premium servisi
@@ -311,6 +311,15 @@ class MemberCleanup:
 
     def step(self) -> int:
         """Bitta kichik partiya. Qaytaradi: chiqarilganlar soni."""
+        if self.stopped == "botda a'zo chiqarish huquqi yo'q":
+            me = self._call('getMe', {}).get('result') or {}
+            if not me.get('id'):
+                return 0
+            member = self._call('getChatMember', {'chat_id': self.tg.group_id, 'user_id': me['id']}).get('result') or {}
+            if not member.get('can_restrict_members'):
+                return 0
+            self.stopped = ''
+            print('[cleanup] rights restored', flush=True)
         if self.stopped or not self.tg.group_id:
             return 0
         if dry_run():
@@ -330,7 +339,7 @@ class MemberCleanup:
                 if not ban.get("ok"):
                     with DB_WRITE_LOCK, self.w._connect() as c:
                         c.execute("DELETE FROM member_exit_log WHERE user_id = ? AND ts = ? AND reason = 'bot_removed'", (uid, now))
-                    self._skip(uid, 86400, str(ban.get("description"))[:100])
+                    self._skip(uid, 60 if "rights" in str(ban.get("description")).lower() else 86400, str(ban.get("description"))[:100])
                     if "rights" in str(ban.get("description", "")).lower():
                         self.stopped = "botda a'zo chiqarish huquqi yo'q"
                         if hasattr(self.tg, "alert"):
